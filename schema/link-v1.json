@@ -1,0 +1,519 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agents.otel.cc/schema/link-v1.json",
+  "title": "Agents Relay WebSocket protocol v1",
+  "description": "Each WebSocket text message is a JSON object. The Mac begins with a snapshot. The relay sends calls and heartbeats. The Mac replaces a mirror section with each change and correlates results by call ID. Message bodies are limited to 16,000 UTF-8 bytes. The deadline is in Unix epoch milliseconds.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/relayToMac"
+    },
+    {
+      "$ref": "#/$defs/macToRelay"
+    }
+  ],
+  "$defs": {
+    "relayToMac": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/call"
+        },
+        {
+          "$ref": "#/$defs/heartbeat"
+        }
+      ]
+    },
+    "macToRelay": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/snapshot"
+        },
+        {
+          "$ref": "#/$defs/checklists"
+        },
+        {
+          "$ref": "#/$defs/roster"
+        },
+        {
+          "$ref": "#/$defs/result"
+        }
+      ]
+    },
+    "call": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "call"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "operation": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/checklistUpdate"
+            },
+            {
+              "$ref": "#/$defs/mailSend"
+            },
+            {
+              "$ref": "#/$defs/mailRead"
+            },
+            {
+              "$ref": "#/$defs/mailReply"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "deadline_ms",
+        "operation"
+      ]
+    },
+    "heartbeat": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "snapshot": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "snapshot"
+        },
+        "version": {
+          "const": 1
+        },
+        "checklists": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checklist"
+          }
+        },
+        "roster": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/peer"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "version",
+        "checklists",
+        "roster"
+      ]
+    },
+    "checklists": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "checklists"
+        },
+        "checklists": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checklist"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "checklists"
+      ]
+    },
+    "roster": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "roster"
+        },
+        "roster": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/peer"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "roster"
+      ]
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "result"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "result": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ok"
+            },
+            {
+              "$ref": "#/$defs/error"
+            }
+          ]
+        },
+        "checklist": {
+          "$ref": "#/$defs/checklist"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "result"
+      ]
+    },
+    "ok": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "ok"
+        },
+        "data": {}
+      },
+      "required": [
+        "status",
+        "data"
+      ]
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "error"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "message"
+      ]
+    },
+    "checklistUpdate": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "checklist_update"
+        },
+        "arguments": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "list": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "action": {
+              "enum": [
+                "add",
+                "check",
+                "uncheck"
+              ]
+            },
+            "item": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16000
+            }
+          },
+          "required": [
+            "chat",
+            "list",
+            "action",
+            "item"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "mailSend": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "mail_send"
+        },
+        "arguments": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "to": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16000
+            },
+            "request_reply": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "chat",
+            "to",
+            "text"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "mailRead": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "mail_read"
+        },
+        "arguments": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            }
+          },
+          "required": [
+            "chat"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "mailReply": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "mail_reply"
+        },
+        "arguments": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            },
+            "reply_id": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16000
+            }
+          },
+          "required": [
+            "chat",
+            "reply_id",
+            "text"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "peer": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "harness": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "live": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "address",
+        "ref",
+        "aliases",
+        "harness",
+        "session",
+        "label",
+        "live"
+      ]
+    },
+    "checklist": {
+      "type": "object",
+      "properties": {
+        "formatVersion": {
+          "const": 1
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finishedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "audit": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/event"
+          }
+        }
+      },
+      "required": [
+        "formatVersion",
+        "id",
+        "title",
+        "workspace",
+        "createdAt",
+        "updatedAt",
+        "revision",
+        "items",
+        "audit"
+      ]
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "text": {
+          "type": "string"
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "done"
+      ]
+    },
+    "event": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "date": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "human": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "human"
+          ]
+        },
+        "action": {
+          "type": "string"
+        },
+        "itemID": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "date",
+        "actor",
+        "action"
+      ]
+    }
+  }
+}

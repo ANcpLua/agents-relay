@@ -1,0 +1,612 @@
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use url::Url;
+
+const OWNER: &str = "synthetic owner passphrase";
+const LINK: &str = "synthetic-link-token";
+const KEY: &str = "synthetic-signing-key-for-local-tests-only";
+const CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
+const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const LIST: &str = "0b2295a3-3fc8-4a77-ac84-c20d46fa77fb";
+type Link = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Relay {
+    base: String,
+    client: Client,
+    server: JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Relay {
+    async fn start() -> Self {
+        Self::listen(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    fn listen(listener: TcpListener) -> Self {
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = agents_relay::app(&base, OWNER, LINK, KEY).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Self {
+            base,
+            client,
+            server,
+        }
+    }
+
+    fn resource(&self) -> String {
+        format!("{}/mcp", self.base)
+    }
+
+    async fn register(&self, redirect: &str, method: &str) -> Response {
+        self.client
+            .post(format!("{}/register", self.base))
+            .json(&json!({
+                "redirect_uris": [redirect],
+                "token_endpoint_auth_method": method,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn authorize_url(&self, client: &str, method: &str) -> Url {
+        let mut url = Url::parse(&format!("{}/authorize", self.base)).unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_id", client)
+            .append_pair("redirect_uri", CALLBACK)
+            .append_pair("response_type", "code")
+            .append_pair("state", "test & state")
+            .append_pair("resource", &self.resource())
+            .append_pair("code_challenge_method", method)
+            .append_pair(
+                "code_challenge",
+                &URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER)),
+            );
+        url
+    }
+
+    async fn approve(&self, url: &Url, passphrase: &str) -> Response {
+        self.client
+            .post(url.clone())
+            .form(&[("passphrase", passphrase)])
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn exchange_code(&self, id: &str, code: &str, verifier: &str) -> Response {
+        self.client
+            .post(format!("{}/token", self.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", id),
+                ("code", code),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", verifier),
+                ("resource", &self.resource()),
+            ])
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn tokens(&self) -> (String, Value) {
+        let client: Value = self
+            .register(CALLBACK, "none")
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = client["client_id"].as_str().unwrap().to_owned();
+        let code = query(
+            &self.approve(&self.authorize_url(&id, "S256"), OWNER).await,
+            "code",
+        );
+        let tokens = self
+            .exchange_code(&id, &code, VERIFIER)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (id, tokens)
+    }
+
+    async fn mcp(&self, token: &str, payload: Value) -> Response {
+        self.client
+            .post(self.resource())
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn rpc_result(&self, token: &str, method: &str, params: Value) -> Value {
+        let response = self
+            .mcp(
+                token,
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .await;
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+            let line = body
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap_or_else(|| panic!("{body}"));
+            serde_json::from_str(line).unwrap()
+        });
+        assert!(result.get("error").is_none(), "{result}");
+        result["result"].clone()
+    }
+
+    async fn tool(&self, token: &str, name: &str, arguments: Value) -> Value {
+        self.rpc_result(
+            token,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await
+    }
+
+    async fn connect(
+        &self,
+        token: &str,
+    ) -> Result<Link, Box<tokio_tungstenite::tungstenite::Error>> {
+        let endpoint = format!("{}/link", self.base.replacen("http:", "ws:", 1));
+        let mut request = endpoint.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        connect_async(request)
+            .await
+            .map(|(link, _)| link)
+            .map_err(Box::new)
+    }
+}
+
+fn query(response: &Response, key: &str) -> String {
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(name, _)| name == key)
+        .unwrap_or_else(|| panic!("missing {key} in {location}"))
+        .1
+        .into_owned()
+}
+
+fn text(tool: &Value) -> &str {
+    tool["content"][0]["text"].as_str().unwrap()
+}
+
+fn payload(tool: Value) -> Value {
+    assert_eq!(tool["isError"], false, "{tool}");
+    serde_json::from_str(text(&tool)).unwrap()
+}
+
+async fn write(link: &mut Link, frame: Value) {
+    link.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn read_call(link: &mut Link) -> Value {
+    loop {
+        match link.next().await.unwrap().unwrap() {
+            Message::Text(frame) => {
+                let json: Value = serde_json::from_str(&frame).unwrap();
+                if json["type"] == "call" {
+                    return json;
+                }
+            }
+            Message::Ping(bytes) => link.send(Message::Pong(bytes)).await.unwrap(),
+            frame => panic!("unexpected frame: {frame:?}"),
+        }
+    }
+}
+
+fn checkpoint(revision: u64) -> Value {
+    let actor = |human, name| json!({"human": human, "name": name});
+    let event = |revision, actor| {
+        json!({
+            "revision": revision, "actor": actor, "date": "2026-11-29T00:01:00Z", "action": "checked",
+        })
+    };
+    let mut audit = vec![
+        event(7, actor(false, "cloud-fixture")),
+        event(8, actor(true, "You")),
+    ];
+    if revision == 9 {
+        audit.push(event(9, actor(false, "cloud-fixture")));
+    }
+    json!({
+        "formatVersion": 1, "id": LIST, "title": "Fixture", "workspace": "/fixture",
+        "createdAt": "2026-11-28T00:01:00Z", "updatedAt": "2026-11-29T00:01:00Z",
+        "revision": revision, "items": [], "audit": audit,
+    })
+}
+
+fn peer(address: &str) -> Value {
+    json!({"address": address, "name": address, "ref": "", "aliases": [],
+           "harness": "cloud", "session": "fixture", "label": "fixture", "live": true})
+}
+
+#[tokio::test]
+async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
+    let relay = Relay::start().await;
+    let unauthorized = relay.mcp("invalid", json!({})).await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let challenge = unauthorized.headers()["www-authenticate"].to_str().unwrap();
+    assert!(challenge.contains(&format!(
+        "{}/.well-known/oauth-protected-resource/mcp",
+        relay.base
+    )));
+    let metadata: Value = relay
+        .client
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource/mcp",
+            relay.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metadata["resource"], relay.resource());
+    assert_eq!(metadata["authorization_servers"], json!([relay.base]));
+    let metadata: Value = relay
+        .client
+        .get(format!(
+            "{}/.well-known/oauth-authorization-server",
+            relay.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metadata["issuer"], relay.base);
+    assert_eq!(
+        metadata["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(
+        metadata["registration_endpoint"],
+        format!("{}/register", relay.base)
+    );
+
+    for callback in [
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/sample-id",
+    ] {
+        assert_eq!(
+            relay.register(callback, "none").await.status(),
+            StatusCode::CREATED
+        );
+    }
+    let rejected = relay
+        .register(
+            "https://claude.ai.attacker.invalid/api/mcp/auth_callback",
+            "none",
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"],
+        "invalid_redirect_uri"
+    );
+    let registration = relay.register(CALLBACK, "none").await;
+    assert_eq!(registration.status(), StatusCode::CREATED);
+    let registration: Value = registration.json().await.unwrap();
+    let id = registration["client_id"].as_str().unwrap();
+    assert!(registration.get("client_secret").is_none());
+
+    let authorization = relay.authorize_url(id, "S256");
+    let page = relay
+        .client
+        .get(authorization.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("Owner passphrase"));
+    let bad_passphrase = relay.approve(&authorization, "wrong").await;
+    assert_eq!(query(&bad_passphrase, "error"), "access_denied");
+    assert_eq!(query(&bad_passphrase, "state"), "test & state");
+    assert_eq!(query(&bad_passphrase, "iss"), relay.base);
+    let plain = relay.authorize_url(id, "plain");
+    assert_eq!(
+        query(&relay.approve(&plain, OWNER).await, "error"),
+        "invalid_request"
+    );
+
+    let approval = relay.approve(&authorization, OWNER).await;
+    let code = query(&approval, "code");
+    assert_eq!(query(&approval, "iss"), relay.base);
+    let wrong_verifier = relay.exchange_code(id, &code, &"z".repeat(43)).await;
+    assert_eq!(
+        wrong_verifier.json::<Value>().await.unwrap()["error"],
+        "invalid_grant"
+    );
+    let tokens = relay.exchange_code(id, &code, VERIFIER).await;
+    assert_eq!(tokens.status(), StatusCode::OK);
+    assert_eq!(tokens.headers()["cache-control"], "no-store");
+    let replay = relay.exchange_code(id, &code, VERIFIER).await;
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["error"],
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn refresh_and_registered_client_survive_restart() {
+    let relay = Relay::start().await;
+    let (id, tokens) = relay.tokens().await;
+    let address = relay.base.trim_start_matches("http://").to_owned();
+    relay.server.abort();
+    let listener = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(listener) = TcpListener::bind(&address).await {
+                return listener;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let relay = Relay::listen(listener);
+    let exchange = |client_id, resource: &str| {
+        relay.client.post(format!("{}/token", relay.base)).form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+            ("resource", resource),
+        ])
+    };
+    let rejected = exchange(&id, "https://other.example/mcp")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"],
+        "invalid_target"
+    );
+    let refreshed: Value = exchange(&id, &relay.resource())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(refreshed["access_token"], tokens["access_token"]);
+    assert_eq!(
+        relay
+            .mcp(refreshed["refresh_token"].as_str().unwrap(), json!({}))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let list = relay
+        .rpc_result(
+            refreshed["access_token"].as_str().unwrap(),
+            "tools/list",
+            json!({}),
+        )
+        .await;
+    assert_eq!(list["tools"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn streamable_http_handshake_all_tools_and_offline_behavior() {
+    let relay = Relay::start().await;
+    let (_, tokens) = relay.tokens().await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let init = relay
+        .rpc_result(
+            access,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"},
+            }),
+        )
+        .await;
+    assert_eq!(init["serverInfo"]["name"], "agents-relay");
+    assert!(init["capabilities"]["tools"].is_object());
+    let notice = relay
+        .mcp(
+            access,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+    assert_eq!(notice.status(), StatusCode::ACCEPTED);
+
+    let tools = relay.rpc_result(access, "tools/list", json!({})).await;
+    let names: Vec<_> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "checklist_show",
+            "checklist_update",
+            "checklist_changes",
+            "mail_roster",
+            "mail_send",
+            "mail_read",
+            "mail_reply"
+        ]
+    );
+
+    let disconnected = relay
+        .tool(access, "mail_read", json!({"chat": "fixture"}))
+        .await;
+    assert_eq!(disconnected["isError"], true);
+    assert_eq!(text(&disconnected), "the Mac is offline");
+    assert!(
+        relay.connect(access).await.is_err(),
+        "an OAuth bearer cannot authenticate the Mac"
+    );
+
+    let mut link = relay.connect(LINK).await.unwrap();
+    write(&mut link, json!({"type":"snapshot", "version":1, "checklists":[checkpoint(8)], "roster":[peer("cloud-fixture")]})).await;
+    let roster = timeout(Duration::from_secs(2), async {
+        loop {
+            let roster = relay.tool(access, "mail_roster", json!({})).await;
+            if roster["isError"] == false {
+                return payload(roster);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(roster["data"][0]["address"], "cloud-fixture");
+    assert!(chrono::DateTime::parse_from_rfc3339(roster["mirroredAt"].as_str().unwrap()).is_ok());
+    let summary = payload(relay.tool(access, "checklist_show", json!({})).await);
+    assert_eq!(summary["data"][0]["itemCount"], 0);
+    let checklist = payload(
+        relay
+            .tool(access, "checklist_show", json!({"list": LIST}))
+            .await,
+    );
+    assert_eq!(checklist["data"]["revision"], 8);
+    let changes = payload(
+        relay
+            .tool(
+                access,
+                "checklist_changes",
+                json!({"list": LIST, "revision": 4}),
+            )
+            .await,
+    );
+    assert_eq!(changes["data"]["historyPruned"], true);
+    assert_eq!(changes["data"]["events"][0]["revision"], 8);
+    assert_eq!(changes["data"]["events"].as_array().unwrap().len(), 1);
+    let update = json!({"chat": "fixture", "list": LIST, "action": "add", "item": "A new item"});
+    let mail_send =
+        json!({"chat": "fixture", "to": "@onboarding", "text": "marker", "request_reply": true});
+    let mail_read = json!({"chat": "fixture"});
+    let mail_reply = json!({"chat": "fixture", "reply_id": "0123456789abcdef0123456789abcdef", "text": "response"});
+    for (name, args, expected) in [
+        ("checklist_update", update, checkpoint(9)),
+        (
+            "mail_send",
+            mail_send,
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "marker-id"}),
+        ),
+        (
+            "mail_read",
+            mail_read,
+            json!([{"from": "onboarding", "text": "response", "in_reply_to": "marker-id"}]),
+        ),
+        (
+            "mail_reply",
+            mail_reply,
+            json!({"acceptedByLocalInbox": ["onboarding"], "inReplyTo": "marker-id"}),
+        ),
+    ] {
+        let client = relay.tool(access, name, args.clone());
+        let mac = async {
+            let call = read_call(&mut link).await;
+            assert_eq!(call["operation"], json!({"name": name, "arguments": args}));
+            assert!(call["deadline_ms"].as_i64().unwrap() >= chrono::Utc::now().timestamp_millis());
+            let mut result = json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": expected}});
+            if name == "checklist_update" {
+                result["checklist"] = expected.clone();
+            }
+            write(&mut link, result).await;
+        };
+        let (actual, ()) = timeout(Duration::from_secs(3), async { tokio::join!(client, mac) })
+            .await
+            .unwrap();
+        assert_eq!(payload(actual), expected);
+    }
+    let checklist = payload(
+        relay
+            .tool(access, "checklist_show", json!({"list": LIST}))
+            .await,
+    );
+    assert_eq!(checklist["data"]["revision"], 9);
+    write(
+        &mut link,
+        json!({"type":"roster", "roster":[peer("cloud-second")]}),
+    )
+    .await;
+
+    let (failed, ()) = tokio::join!(
+        relay.tool(access, "mail_read", json!({"chat": "fixture"})),
+        async {
+            let _ = read_call(&mut link).await;
+            link.close(None).await.unwrap();
+        }
+    );
+    assert_eq!(failed["isError"], true);
+    assert_eq!(text(&failed), "the Mac is offline");
+    let stale = payload(relay.tool(access, "mail_roster", json!({})).await);
+    assert_eq!(stale["data"][0]["address"], "cloud-second");
+    let offline_update = relay
+        .tool(
+            access,
+            "checklist_update",
+            json!({
+                "chat": "fixture", "list": LIST, "action": "add", "item": "must not be applied"
+            }),
+        )
+        .await;
+    assert_eq!(text(&offline_update), "the Mac is offline");
+    let unchanged = payload(
+        relay
+            .tool(access, "checklist_show", json!({"list": LIST}))
+            .await,
+    );
+    assert_eq!(unchanged["data"]["revision"], 9);
+}
