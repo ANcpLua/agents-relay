@@ -27,7 +27,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "list": {
           "type": "string"
@@ -107,7 +107,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "to": {
           "type": "string",
@@ -143,7 +143,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         }
       },
       "required": [
@@ -166,7 +166,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "seconds": {
           "type": "integer",
@@ -195,7 +195,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "reply_id": {
           "type": "string"

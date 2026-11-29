@@ -469,7 +469,8 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     let instructions = init["instructions"].as_str().unwrap();
     assert!(
         [
-            "fable",
+            "no other conversation uses",
+            "share one inbox",
             "mail_roster",
             "mail_send",
             "request_reply",
