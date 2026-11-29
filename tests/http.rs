@@ -352,6 +352,14 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
         .await
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
+    let policy = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        policy.contains("form-action 'self' https://claude.ai;"),
+        "{policy}"
+    );
     assert!(page.text().await.unwrap().contains("Owner passphrase"));
     let bad_passphrase = relay.approve(&authorization, "wrong").await;
     assert_eq!(query(&bad_passphrase, "error"), "access_denied");

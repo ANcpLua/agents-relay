@@ -411,22 +411,25 @@ async fn authorize_page(
     if let Err(error) = validate_authorization(&state.auth, &input) {
         return error.respond(&state.auth, &input);
     }
+    let origin = Url::parse(&input.redirect_uri)
+        .expect("validated redirect URI")
+        .origin()
+        .ascii_serialization();
     let mut response = no_store(Html(format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
          <title>Agents Relay</title><h1>Connect to Agents Relay</h1>\
-         <p>The connector at <strong>{}</strong> will be able to read Vitals checklists, edit items and use agent mail.</p>\
+         <p>The connector at <strong>{origin}</strong> will be able to read Vitals checklists, edit items and use agent mail.</p>\
          <form method=\"post\"><label>Owner passphrase <input name=\"passphrase\" type=\"password\" autocomplete=\"current-password\" required></label>\
-         <button type=\"submit\">Authorize</button></form></html>",
-        Url::parse(&input.redirect_uri)
-            .expect("validated redirect URI")
-            .origin()
-            .ascii_serialization()
+         <button type=\"submit\">Authorize</button></form></html>"
     )));
+    // Browsers apply form-action to the redirect that answers the form, so the
+    // registered callback's origin must be allowed or the browser stays on this page.
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
-        ),
+        HeaderValue::from_str(&format!(
+            "default-src 'none'; frame-ancestors 'none'; form-action 'self' {origin}; base-uri 'none'"
+        ))
+        .expect("an ASCII origin is a valid header value"),
     );
     response.headers_mut().insert(
         header::REFERRER_POLICY,
