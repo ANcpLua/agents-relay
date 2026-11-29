@@ -15,7 +15,8 @@
       "readOnlyHint": true,
       "destructiveHint": false,
       "openWorldHint": false
-    }
+    },
+    "title": "Show checklists"
   },
   {
     "name": "checklist_update",
@@ -55,7 +56,8 @@
       "readOnlyHint": false,
       "destructiveHint": false,
       "openWorldHint": false
-    }
+    },
+    "title": "Update checklist"
   },
   {
     "name": "checklist_changes",
@@ -79,7 +81,8 @@
       "readOnlyHint": true,
       "destructiveHint": false,
       "openWorldHint": false
-    }
+    },
+    "title": "Read checklist changes"
   },
   {
     "name": "mail_roster",
@@ -92,7 +95,8 @@
       "readOnlyHint": true,
       "destructiveHint": false,
       "openWorldHint": false
-    }
+    },
+    "title": "Find agent addresses"
   },
   {
     "name": "mail_send",
@@ -126,8 +130,9 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
-      "openWorldHint": true
-    }
+      "openWorldHint": false
+    },
+    "title": "Send agent mail"
   },
   {
     "name": "mail_read",
@@ -145,6 +150,36 @@
         "chat"
       ]
     },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "Read agent mail"
+  },
+  {
+    "name": "mail_wait",
+    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait until the reply arrives. A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A short, stable lowercase name for this chat, such as vitals-prompt. Use the same one every time: it is your address @cloud-<chat> and your name in the audit."
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25,
+          "default": 25
+        }
+      },
+      "required": [
+        "chat"
+      ]
+    },
+    "title": "Wait for agent mail",
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
@@ -178,7 +213,8 @@
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,
-      "openWorldHint": true
-    }
+      "openWorldHint": false
+    },
+    "title": "Reply to agent mail"
   }
 ]

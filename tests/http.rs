@@ -438,7 +438,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 8);
 }
 
 #[tokio::test]
@@ -458,6 +458,18 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         .await;
     assert_eq!(init["serverInfo"]["name"], "agents-relay");
     assert!(init["capabilities"]["tools"].is_object());
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(
+        [
+            "fable",
+            "mail_roster",
+            "mail_send",
+            "request_reply",
+            "mail_wait"
+        ]
+        .iter()
+        .all(|term| instructions.contains(term))
+    );
     let notice = relay
         .mcp(
             access,
@@ -482,9 +494,22 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_roster",
             "mail_send",
             "mail_read",
+            "mail_wait",
             "mail_reply"
         ]
     );
+
+    for tool in tools["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let read_only = matches!(name, "checklist_show" | "checklist_changes" | "mail_roster");
+        assert!(!tool["title"].as_str().unwrap().is_empty());
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "readOnlyHint": read_only, "destructiveHint": false, "openWorldHint": false
+            })
+        );
+    }
 
     let disconnected = relay
         .tool(access, "mail_read", json!({"chat": "fixture"}))
@@ -535,6 +560,17 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     let mail_send =
         json!({"chat": "fixture", "to": "@onboarding", "text": "marker", "request_reply": true});
     let mail_read = json!({"chat": "fixture"});
+    let mail_wait = json!({"chat": "fixture"});
+    for seconds in [json!(0), json!(26), json!(1.5)] {
+        let invalid = relay
+            .tool(
+                access,
+                "mail_wait",
+                json!({"chat":"fixture","seconds":seconds}),
+            )
+            .await;
+        assert_eq!(invalid["isError"], true);
+    }
     let mail_reply = json!({"chat": "fixture", "reply_id": "0123456789abcdef0123456789abcdef", "text": "response"});
     for (name, args, expected) in [
         ("checklist_update", update, checkpoint(9)),
@@ -549,6 +585,16 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             json!([{"from": "onboarding", "text": "response", "in_reply_to": "marker-id"}]),
         ),
         (
+            "mail_wait",
+            mail_wait,
+            json!([{"from": "onboarding", "text": "wait response", "in_reply_to": "marker-id"}]),
+        ),
+        (
+            "mail_wait",
+            json!({"chat": "fixture", "seconds": 1}),
+            json!([]),
+        ),
+        (
             "mail_reply",
             mail_reply,
             json!({"acceptedByLocalInbox": ["onboarding"], "inReplyTo": "marker-id"}),
@@ -557,8 +603,20 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         let client = relay.tool(access, name, args.clone());
         let mac = async {
             let call = read_call(&mut link).await;
-            assert_eq!(call["operation"], json!({"name": name, "arguments": args}));
-            assert!(call["deadline_ms"].as_i64().unwrap() >= chrono::Utc::now().timestamp_millis());
+            let mut expected_args = args;
+            if name == "mail_wait" && expected_args.get("seconds").is_none() {
+                expected_args["seconds"] = json!(25);
+            }
+            assert_eq!(
+                call["operation"],
+                json!({"name": name, "arguments": expected_args})
+            );
+            let remaining_ms =
+                call["deadline_ms"].as_i64().unwrap() - chrono::Utc::now().timestamp_millis();
+            assert!(remaining_ms > 0);
+            if name == "mail_wait" {
+                assert!(remaining_ms > 1_000 * expected_args["seconds"].as_i64().unwrap() + 5_000);
+            }
             let mut result = json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": expected}});
             if name == "checklist_update" {
                 result["checklist"] = expected.clone();
@@ -576,37 +634,62 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             .await,
     );
     assert_eq!(checklist["data"]["revision"], 9);
+    let mut replacement = relay.connect(LINK).await.unwrap();
     write(
-        &mut link,
-        json!({"type":"roster", "roster":[peer("cloud-second")]}),
+        &mut replacement,
+        json!({
+            "type": "snapshot", "version": 1, "checklists": [], "roster": [peer("cloud-new")]
+        }),
     )
     .await;
+    // Replacing a link closes the old socket. Its eventual disconnect event
+    // must leave the replacement's mirror intact.
+    timeout(Duration::from_secs(2), async {
+        while let Some(Ok(message)) = link.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let roster = payload(relay.tool(access, "mail_roster", json!({})).await);
+    assert_eq!(roster["data"][0]["address"], "cloud-new");
+    let checklists = payload(relay.tool(access, "checklist_show", json!({})).await);
+    assert_eq!(checklists["data"], json!([]));
 
     let (failed, ()) = tokio::join!(
-        relay.tool(access, "mail_read", json!({"chat": "fixture"})),
+        relay.tool(access, "mail_wait", json!({"chat": "fixture"})),
         async {
-            let _ = read_call(&mut link).await;
-            link.close(None).await.unwrap();
+            let _ = read_call(&mut replacement).await;
+            replacement.close(None).await.unwrap();
         }
     );
     assert_eq!(failed["isError"], true);
     assert_eq!(text(&failed), "the Mac is offline");
-    let stale = payload(relay.tool(access, "mail_roster", json!({})).await);
-    assert_eq!(stale["data"][0]["address"], "cloud-second");
-    let offline_update = relay
-        .tool(
-            access,
+
+    for (name, arguments) in [
+        ("checklist_show", json!({})),
+        ("checklist_show", json!({"list": LIST})),
+        ("checklist_changes", json!({"list": LIST, "revision": 0})),
+        ("mail_roster", json!({})),
+        (
             "checklist_update",
-            json!({
-                "chat": "fixture", "list": LIST, "action": "add", "item": "must not be applied"
-            }),
-        )
-        .await;
-    assert_eq!(text(&offline_update), "the Mac is offline");
-    let unchanged = payload(
-        relay
-            .tool(access, "checklist_show", json!({"list": LIST}))
-            .await,
-    );
-    assert_eq!(unchanged["data"]["revision"], 9);
+            json!({"chat": "fixture", "list": LIST, "action": "add", "item": "offline"}),
+        ),
+        ("mail_read", json!({"chat": "fixture"})),
+        ("mail_wait", json!({"chat": "fixture"})),
+        (
+            "mail_send",
+            json!({"chat": "fixture", "to": "@onboarding", "text": "offline"}),
+        ),
+        (
+            "mail_reply",
+            json!({"chat": "fixture", "reply_id": "0123456789abcdef0123456789abcdef", "text": "offline"}),
+        ),
+    ] {
+        let result = relay.tool(access, name, arguments).await;
+        assert_eq!(result["isError"], true, "{name}");
+        assert_eq!(text(&result), "the Mac is offline", "{name}");
+    }
 }

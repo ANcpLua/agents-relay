@@ -117,6 +117,11 @@ async fn serve_link(mut socket: WebSocket, broker: Broker) {
         return;
     };
 
+    if !send_json(&mut socket, &ToMac::Heartbeat).await {
+        broker.disconnect(id).await;
+        return;
+    }
+
     let mut last_seen = Instant::now();
     let mut heartbeat = interval_at(last_seen + HEARTBEAT, HEARTBEAT);
     loop {

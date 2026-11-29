@@ -4,6 +4,11 @@ use uuid::Uuid;
 
 pub const VERSION: u8 = 1;
 pub const MAX_TEXT: usize = 16_000;
+const MAX_WAIT_SECONDS: u8 = 25;
+
+fn default_wait_seconds() -> u8 {
+    MAX_WAIT_SECONDS
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "name", content = "arguments", rename_all = "snake_case")]
@@ -23,6 +28,11 @@ pub enum Operation {
     },
     MailRead {
         chat: String,
+    },
+    MailWait {
+        chat: String,
+        #[serde(default = "default_wait_seconds")]
+        seconds: u8,
     },
     MailReply {
         chat: String,
@@ -45,6 +55,7 @@ impl Operation {
             Self::ChecklistUpdate { chat, .. }
             | Self::MailSend { chat, .. }
             | Self::MailRead { chat }
+            | Self::MailWait { chat, .. }
             | Self::MailReply { chat, .. } => chat,
         };
         let lower_or_digit = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
@@ -75,6 +86,9 @@ impl Operation {
                 if to.len() > 256 || !valid_text(to) || !valid_text(text) =>
             {
                 Err("invalid mail address or message")
+            }
+            Self::MailWait { seconds, .. } if !(1..=MAX_WAIT_SECONDS).contains(seconds) => {
+                Err("seconds must be an integer from 1 to 25")
             }
             Self::MailReply { reply_id, text, .. }
                 if reply_id.len() != 32

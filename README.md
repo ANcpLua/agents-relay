@@ -1,6 +1,6 @@
 # Agents Relay
 
-Agents Relay gives the owner’s remote MCP chats the same seven Vitals checklist and
+Agents Relay gives the owner’s remote MCP chats the same eight Vitals checklist and
 agent-mail tools as the Mac’s `local-agents` server. A remote chat uses a stable
 short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Human steering
 comes from user-marked checklist events.
@@ -8,19 +8,29 @@ comes from user-marked checklist events.
 ## Runtime
 
 - `/mcp` serves authenticated Streamable HTTP. The read tools return `data` and a
-  `mirroredAt` timestamp. If the Mac disconnects, reads can use the last received
-  mirror until the relay restarts.
+  `mirroredAt` timestamp while the link is live. The relay drops both mirrors on
+  disconnect, and every tool returns `the Mac is offline`.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
   The Mac opens the connection and provides a full snapshot before the relay handles
-  writes. The frame contract is [schema/link-v1.json](schema/link-v1.json).
+  tools. The frame contract is [schema/link-v1.json](schema/link-v1.json).
 - Checklist updates and mailbox operations run on the Mac. Without a link these
-  tools return `the Mac is offline`. A call has a 30-second deadline. If a link
+  calls fail. Regular calls have a 30-second deadline. A mail wait allows at least
+  eight seconds beyond the requested wait for transport and process overhead. If a link
   drops during a call or the call times out, check the checklist or inbox before
   retrying because work already started on the Mac can still complete.
 - `/health` reports process readiness, including while the Mac is offline. Use
   one replica. The process holds the mirror and in-flight requests in memory.
   Checklist contents and the peer roster are available to any connected client
   the owner has authorized.
+
+## Waiting for a reply
+
+Keep a stable `chat` name such as `fable`. Find the recipient in `mail_roster`
+and call `mail_send` with `request_reply: true`. Call `mail_wait` until a record's
+`in_reply_to` matches the send receipt's `requestID`. Each wait accepts 1 to 25
+seconds and defaults to 25. It returns the same records as `mail_read`. A woken
+agent can take several minutes, so repeat the wait after an empty batch or
+unrelated mail.
 
 ## OAuth
 
@@ -66,7 +76,7 @@ and provision these as runtime variables. [Railway Dockerfiles](https://docs.rai
 | `PUBLIC_URL` | Canonical HTTPS origin. Defaults to `https://agents.otel.cc`. |
 
 In Vitals, point the registry’s file entry named **Agents Relay Link Token** at
-the token file and configure the link URL. [Vitals hosted agents setup](https://github.com/ANcpLua/vitals#hosted-agents)
+the token file, then turn on **Hosted agents** in the Vitals menu. [Vitals hosted agents setup](https://github.com/ANcpLua/vitals#hosted-agents)
 
 ## Local verification
 

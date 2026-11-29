@@ -101,7 +101,14 @@ impl Broker {
 
     pub async fn call(&self, operation: Operation) -> ToolResult {
         let id = Uuid::new_v4();
-        let deadline = Instant::now() + CALL_TIMEOUT;
+        // Give the inbox process time to start and return its records after the wait.
+        let timeout = match &operation {
+            Operation::MailWait { seconds, .. } => {
+                CALL_TIMEOUT.max(Duration::from_secs(u64::from(*seconds) + 8))
+            }
+            _ => CALL_TIMEOUT,
+        };
+        let deadline = Instant::now() + timeout;
         let result = timeout_at(
             deadline,
             self.ask(|reply| Event::Call(id, deadline, operation, reply)),
@@ -229,6 +236,8 @@ impl State {
 
     fn drop_connection(&mut self) {
         self.connection = None;
+        self.checklists = None;
+        self.roster = None;
         for (_, (_, reply)) in self.calls.drain() {
             let _ = reply.send(Err(OFFLINE.into()));
         }
@@ -325,7 +334,7 @@ impl State {
     }
 
     fn read(&self, read: Read) -> ToolResult {
-        let missing = || "no mirror has been received from the Mac".to_owned();
+        let missing = || OFFLINE.to_owned();
         if matches!(read, Read::Roster) {
             let mirror = self.roster.as_ref().ok_or_else(missing)?;
             return Ok(mirror.answer(&mirror.data));
