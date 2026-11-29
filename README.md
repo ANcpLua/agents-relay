@@ -63,10 +63,12 @@ Sources checked November 29, 2026
 ## Railway configuration
 
 The Dockerfile builds the locked Rust binary and runs it as an unprivileged user.
-Railway supplies `PORT`. For a new service use [.railway/railway.ts](.railway/railway.ts).
-[railway.json](railway.json) contains the equivalent legacy service settings for
-an existing Config as Code service. Set the public endpoint to `agents.otel.cc`
-and provision these as runtime variables. [Railway Dockerfiles](https://docs.railway.com/builds/dockerfiles), [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference), [Railway Config as Code](https://docs.railway.com/config-as-code)
+Railway supplies `PORT`. [.railway/railway.ts](.railway/railway.ts) declares the
+service, its health check, replica and the `agents.otel.cc` domain as Railway
+Infrastructure as Code; it leaves variables unmanaged, so the secrets below live only
+on Railway. `bun install` adds the SDK that `railway config plan` and
+`railway config apply` need. Deploy the checked-out source with `railway up --ci`.
+The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dockerfiles](https://docs.railway.com/builds/dockerfiles), [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference)
 
 | Variable | Purpose |
 | --- | --- |
@@ -76,7 +78,7 @@ and provision these as runtime variables. [Railway Dockerfiles](https://docs.rai
 | `PUBLIC_URL` | Canonical HTTPS origin. Defaults to `https://agents.otel.cc`. |
 
 In Vitals, point the registry’s file entry named **Agents Relay Link Token** at
-the token file, then turn on **Hosted agents** in the Vitals menu. [Vitals hosted agents setup](https://github.com/ANcpLua/vitals#hosted-agents)
+the token file, then click the **RELAY** badge at the top of the Vitals menu. [Vitals hosted agents setup](https://github.com/ANcpLua/vitals#hosted-agents)
 
 ## Local verification
 
