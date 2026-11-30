@@ -20,7 +20,7 @@
   },
   {
     "name": "checklist_update",
-    "description": "Add an item to a checklist, or check or uncheck one, under your chat name.",
+    "description": "Add an item to a checklist, check or uncheck one, or assign one, under your chat name. An added item that starts with \"Human:\" waits for the person; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows the person these items in one place.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -37,12 +37,14 @@
           "enum": [
             "add",
             "check",
-            "uncheck"
+            "uncheck",
+            "assign_human",
+            "assign_agents"
           ]
         },
         "item": {
           "type": "string",
-          "description": "Item ID for check or uncheck; text for add."
+          "description": "Text for add; item ID for every other action."
         }
       },
       "required": [

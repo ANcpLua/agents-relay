@@ -234,7 +234,9 @@
               "enum": [
                 "add",
                 "check",
-                "uncheck"
+                "uncheck",
+                "assign_human",
+                "assign_agents"
               ]
             },
             "item": {

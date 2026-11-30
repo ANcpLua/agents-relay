@@ -50,6 +50,10 @@ pub enum ChecklistAction {
     Add,
     Check,
     Uncheck,
+    /// The item waits for the person from now on (Vitals shows it under Waiting for you).
+    AssignHuman,
+    /// The item is an agent's again.
+    AssignAgents,
 }
 
 impl Operation {
@@ -81,7 +85,11 @@ impl Operation {
                 ..
             } if !valid_text(item) => Err("invalid checklist item text"),
             Self::ChecklistUpdate {
-                action: ChecklistAction::Check | ChecklistAction::Uncheck,
+                action:
+                    ChecklistAction::Check
+                    | ChecklistAction::Uncheck
+                    | ChecklistAction::AssignHuman
+                    | ChecklistAction::AssignAgents,
                 item,
                 ..
             } if Uuid::parse_str(item).is_err() => Err("item must be a UUID"),
@@ -193,4 +201,43 @@ pub enum Read {
     Checklist(Uuid),
     Changes { list: Uuid, revision: u64 },
     Roster,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn update(action: &str, item: &str) -> Result<Operation, serde_json::Error> {
+        serde_json::from_value(json!({
+            "name": "checklist_update",
+            "arguments": {
+                "chat": "fixture",
+                "list": "0d0a2e9c-5f0b-4d53-9a35-8a1c1b0a7e11",
+                "action": action,
+                "item": item,
+            }
+        }))
+    }
+
+    #[test]
+    fn assigning_names_the_item_by_its_id() {
+        let id = "7f2b6a51-3c1e-4d2a-9b77-2d1f0c9e4a10";
+        for action in ["assign_human", "assign_agents", "check", "uncheck"] {
+            assert_eq!(update(action, id).unwrap().validate(), Ok(()), "{action}");
+            assert_eq!(
+                update(action, "Human: choose the day").unwrap().validate(),
+                Err("item must be a UUID"),
+                "{action}"
+            );
+        }
+        assert_eq!(
+            update("add", "Human: choose the day").unwrap().validate(),
+            Ok(())
+        );
+        assert!(update("assign", id).is_err());
+
+        let sent = serde_json::to_value(update("assign_human", id).unwrap()).unwrap();
+        assert_eq!(sent["arguments"]["action"], "assign_human");
+    }
 }
