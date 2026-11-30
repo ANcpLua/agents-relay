@@ -500,6 +500,10 @@
         },
         "done": {
           "type": "boolean"
+        },
+        "forHuman": {
+          "type": "boolean",
+          "description": "True while the item waits for the person. Vitals sets it since 74d6c14 (2026-11-30); the relay passes it through."
         }
       },
       "required": [
