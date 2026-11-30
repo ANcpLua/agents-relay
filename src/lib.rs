@@ -51,7 +51,7 @@ pub fn app(
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .with_allowed_hosts([auth.authority()])
-            .with_allowed_origins(["https://chatgpt.com:443", "https://claude.ai:443"])
+            .with_allowed_origins(["https://claude.ai:443"])
             .with_max_request_body_bytes(128 * 1024),
     );
     let state = OAuth {

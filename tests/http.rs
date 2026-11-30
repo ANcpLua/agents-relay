@@ -325,10 +325,13 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
     for callback in [
         "https://chatgpt.com/connector_platform_oauth_redirect",
         "https://chatgpt.com/connector/oauth/sample-id",
+        "http://127.0.0.1:8765/callback",
+        "http://localhost:8765/callback",
     ] {
         assert_eq!(
             relay.register(callback, "none").await.status(),
-            StatusCode::CREATED
+            StatusCode::BAD_REQUEST,
+            "{callback}"
         );
     }
     let rejected = relay

@@ -152,26 +152,11 @@ impl Auth {
         {
             return false;
         }
-        if url.scheme() == "http" && loopback(&url) {
-            // Native MCP clients use loopback listeners. Each registered redirect stays exact.
-            return url.port().is_some();
-        }
-        if url.scheme() != "https" || url.port().is_some() {
-            return false;
-        }
-        match (url.host_str(), url.path()) {
-            (Some("claude.ai"), "/api/mcp/auth_callback")
-            | (Some("chatgpt.com"), "/connector_platform_oauth_redirect") => true,
-            (Some("chatgpt.com"), path) => {
-                path.strip_prefix("/connector/oauth/").is_some_and(|id| {
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-                })
-            }
-            _ => false,
-        }
+        // Claude only (the human, 2026-11-30): claude.ai's connector is the one client.
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.host_str() == Some("claude.ai")
+            && url.path() == "/api/mcp/auth_callback"
     }
 
     fn mint_tokens(&self, client_id: &str) -> Response {

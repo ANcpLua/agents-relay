@@ -41,19 +41,19 @@ The relay advertises RFC 9728 protected resource metadata and RFC 8414
 authorization server metadata. It supports RFC 7591 Dynamic Client Registration
 with S256 PKCE, exact redirect URI matching, RFC 9207 issuer identification and
 resource-bound access tokens. The owner enters the passphrase at the relay.
-Choose automatic registration in Claude. In ChatGPT, select OAuth with Dynamic
-Client Registration. The relay accepts the documented Claude and ChatGPT
-callbacks and explicit loopback callback ports for native clients.
+Choose automatic registration in Claude. The relay registers only claude.ai's
+connector callback, `https://claude.ai/api/mcp/auth_callback`: since 2026-11-30 it
+accepts no ChatGPT and no loopback clients, so the Mac's agents take requests from
+Claude chats only.
 
 Registered clients and bearer tokens use the server signing key and survive a
 restart. Authorization codes are one-time and expire after two minutes. Access
 tokens last an hour. Refresh tokens last 90 days and are renewable. Keep the same
-signing key across deploys. Rotating it revokes every existing token and client ID.
+signing key across deploys. Rotating it revokes every existing token and client ID;
+it was rotated on 2026-11-30 to end any registration made while ChatGPT was allowed.
 
 Sources checked November 29, 2026
 
-- OpenAI documents the ChatGPT and Codex authentication contract, resource binding,
-  DCR and callback issuer identification. [OpenAI authentication docs](https://developers.openai.com/plugins/build/auth)
 - Anthropic documents automatic registration and Claude’s connector callback.
   [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
 - MCP specifies the discovery and PKCE requirements. The official Rust SDK handles
@@ -94,4 +94,5 @@ BIND_ADDRESS=127.0.0.1 PORT=8080 PUBLIC_URL=http://127.0.0.1:8080 cargo run --lo
 ```
 
 Use `ws://127.0.0.1:8080/link` in Vitals and `http://127.0.0.1:8080/mcp` in a
-local OAuth test client.
+local OAuth test client. Register the claude.ai callback and read the code from the
+`303` response's `Location` header instead of following it, as `tests/http.rs` does.
