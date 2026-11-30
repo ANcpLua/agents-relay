@@ -25,6 +25,9 @@ pub enum Operation {
         text: String,
         #[serde(default)]
         request_reply: bool,
+        /// One recipient answers before its next tool call (`agent-mail send --urgent`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        urgent: bool,
     },
     MailRead {
         chat: String,
@@ -82,6 +85,9 @@ impl Operation {
                 item,
                 ..
             } if Uuid::parse_str(item).is_err() => Err("item must be a UUID"),
+            Self::MailSend {
+                to, urgent: true, ..
+            } if matches!(to.as_str(), "all" | "@all") => Err("urgent needs one address, not all"),
             Self::MailSend { to, text, .. }
                 if to.len() > 256 || !valid_text(to) || !valid_text(text) =>
             {

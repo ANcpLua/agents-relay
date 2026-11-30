@@ -282,6 +282,10 @@
             "request_reply": {
               "type": "boolean",
               "default": false
+            },
+            "urgent": {
+              "type": "boolean",
+              "default": false
             }
           },
           "required": [

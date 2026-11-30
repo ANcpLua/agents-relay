@@ -119,6 +119,10 @@
         "request_reply": {
           "type": "boolean",
           "description": "Keep it visible until answered."
+        },
+        "urgent": {
+          "type": "boolean",
+          "description": "Only when you are blocked until one address answers: it reads this before other mail and answers before its next tool call, or says why it cannot yet and when it will. Implies request_reply. Not for all."
         }
       },
       "required": [

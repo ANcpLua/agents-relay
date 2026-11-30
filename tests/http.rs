@@ -572,6 +572,15 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     let update = json!({"chat": "fixture", "list": LIST, "action": "add", "item": "A new item"});
     let mail_send =
         json!({"chat": "fixture", "to": "@onboarding", "text": "marker", "request_reply": true});
+    let urgent_send = json!({"chat": "fixture", "to": "@onboarding", "text": "blocked", "request_reply": true, "urgent": true});
+    let urgent_all = relay
+        .tool(
+            access,
+            "mail_send",
+            json!({"chat": "fixture", "to": "all", "text": "blocked", "urgent": true}),
+        )
+        .await;
+    assert_eq!(urgent_all["isError"], true);
     let mail_read = json!({"chat": "fixture"});
     let mail_wait = json!({"chat": "fixture"});
     for seconds in [json!(0), json!(26), json!(1.5)] {
@@ -591,6 +600,11 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_send",
             mail_send,
             json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "marker-id"}),
+        ),
+        (
+            "mail_send",
+            urgent_send,
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "urgent-id"}),
         ),
         (
             "mail_read",
