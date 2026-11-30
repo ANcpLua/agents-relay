@@ -5,6 +5,9 @@ agent-mail tools as the Mac’s `local-agents` server. A remote chat uses a stab
 short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Human steering
 comes from user-marked checklist events.
 
+For incidents, see [RUNBOOK.md](RUNBOOK.md): what an agent on the Mac does without waking
+the owner, and what waits for them.
+
 ## Runtime
 
 - `/mcp` serves authenticated Streamable HTTP. The read tools return `data` and a
