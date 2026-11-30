@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::watch,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -28,6 +29,7 @@ struct Relay {
     base: String,
     client: Client,
     server: JoinHandle<()>,
+    stop: watch::Sender<bool>,
 }
 
 impl Drop for Relay {
@@ -43,7 +45,8 @@ impl Relay {
 
     fn listen(listener: TcpListener) -> Self {
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = agents_relay::app(&base, OWNER, LINK, KEY).unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let app = agents_relay::app(&base, OWNER, LINK, KEY, stopping).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::builder()
             .redirect(Policy::none())
@@ -54,6 +57,7 @@ impl Relay {
             base,
             client,
             server,
+            stop,
         }
     }
 
@@ -701,4 +705,37 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         assert_eq!(result["isError"], true, "{name}");
         assert_eq!(text(&result), "the Mac is offline", "{name}");
     }
+}
+
+#[tokio::test]
+async fn stopping_closes_the_mac_link_so_vitals_moves_on() {
+    let relay = Relay::start().await;
+    let mut link = relay.connect(LINK).await.unwrap();
+    write(
+        &mut link,
+        json!({"type": "snapshot", "version": 1, "checklists": [], "roster": []}),
+    )
+    .await;
+    let heartbeat = timeout(Duration::from_secs(2), link.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(heartbeat, Message::Text(_)), "{heartbeat:?}");
+
+    relay.stop.send(true).unwrap();
+    let close = timeout(Duration::from_secs(2), async {
+        loop {
+            match link.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(_)) => continue,
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(u16::from(close.code), 1001);
+    assert!(relay.connect(LINK).await.is_err());
 }

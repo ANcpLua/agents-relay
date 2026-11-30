@@ -9,7 +9,7 @@ use axum::{
     Router,
     extract::{
         DefaultBodyLimit, Request, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket, close_code},
     },
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -20,7 +20,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Instant, interval_at, timeout},
 };
 use uuid::Uuid;
@@ -39,6 +39,7 @@ pub fn app(
     passphrase: &str,
     link_token: &str,
     signing_key: &str,
+    stopping: watch::Receiver<bool>,
 ) -> Result<Router, &'static str> {
     let auth = Auth::new(issuer, passphrase, link_token, signing_key)?;
     let broker = Broker::start();
@@ -61,7 +62,13 @@ pub fn app(
         .route_service("/mcp", transport)
         .route_layer(middleware::from_fn_with_state(auth, authorize_mcp))
         .route("/health", get(|| async { StatusCode::OK }))
-        .route("/link", get(link).with_state(state.clone()))
+        .route(
+            "/link",
+            get(link).with_state(LinkState {
+                oauth: state.clone(),
+                stopping,
+            }),
+        )
         .merge(oauth::routes(state).layer(DefaultBodyLimit::max(32 * 1024))))
 }
 
@@ -80,11 +87,23 @@ async fn authorize_mcp(State(auth): State<Auth>, request: Request, next: Next) -
     response
 }
 
+#[derive(Clone)]
+struct LinkState {
+    oauth: OAuth,
+    stopping: watch::Receiver<bool>,
+}
+
 async fn link(
-    State(state): State<OAuth>,
+    State(LinkState {
+        oauth: state,
+        stopping,
+    }): State<LinkState>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if *stopping.borrow() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if !state.auth.verify_link(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -94,10 +113,10 @@ async fn link(
     upgrade
         .max_frame_size(MAX_FRAME_BYTES)
         .max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_link(socket, state.broker))
+        .on_upgrade(move |socket| serve_link(socket, state.broker, stopping))
 }
 
-async fn serve_link(mut socket: WebSocket, broker: Broker) {
+async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::Receiver<bool>) {
     // Do not displace a healthy link until the newcomer supplies a valid full snapshot.
     let initial = timeout(SOCKET_WRITE_TIMEOUT, socket.recv()).await;
     let Ok(Some(Ok(Message::Text(text)))) = initial else {
@@ -128,6 +147,17 @@ async fn serve_link(mut socket: WebSocket, broker: Broker) {
         tokio::select! {
             biased;
             _ = &mut replaced => break,
+            true = async { stopping.wait_for(|stopping| *stopping).await.is_ok() } => {
+                let _ = send(
+                    &mut socket,
+                    Message::Close(Some(CloseFrame {
+                        code: close_code::AWAY,
+                        reason: "relay restarting".into(),
+                    })),
+                )
+                .await;
+                break;
+            }
             _ = heartbeat.tick() => {
                 if last_seen.elapsed() >= HEARTBEAT * 3
                     || !send(&mut socket, Message::Ping(Vec::new().into())).await

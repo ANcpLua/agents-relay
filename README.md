@@ -10,6 +10,9 @@ comes from user-marked checklist events.
 - `/mcp` serves authenticated Streamable HTTP. The read tools return `data` and a
   `mirroredAt` timestamp while the link is live. The relay drops both mirrors on
   disconnect, and every tool returns `the Mac is offline`.
+- On `SIGTERM`, which Railway sends when a newer deployment takes over, the relay closes
+  the Mac link with code 1001 and refuses new links, so Vitals reconnects to the new
+  deployment within seconds instead of staying on the old one until it is killed.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
   The Mac opens the connection and provides a full snapshot before the relay handles
   tools. The frame contract is [schema/link-v1.json](schema/link-v1.json).
