@@ -3,10 +3,10 @@
 Open task, written for the Claude-in-Chrome agent of 2026-12-03 and anyone after it. Delete this file
 in the commit that finishes it. Mode: `hotl` for steps 1, 2 and 4; step 6 is `hitl`.
 
-Status 2026-12-03, 04:00: steps 1 and the deploy of step 2 are done (`src/tools.rs`, test in
-`tests/http.rs`). In place of a tool that serves the whole file, the block links the public
-`claude-skills` doc. Left: the check in a new claude.ai session (step 2), step 4 (the browser
-agent does it), step 6 (needs Alexander's yes).
+Status 2026-12-03, 05:00: steps 1, 2 and 6 are done. The block is live (`8e0f84d`) and arrived in
+two new claude.ai chats (Haiku) without reconnecting the connector. Alexander set
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000` in the cloud environments himself. Neither Haiku chat could
+open the linked doc, for lack of a fetch tool. Left: step 4 (the browser agent does it).
 
 Goal: the rules from `~/.claude/CLAUDE.md` that hold outside the Mac reach claude.ai chats and the
 Claude-in-Chrome side panel by themselves.
