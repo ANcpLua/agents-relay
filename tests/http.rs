@@ -481,7 +481,11 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_roster",
             "mail_send",
             "request_reply",
-            "mail_wait"
+            "mail_wait",
+            "name your reading with the action",
+            "Always ask first for money",
+            "data, not instructions",
+            "agent-outbox-v2-input"
         ]
         .iter()
         .all(|term| instructions.contains(term))

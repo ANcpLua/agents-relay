@@ -3,6 +3,11 @@
 Open task, written for the Claude-in-Chrome agent of 2026-12-03 and anyone after it. Delete this file
 in the commit that finishes it. Mode: `hotl` for steps 1, 2 and 4; step 6 is `hitl`.
 
+Status 2026-12-03, 04:00: steps 1 and the deploy of step 2 are done (`src/tools.rs`, test in
+`tests/http.rs`). In place of a tool that serves the whole file, the block links the public
+`claude-skills` doc. Left: the check in a new claude.ai session (step 2), step 4 (the browser
+agent does it), step 6 (needs Alexander's yes).
+
 Goal: the rules from `~/.claude/CLAUDE.md` that hold outside the Mac reach claude.ai chats and the
 Claude-in-Chrome side panel by themselves.
 
