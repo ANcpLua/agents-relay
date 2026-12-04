@@ -536,7 +536,12 @@ async fn token(
 fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Option<String> {
     let (id, supplied, method) = if let Some(header) = headers.get(header::AUTHORIZATION) {
         // One secret per request. Some clients repeat their ID in the body (RFC 6749 3.2.1).
-        if input.client_secret.is_some() {
+        // An empty body field carries no secret.
+        if input
+            .client_secret
+            .as_deref()
+            .is_some_and(|body| !body.is_empty())
+        {
             return None;
         }
         let (scheme, encoded) = header.to_str().ok()?.split_once(' ')?;

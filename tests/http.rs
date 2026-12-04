@@ -832,3 +832,43 @@ async fn confidential_client_may_send_its_secret_either_way() {
         assert_eq!(response.status(), expected, "{password:?} basic={basic}");
     }
 }
+
+#[tokio::test]
+async fn basic_authentication_rejects_a_second_secret_and_another_id() {
+    let relay = Relay::start().await;
+    let client: Value = relay
+        .register(CALLBACK, "client_secret_post")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let id = client["client_id"].as_str().unwrap();
+    let secret = client["client_secret"].as_str().unwrap();
+    for (body_id, body_secret, expected) in [
+        (id, "", StatusCode::OK),
+        (id, secret, StatusCode::UNAUTHORIZED),
+        ("another", "", StatusCode::UNAUTHORIZED),
+    ] {
+        let code = query(
+            &relay.approve(&relay.authorize_url(id, "S256"), OWNER).await,
+            "code",
+        );
+        let response = relay
+            .client
+            .post(format!("{}/token", relay.base))
+            .basic_auth(id, Some(secret))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", body_id),
+                ("client_secret", body_secret),
+                ("code", code.as_str()),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", VERIFIER),
+                ("resource", relay.resource().as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{body_id} {body_secret}");
+    }
+}
