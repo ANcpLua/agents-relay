@@ -41,7 +41,7 @@ planned it. Run it after prompt 4. Check every fact below before you rely on it.
    `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`.
 4. **Commit and push main.** Stage by name.
 5. **Deploy once with `railway up --ci`,** with the same checks and the same rollback as prompt 4,
-   step 7.
+   step 8.
 6. **Close the door on the Mac.**
    - Remove the `mac-agents` entry from `~/.gemini/config/mcp_config.json` and keep
      `local-agents`. Claude.app also writes nearby configuration, so edit only that entry.
