@@ -1,12 +1,12 @@
 # Agents Relay
 
-Agents Relay gives the human’s remote MCP chats the same eight Vitals checklist and
+Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklist and
 agent-mail tools as the Mac’s `local-agents` server. A remote chat uses a stable
-short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Human steering
-comes from user-marked checklist events.
+short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Alexander’s steering
+comes from checklist events whose actor Vitals marks as human (`actor.human`).
 
 For incidents, see [RUNBOOK.md](RUNBOOK.md): what an agent on the Mac does without waking
-the human, and what waits for them.
+Alexander, and what waits for them.
 
 ## Runtime
 
@@ -27,7 +27,7 @@ the human, and what waits for them.
 - `/health` reports process readiness, including while the Mac is offline. Use
   one replica. The process holds the mirror and in-flight requests in memory.
   Checklist contents and the peer roster are available to any connected client
-  the human has authorized.
+  Alexander has authorized.
 
 ## Waiting for a reply
 
@@ -45,7 +45,7 @@ expired, the wake re-reads its whole context at full price. Vitals refuses such 
 `mail_send` (since ANcpLua/vitals pull request 3, 2026-12-04) and the relay returns its
 reason word for word: the idle time, about how many tokens a wake would re-read and the
 addresses that are live. The sender picks one of those or queues the work in the Agent
-Outbox. `wake_cold: true` sends anyway, for the one session the person named; the relay
+Outbox. `wake_cold: true` sends anyway, for the one session Alexander named; the relay
 refuses it together with `all` and otherwise passes it to the Mac. A Vitals from before
 that change ignores the argument and wakes as before.
 
@@ -54,11 +54,11 @@ that change ignores the argument and wakes as before.
 The relay advertises RFC 9728 protected resource metadata and RFC 8414
 authorization server metadata. It supports RFC 7591 Dynamic Client Registration
 with S256 PKCE, exact redirect URI matching, RFC 9207 issuer identification and
-resource-bound access tokens. The human enters the passphrase at the relay.
+resource-bound access tokens. Alexander enters the passphrase at the relay.
 Choose automatic registration in Claude. The relay registers three callbacks (since
 2026-12-04): claude.ai's connector, `https://claude.ai/api/mcp/auth_callback`, and
 Neon in Antigravity, `https://antigravity.google/oauth-callback`, which Google
-publishes in `https://antigravity.google/oauth/client-metadata.json`, and the human's
+publishes in `https://antigravity.google/oauth/client-metadata.json`, and Alexander's
 custom app in Gemini web, `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb`
 (copied from its connect dialog; a new app there gets a new address). It accepts no
 ChatGPT and no loopback clients. Neon picks a chat name that starts with `neon-`, so
@@ -93,7 +93,7 @@ The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dock
 
 | Variable | Purpose |
 | --- | --- |
-| `OWNER_PASSPHRASE` | Private passphrase the human enters to authorize a connector |
+| `OWNER_PASSPHRASE` | Private passphrase Alexander enters to authorize a connector |
 | `LINK_TOKEN` | Bearer token shared with Vitals, stored in an owner-only file |
 | `SIGNING_KEY` | Random server secret with at least 32 bytes |
 | `PUBLIC_URL` | Canonical HTTPS origin. Defaults to `https://agents.otel.cc`. |

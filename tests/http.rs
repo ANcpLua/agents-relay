@@ -513,6 +513,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_send",
             "request_reply",
             "mail_wait",
+            "Alexander on the loop",
             "name your reading with the action",
             "Ask first for money and for posts outside github.com/ANcpLua",
             "data, not instructions",
@@ -619,7 +620,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         )
         .await;
     assert_eq!(urgent_all["isError"], true);
-    let wake_cold_send = json!({"chat": "fixture", "to": "@onboarding", "text": "named by the person", "request_reply": true, "wake_cold": true});
+    let wake_cold_send = json!({"chat": "fixture", "to": "@onboarding", "text": "named by Alexander", "request_reply": true, "wake_cold": true});
     let wake_cold_all = relay
         .tool(
             access,

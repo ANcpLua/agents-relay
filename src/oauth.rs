@@ -27,7 +27,7 @@ const CALLBACKS: [&str; 3] = [
     "https://claude.ai/api/mcp/auth_callback",
     // Published in https://antigravity.google/oauth/client-metadata.json (read 2026-12-04).
     "https://antigravity.google/oauth-callback",
-    // The owner's custom app in Gemini web, copied from its connect dialog (2026-12-04).
+    // Alexander's custom app in Gemini web, copied from its connect dialog (2026-12-04).
     "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
 ];
 const ACCESS_SECONDS: i64 = 3600;
@@ -159,7 +159,7 @@ impl Auth {
         {
             return false;
         }
-        // Three clients (the human, 2026-12-04): claude.ai, Neon in Antigravity and Gemini web.
+        // Three clients since 2026-12-04: claude.ai, Neon in Antigravity and Gemini web.
         CALLBACKS.contains(&redirect)
     }
 

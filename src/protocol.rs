@@ -54,7 +54,7 @@ pub enum ChecklistAction {
     Add,
     Check,
     Uncheck,
-    /// The item waits for the person from now on (Vitals shows it under Waiting for you).
+    /// The item waits for Alexander from now on (Vitals shows it under Waiting for you).
     AssignHuman,
     /// The item is an agent's again.
     AssignAgents,
