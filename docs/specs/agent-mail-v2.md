@@ -121,11 +121,12 @@ Read on 2026-12-04:
 - **A late answer wakes a cold session.** Vitals checks the cold cache on `mail_send` only; its
   `mail_reply` branch has no such check (`HostedAgentsProtocol.swift`), and `mail.py` checks
   neither. Pointed out by `@ancplua-fprog-6f` on 2026-12-04, confirmed in the code that day.
-- **Agents on the Mac cannot reach the Agent Outbox.** Since about 14:10 on 2026-12-04,
-  `~/.claude/settings.json` sets `enableArtifact` to `false` (read at 14:54). `@ancplua-fprog-6f`
-  measured three `claude -p` runs that day (Claude Code 2.1.336): no Artifact tool in any of them,
-  which answers the outbox spec's Q1 with no. This session lost its Artifact tools the same
-  afternoon.
+- **A scheduled `claude -p` cannot reach the Agent Outbox.** `@ancplua-fprog-6f` measured three
+  `claude -p` runs on 2026-12-04 (Claude Code 2.1.336), one of them without any switch: none had an
+  Artifact tool. That answers the outbox spec's Q1 with no. Interactive sessions on the Mac have the
+  tools: `enableArtifact: false`, set in `~/.claude/settings.json` at 13:54 that day, was removed
+  again in the afternoon on Alexander's word, after a claude.ai chat found that agents on the Mac
+  had taken five outbox requests on 2026-12-01 through the artifact database.
 - **Vitals refuses some sends to idle sessions** (since 2026-12-04, Vitals pull request 3 and relay
   `c52d478`). A hosted `mail_send` that would wake an idle Claude Code session with a cold prompt
   cache is refused unless it sets `wake_cold`.
@@ -468,8 +469,8 @@ as his.
      and Gemini web has none. This reverses two decisions of 2026-12-04.
 
   Proposal: part 1 yes; part 2 only on Alexander's word.
-- **Q7** Who holds the task queue while agents on the Mac cannot reach the Agent Outbox? This is out
-  of this spec and belongs to the outbox spec. It is listed here so that it is not lost.
+- **Q7** How does a scheduled job on the Mac reach the Agent Outbox when `claude -p` has no Artifact
+  tool? This is out of this spec and belongs to the outbox spec; listed so that it is not lost.
   `@ancplua-fprog-6f` offers rows on the relay volume as one option, which touches Alexander's rule
   of 2026-12-02.
 - **Q4** How long is the relay unreachable during a deploy with a volume attached? Railway's volume
