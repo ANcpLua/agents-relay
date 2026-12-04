@@ -971,22 +971,21 @@ impl State {
         }
 
         let req_info = self.store.lookup_request(&reply_id);
-        let (thread, hop) = match &req_info {
-            Some(info) => (info.thread.clone(), info.hop.saturating_add(1)),
-            None => self.store.next_send_thread(&chat, now_ts),
+        let (thread_opt, hop_opt) = match &req_info {
+            Some(info) => (Some(info.thread.clone()), Some(info.hop.saturating_add(1))),
+            // Unknown/pre-v2 request owned by the Mac: let agent-mail resolve its real thread/hop
+            // instead of fabricating a hop-6 stop against a raw reply_id.
+            None => (None, None),
         };
 
-        if Store::check_hop_limit(hop) {
-            let target_label = req_info
-                .as_ref()
-                .map(|info| {
-                    if info.asker_local {
-                        info.asker_chat.clone()
-                    } else {
-                        format!("cloud-{}", info.asker_chat)
-                    }
-                })
-                .unwrap_or_else(|| reply_id.clone());
+        if let (Some(info), Some(hop)) = (&req_info, hop_opt)
+            && Store::check_hop_limit(hop)
+        {
+            let target_label = if info.asker_local {
+                info.asker_chat.clone()
+            } else {
+                format!("cloud-{}", info.asker_chat)
+            };
             self.store.record_stopped(
                 key,
                 &chat,
@@ -999,23 +998,24 @@ impl State {
                 Some(&reply_id),
                 now_ts,
             );
-            if let Some(info) = &req_info {
-                self.store.close_request(&reply_id);
-                if !info.asker_local {
-                    let asker_via = self.store.inbox_via(&info.asker_chat);
-                    self.store.push_dead_letter_to_hosted(
-                        &info.asker_chat,
-                        &asker_via,
-                        key,
-                        &format!("cloud-{chat}"),
-                        "hop limit",
-                        Some(&reply_id),
-                        &info.preview,
-                        false,
-                        now_ts,
-                    );
-                    self.wake_chat(&info.asker_chat);
-                }
+            self.store.close_request(&reply_id);
+            if info.asker_local {
+                self.store
+                    .enqueue_cancellation(&reply_id, "hop limit", now_ts);
+            } else {
+                let asker_via = self.store.inbox_via(&info.asker_chat);
+                self.store.push_dead_letter_to_hosted(
+                    &info.asker_chat,
+                    &asker_via,
+                    key,
+                    &format!("cloud-{chat}"),
+                    "hop limit",
+                    Some(&reply_id),
+                    &info.preview,
+                    false,
+                    now_ts,
+                );
+                self.wake_chat(&info.asker_chat);
             }
             self.push_notices_and_cancellations();
             let _ = reply.send(Err(HOP_LIMIT_ERROR.into()));
@@ -1023,7 +1023,7 @@ impl State {
         }
 
         // Hosted -> hosted reply.
-        if let Some(info) = req_info
+        if let (Some(info), Some(thread), Some(hop)) = (req_info, thread_opt.clone(), hop_opt)
             && !info.asker_local
         {
             self.store.close_request(&reply_id);
@@ -1073,8 +1073,8 @@ impl State {
             target: reply_id.clone(),
             text: text.clone(),
             key,
-            thread: thread.clone(),
-            hop,
+            thread: thread_opt.clone().unwrap_or_default(),
+            hop: hop_opt.unwrap_or(0),
             request_reply: false,
             request_id: None,
             urgent: false,
@@ -1101,8 +1101,8 @@ impl State {
             text,
             key: Some(key),
             via: Some(via.as_str().into()),
-            thread: Some(thread),
-            hop: Some(hop),
+            thread: thread_opt,
+            hop: hop_opt,
             queued: false,
         };
         let meta = LiveMailMeta {
@@ -1345,9 +1345,14 @@ impl State {
                             now_ts,
                         );
                         if let Some(pending) = meta.pending_fallback {
+                            let is_held = data
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s == "held");
                             if pending.op_kind == "reply" {
                                 self.store.close_request(&pending.target);
                             } else if pending.request_reply
+                                && !is_held
                                 && let Some(req_id) = data
                                     .get("requestID")
                                     .and_then(Value::as_str)
@@ -1399,9 +1404,14 @@ impl State {
         match result {
             Outcome::Ok { data } => {
                 self.store.remove_pending(item.id);
+                let is_held = data
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == "held");
                 if item.op_kind == "reply" {
                     self.store.close_request(&item.target);
                 } else if item.request_reply
+                    && !is_held
                     && let Some(req_id) = data
                         .get("requestID")
                         .and_then(Value::as_str)
@@ -1566,14 +1576,15 @@ fn queued_receipt(item: &PendingMacItem, missing_key: bool) -> Value {
 
 fn pending_to_operation(item: &PendingMacItem) -> Operation {
     if item.op_kind == "reply" {
+        let has_thread = !item.thread.is_empty();
         Operation::MailReply {
             chat: item.chat.clone(),
             reply_id: item.target.clone(),
             text: item.text.clone(),
             key: Some(item.key),
             via: Some(item.via.clone()),
-            thread: Some(item.thread.clone()),
-            hop: Some(item.hop),
+            thread: has_thread.then(|| item.thread.clone()),
+            hop: has_thread.then_some(item.hop),
             queued: true,
         }
     } else {

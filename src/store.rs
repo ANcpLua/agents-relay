@@ -904,6 +904,13 @@ impl Store {
         }
     }
 
+    pub fn enqueue_cancellation(&self, request_id: &str, reason: &str, now: i64) {
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO cancellations(request_id, reason, created_at) VALUES (?1, ?2, ?3)",
+            params![request_id, reason, now],
+        );
+    }
+
     pub fn take_cancellations(&self) -> Vec<(String, String)> {
         let Ok(mut stmt) = self
             .conn

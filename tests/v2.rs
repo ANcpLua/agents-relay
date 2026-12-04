@@ -752,3 +752,187 @@ async fn pending_permanent_error_creates_dead_letter_and_sender_record_delivers(
     assert_eq!(arr[1]["kind"], "released");
     assert_eq!(arr[1]["note"], "released by Alexander");
 }
+
+#[tokio::test]
+async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_timer() {
+    let dir = std::env::temp_dir().join(format!("agents-relay-test-{}", Uuid::new_v4()));
+    let db = dir.join("relay.sqlite");
+    let relay = Relay::start(Some(&db), false).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2().await;
+    let _ = next_non_heartbeat(&mut ws).await; // initial hosted_roster on connect
+
+    // Seed alpha inbox so outbound_deliver finds it.
+    let _ = relay
+        .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+        .await;
+    let _ = next_non_heartbeat(&mut ws).await; // hosted_roster
+
+    // Local asker sends a request at hop 5 to @cloud-alpha.
+    let req_id = "0123456789abcdef0123456789abcdef";
+    write_frame(
+        &mut ws,
+        json!({
+            "type": "outbound_deliver",
+            "key": Uuid::new_v4().hyphenated().to_string(),
+            "sender": "fprog-6f",
+            "to_chat": "alpha",
+            "text": "ping at hop 5",
+            "thread": Uuid::new_v4().hyphenated().to_string(),
+            "hop": 5,
+            "request_reply": true,
+            "request_id": req_id,
+            "urgent": false,
+            "in_reply_to": null,
+            "released": null
+        }),
+    )
+    .await;
+    assert_eq!(next_non_heartbeat(&mut ws).await["type"], "outbound_ack");
+
+    // Reply from @cloud-alpha hits hop 6: must error, push hop_limit notice AND cancel_request.
+    let reply_res = relay
+        .tool(
+            &claude,
+            "mail_reply",
+            json!({
+                "chat": "alpha",
+                "reply_id": req_id,
+                "text": "hop 6 answer",
+                "key": Uuid::new_v4().hyphenated().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(reply_res["isError"], true);
+    assert!(
+        reply_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hop limit: Alexander was told")
+    );
+
+    let mut saw_notice = false;
+    let mut saw_cancel = false;
+    for _ in 0..4 {
+        let frame = next_non_heartbeat(&mut ws).await;
+        match frame["type"].as_str() {
+            Some("notices") => {
+                assert_eq!(frame["items"][0]["kind"], "hop_limit");
+                assert_eq!(frame["items"][0]["recipient"], "fprog-6f");
+                saw_notice = true;
+            }
+            Some("cancel_request") => {
+                assert_eq!(frame["request_id"], req_id);
+                assert_eq!(frame["reason"], "hop limit");
+                saw_cancel = true;
+            }
+            _ => {}
+        }
+        if saw_notice && saw_cancel {
+            break;
+        }
+    }
+    assert!(
+        saw_notice && saw_cancel,
+        "expected both notice and cancel_request"
+    );
+
+    // Reply to an unknown/pre-v2 local request omits thread/hop so agent-mail resolves them.
+    let unknown_id = "fedcba9876543210fedcba9876543210";
+    let mac_task = tokio::spawn(async move {
+        let call = loop {
+            let f = next_non_heartbeat(&mut ws).await;
+            if f["type"] == "call" {
+                break f;
+            }
+        };
+        let args = &call["operation"]["arguments"];
+        assert!(args.get("thread").is_none());
+        assert!(args.get("hop").is_none());
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": call["id"],
+                "result": {"status": "ok", "data": {"state": "delivered", "inReplyTo": unknown_id}}
+            }),
+        )
+        .await;
+
+        // Next call: direct send returning state "held" must NOT be recorded in relay requests.
+        let held_call = loop {
+            let f = next_non_heartbeat(&mut ws).await;
+            if f["type"] == "call" {
+                break f;
+            }
+        };
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": held_call["id"],
+                "result": {"status": "ok", "data": {"state": "held", "requestID": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+            }),
+        )
+        .await;
+        ws
+    });
+
+    let unknown_res = relay
+        .tool(
+            &claude,
+            "mail_reply",
+            json!({
+                "chat": "alpha",
+                "reply_id": unknown_id,
+                "text": "pre-v2 reply",
+                "key": Uuid::new_v4().hyphenated().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(
+        unknown_res
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        false
+    );
+
+    let held_res = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({
+                "chat": "alpha",
+                "to": "@fprog-6f",
+                "text": "held request",
+                "request_reply": true,
+                "key": Uuid::new_v4().hyphenated().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(
+        held_res
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        false
+    );
+    let _ws = mac_task.await.unwrap();
+
+    // Open DB and confirm the held request was NOT added to the 24 h requests table.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM requests WHERE request_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "held request must not start relay 24 h timer before release"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
