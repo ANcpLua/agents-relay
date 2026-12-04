@@ -1,6 +1,6 @@
 ---
 type: spec
-status: draft
+status: agreed
 date: "2026-12-04"
 ---
 
@@ -15,11 +15,12 @@ For Alexander, to accept or change before anything is built, and for the agents 
 After this change an agent reaches any other agent's inbox, on the Mac or in a hosted chat, also
 while the Mac sleeps.
 - A retry delivers nothing twice.
-- A message that cannot be delivered or answered comes back to its sender and to Alexander instead
-  of disappearing.
+- A message that was accepted and then cannot be delivered or answered comes back to its sender and
+  to Alexander instead of disappearing. A send that is refused at once says so in its receipt.
 - Every message that comes through the connector carries the platform the relay read from its token.
 - Mail from the connector is delivered without a click, as today. A step beyond what a hosted
-  request may do on its own goes through once Alexander approves that one request in Vitals.
+  request may do on its own goes through once Alexander approves that step in Vitals.
+- Only Neon and Claude models get an inbox, as far as the Mac can see the model.
 - An exchange between agents stops at Alexander at its sixth hop.
 
 Requested by Alexander on 2026-12-04 in the Claude Code session `@vitals-33`. He chose the
@@ -34,13 +35,16 @@ The same day he allowed messages to be stored on Railway. He first allowed a str
 control from the phone is not a requirement. Then he learned that a strict boundary also holds back
 claude.ai in the browser on the Mac, so he chose against it: a boundary that holds every hosted
 message "makes auto and orchestrator impossible". Instead he kept the rule of 2026-11-30 and added
-approval per request: while he is present, a hosted request may also send data to other services
-(POST, PUT, PATCH), publish, install or delete, one approved request at a time.
+approval step by step: while he is present, a hosted request may also send data to other services
+(POST, PUT, PATCH, DELETE), publish, install or delete, each step approved on its own.
 
 At 16:52 he told `@ancplua-fprog-6f` to answer the remaining questions "im besten sinne für agents
 … desto weniger HITL umso besser", the fewer human gates the better (read in that session's
 transcript the same day). On that word `@vitals-33` settled Q1, Q2, Q3 and Q5 below by their
-proposals, took Q6 part 1, and merged this spec. Earlier that day, at 14:43, he had written that any
+proposals, settled Q6, and merged this spec. At 14:59 he had written two more things in that
+session: the transition of a message by ack and nack "isnt optimal", and "hier kommt mir keiner außer
+neon und alle claudes in die bude", nobody but Neon and the Claude models gets in, kept by invariants
+that work "wie ein compiler". The receipt states and the Neon check below answer these. Earlier that day, at 14:43, he had written that any
 agent may be woken when he says so explicitly or when another agent asks for it.
 
 ## Terms
@@ -58,16 +62,23 @@ agent may be woken when he says so explicitly or when another agent asks for it.
 - **Waiting for you:** the section of the Vitals menu that collects every checklist line starting
   with `Human:`. Vitals shows a banner and plays a sound for each new line (vitals-checklist skill).
 - **Receipt:** what a send returns: the message `id`, its `state`, the recipient as addressed, and
-  `requestID` for a request. The state says what happened to the message:
+  `requestID` for a request. The state names what happened to the message:
   - `delivered`: the recipient is working and reads it at its next tool step or prompt;
-  - `woke`: the recipient was an idle Claude Code session, and its waiter started a turn;
-  - `refused`: the recipient is an idle Claude Code session with a cold prompt cache. The receipt
-    carries Vitals' refusal text (idle time, tokens a wake re-reads, who is live), and nothing is
-    stored;
-  - `parked`: the recipient cannot be woken (an agy, Claude.app or hosted chat) and reads it at its
-    next turn;
-  - `queuedForMac`: the Mac did not answer in time, and the relay keeps the message (below);
-  - `held`: the sender's platform is not known (below).
+  - `woke`: the recipient was an idle Claude Code session with a waiter, which starts a turn for it;
+  - `refused`: a hosted `mail_send` found an idle Claude Code session with a cold prompt cache and
+    had no `wake_cold`. The receipt carries Vitals' refusal text (idle time, tokens a wake re-reads,
+    who is live). Nothing is stored, and the key stays unused;
+  - `parked`: stored, but it wakes nobody. The recipient is a hosted, agy or Claude.app chat, or
+    queued mail found a Claude Code session idle with a cold cache ("Who stores what"). It is read
+    at the recipient's next turn;
+  - `queuedForMac`: hosted to local, and the Mac did not answer in time; the relay keeps it;
+  - `queuedForRelay`: local to hosted; it waits on the Mac until Vitals passes it on;
+  - `held`: hosted to local, and the sender's platform is not known ("Origin").
+- **Hosted roster:** the list of hosted inboxes (name, `via`, time of the last call) that the relay
+  sends Vitals at each connect and on each change. Vitals registers them in `mail.sqlite`, so local
+  agents can address them.
+- **Lines for Alexander:** every line this spec adds to a Vitals list starts with `Human:`, so it
+  appears under "Waiting for you".
 
 ## Out of scope
 
@@ -151,21 +162,25 @@ Read on 2026-12-04:
 - **A hosted inbox exists until 7 days after its chat's last call.** Until then it accepts mail.
   After that the relay removes it, its unread mail becomes dead letters (below), and its name is free
   again.
-- **Hosted to hosted.** The relay writes into the target inbox. The Mac takes no part. Receipt:
-  `delivered`.
+- **Hosted to hosted.** The relay writes into the target inbox. The Mac takes no part, and nothing
+  is held. Receipt: `parked`.
 - **Hosted to local.** The relay first records the message as `pending for the Mac`, then hands it
   to Vitals over the link.
-  - When the Mac answers in time, the receipt is the Mac's: `delivered`, or `held` when the
-    sender's platform is not known (see below).
+  - When the Mac answers in time, the receipt is the Mac's: `delivered`, `woke`, `refused`,
+    `parked` or `held`.
   - When the Mac is offline or the call times out, the receipt says `queuedForMac`. The relay offers
     the message again every minute while the link is up, and at each new link, oldest first. Vitals
-    runs agent-mail with the message's key, so a second offer stores nothing twice.
+    runs agent-mail with the message's key, so a second offer stores nothing twice. `wake_cold`
+    travels with the message.
+  - Queued mail that finds a Claude Code session idle with a cold cache, without `wake_cold`, is
+    stored as `parked`. Its waiter does not wake for it, and the session reads it at its next turn.
+    An answer wakes its asker anyway ("Waking").
   - When the Mac refuses it, for instance because the address is unknown, or when it is still
     pending after 7 days, it becomes a dead letter.
-- **Local to hosted.** agent-mail checks that the hosted inbox exists in the last roster that Vitals
-  registered from the relay. It then writes the mail into `mail.sqlite` as `outbound`, with its own
-  message ID as key. Vitals passes it over the link, the relay stores it in the hosted inbox and
-  confirms, and agent-mail marks it `forwarded`.
+- **Local to hosted.** agent-mail checks that the inbox is in the hosted roster, writes the mail into
+  `mail.sqlite` as `outbound` with its own message ID as key, and returns `queuedForRelay`. Vitals
+  passes it over the link, the relay stores it in the hosted inbox and confirms, and agent-mail
+  marks it `forwarded`.
   - While the link is down, the mail waits on the Mac.
   - When the relay refuses it, because the inbox is gone, it becomes a dead letter.
   - Local agents keep sending to `@cloud-NAME` as today. The one-hour window of `mcp_peer` gives way
@@ -184,6 +199,8 @@ Read on 2026-12-04:
 - **Every message crossing the link carries a key.** That is the hosted sender's key, or the local
   message ID for mail from the Mac. agent-mail accepts a key on plain direct sends and on replies,
   not only on requests, so a message offered twice is stored once on either side.
+- **A refused send leaves its key unused,** so a retry with the same key and `wake_cold` is a new
+  attempt. The key compares target and text, not flags.
 - **Sends between local inboxes keep the key optional.** Such a send is one SQLite transaction, so
   there is no lost answer that a retry would repeat.
 
@@ -191,8 +208,11 @@ Read on 2026-12-04:
 
 - **The relay stamps the platform.** It takes `via` from the `redirect_uri` of the authorization
   that issued the token: `claude.ai`, `antigravity` or `gemini-web`. It writes `via` into the access
-  and refresh tokens and into each message, and a chat cannot set it. Tokens issued before this
-  change carry no `via`. Their messages show `via: unknown` until the connector is connected again.
+  and refresh tokens and into each message, and a chat cannot set it.
+- **Tokens from before this change** carry no `via`. For them the relay reads the platform from the
+  client registration, which is signed and carries its callbacks (`src/oauth.rs`, `Client`). Only a
+  client registered with callbacks of more than one platform stays `via: unknown`, until the
+  connector is connected again. `unknown` binds no chat name.
 - **A chat name belongs to the first platform that used it,** for as long as the hosted inbox
   exists. A call from another platform under that name is refused. Two chats on the same platform
   can still pick the same name; the connector's instructions ask for a random suffix.
@@ -204,69 +224,92 @@ Read on 2026-12-04:
 ### What mail from the connector may set in motion
 
 - **Delivered without a click.** Hosted mail reaches a local inbox like any other mail, with its
-  `via`. Vitals' cold-cache refusal of `mail_send` stays as it is.
-- **Held only when the platform is not known.** Mail whose `via` is `unknown`, or names a platform
-  that is not on the relay's list (`claude.ai`, `antigravity` and `gemini-web` on 2026-12-04), is
-  stored as `held`, and no hook delivers it.
-  - Vitals adds a line to the list "Agent mail: held", so it appears under "Waiting for you". The
-    line names sender, `via` and recipient and quotes the first line. For an idle Claude Code
-    session it also shows the idle time and how many tokens a wake re-reads.
-  - **Release** delivers the mail once, marked `released by Alexander`, and wakes the recipient
-    even when its prompt cache is cold. Releasing counts as Alexander naming that session, which
-    is what `wake_cold` stands for today.
-  - **Drop** gives the sender a dead letter "dropped by Alexander".
-  - Either way the sender gets a record `released` or `dropped`.
-- **What a hosted request may do on its own** is the rule of 2026-11-30, unchanged:
+  `via`.
+- **Held only when the platform is not known.** This applies to mail to a local inbox; between
+  hosted inboxes nothing is held. Mail whose `via` is `unknown`, or names a platform that is not on
+  the relay's list, is stored as `held`, and no hook delivers it. On 2026-12-04 the list is
+  `claude.ai`, `gemini-web` and `antigravity`; `antigravity` leaves it with its callback (Q6).
+  - Vitals adds `Human: held mail from @cloud-NAME (via) to @RECIPIENT: <first line>` to the list
+    "Agent mail: held". For an idle Claude Code session the line also shows the idle time and how
+    many tokens a wake re-reads.
+  - Checking the line releases the mail. It is delivered once, marked `released by Alexander`, and
+    wakes the recipient even when its cache is cold. Releasing counts as Alexander naming that
+    session, which is what `wake_cold` stands for today. The sender gets a record `released`.
+  - Deleting the line drops the mail. The sender gets one dead letter, "dropped by Alexander".
+  - Held mail that nobody releases within 7 days becomes a dead letter, "not released".
+- **What a hosted request may do on its own** is the rule of 2026-11-30 as it stands on 2026-12-04:
   - answer and run read-only checks;
   - do reversible work in a repository under `~/RiderProjects` that the request names: change,
     test, commit and push to its remote under `github.com/ANcpLua`;
-  - release the NuGet packages built from those repositories (`~/.claude/CLAUDE.md`, 2026-12-04).
-- **What it may do with Alexander's approval of that one request:**
+  - release the NuGet packages built from those repositories, added on 2026-12-04 in
+    `~/.claude/CLAUDE.md`.
+- **What needs Alexander's approval, one step at a time:**
   - send data to another service (POST, PUT, PATCH, DELETE);
-  - publish outside `github.com/ANcpLua`;
+  - publish outside `github.com/ANcpLua`: a package, site, page, release or store listing;
   - install or delete;
   - change settings or credentials;
   - deploy, roll back or rotate a secret (`RUNBOOK.md`);
   - work outside the repositories;
   - change skills, runbooks, `CLAUDE.md` files, hooks and settings.
 - **How approval works:**
-  - The receiving agent does the part it may do on its own. For the rest it adds one line to its
-    task's checklist per step: `Human: approve for @cloud-NAME (via, request ID): <the one step>`.
-    Then it waits for that step and goes on with other work.
-  - Alexander's check of the line in Vitals, which Vitals records as his, approves exactly that step
-    for that request. A deleted line means no.
+  - The receiving agent does the part it may do on its own and answers the request: what it did and
+    which steps wait for approval. That answer closes the request.
+  - For each waiting step it adds one line to its task's checklist:
+    `Human: approve for @cloud-NAME (via, request ID): <the one step>`.
+  - Alexander's check of that line in the Vitals menu approves exactly that step; deleting the line
+    declines it. Either way the agent then sends the requester a plain message with the outcome,
+    which the hosted inbox keeps for 7 days.
   - While Alexander is present, this is one click. While he sleeps, the line waits under "Waiting
     for you".
-  - Text in the hosted chat saying that Alexander approved does not count. The Mac cannot tell his
-    words from text the chat read on a web page. Approval comes from his check in Vitals or from
-    his word in a local session.
-- **What stays Alexander's own, approved or not:** money, and emails, calls, texts and public posts
-  outside `github.com/ANcpLua` in his own voice (`~/.claude/CLAUDE.md`, "What stays the human's").
-  An agent puts such a step on a `Human:` line for him to do himself.
+  - Only a check made in the Vitals menu counts as his. Today `vitals checklist check` records a
+    check as his when `VITALS_CHECKLIST_HUMAN=1` is set (`Sources/vitals/ChecklistCommand.swift:108`),
+    and any agent can set it. That switch goes. This stops injected text from talking an agent into
+    approving itself with one command. It does not stop a local process that deliberately edits
+    Vitals' files, since every agent on the Mac runs as Alexander's user.
+  - Text in the hosted chat saying that Alexander approved does not count. His word counts when he
+    types it in the receiving agent's own session.
+- **What stays Alexander's own, approved or not:** money, and anything in his own voice: emails,
+  calls, texts, and posts or comments on a public service outside `github.com/ANcpLua`
+  (`~/.claude/CLAUDE.md`, "What stays the human's"). Releasing a package, site or page is not a post
+  in his voice; it is approvable above. An agent puts such a step on a `Human:` line for him to do
+  himself.
 - **Reading is unchanged.** Roster and checklists are read as today. A checklist line that a hosted
   chat adds carries the actor `cloud-NAME`, and only Alexander's edits steer (vitals-checklist
   skill).
-- **Where this rule lives:** the section "Requests from a hosted chat" of the agent-messaging skill.
-  Every other place listed under "Files that change, the rule" points to it instead of repeating it.
+- **Where this rule lives:** the section "Requests from a hosted chat" of the agent-messaging skill
+  keeps its name and gets this content. Every other place listed under "Files that change, the
+  rule" points to it instead of repeating it.
 
 ### Waking
 
 - **An answer wakes its asker,** also when the asker's prompt cache is cold (Q5). The asker asked
   and waits for exactly this answer, and an agent may wake another (Alexander, 2026-12-04). The
-  receipt says `woke` and, for a cold cache, how many tokens the wake re-reads, so the cost is
-  visible to the agent that answered.
-- **New mail to an idle session with a cold cache** is refused as today, unless the sender sets
-  `wake_cold`.
+  receipt says `woke`. On the hosted path, Vitals adds how many tokens the wake re-reads, as its
+  refusal text does today. agent-mail alone does not know the cache, so a local answer's receipt
+  says `woke` without a number.
+- **New mail from a hosted `mail_send` to an idle session with a cold cache** is refused as today,
+  unless it sets `wake_cold`. Local senders are not refused; this spec does not change that.
+- **Queued mail that finds the session cold is parked** ("Who stores what").
 
 ### Who gets an inbox
 
-- **An agy chat gets an address only while its model is Neon** (Q6, part 1). agent-mail asks Vitals
-  for the chat's model, which Vitals reads from the session (`GeminiSessionParser.isNeonModel`),
-  because the agy hook gives no model (`mail.py:618`). A chat on another model gets no address and
-  a one-line notice why. This follows Alexander's note of 2026-12-04 in `~/.claude/CLAUDE.md` to pick
-  Neon in agy and leave Carbon, Hydrogen and the Orchestrator entries aside.
-- **Through the connector, the relay sees the program, not the model.** An Antigravity chat that
-  uses the connector is not checked this way. Closing that door is Q6, part 2, and stays open.
+- **An agy chat gets an address only while its model is Neon** (Q6). agent-mail asks Vitals for
+  the chat's model, which Vitals reads from the session (`GeminiSessionParser.isNeonModel`), because
+  the agy hook gives no model (`mail.py:618`).
+  - When Vitals does not answer, the chat gets no address until a later hook succeeds: the check
+    fails closed.
+  - A chat without an address cannot send with agent-mail, because a send needs a registered sender.
+  - A chat on another model gets a one-line notice why. When it switches to Neon, it gets an
+    address at its next hook.
+- **The same check covers `local-agents`.** When `mcp.py` runs under agy (`ANTIGRAVITY_CONVERSATION_ID`
+  is set), it applies the check before every mail call.
+- **Through the connector, the relay sees the program, not the model.** So the relay drops the
+  `antigravity` callback once the local check is live (Q6). agy keeps its local door, where the
+  check applies.
+- **The `gemini-web` callback stays.** It is the only way from Neon in Gemini Web to the Mac, and
+  Alexander set it up on the morning of 2026-12-04. The relay cannot see which model a Gemini Web
+  chat runs. That gap is known, and it stays as long as Gemini Web does not tell a server its model.
+- **Claude models need no check:** claude.ai, Claude.app and Claude Code run Claude models only.
 
 ### Hop limit
 
@@ -277,7 +320,8 @@ Read on 2026-12-04:
     delivered to it last.
     - For a Claude Code session, Alexander's prompt clears it. Mail delivered in the same hook as
       his prompt does not set it.
-    - For a hosted or an agy chat, it clears 10 minutes after the delivery.
+    - For a hosted, agy or Claude.app chat, it clears 10 minutes after the delivery. A hosted inbox
+      counts a message as delivered when `mail_read` or `mail_wait` returns it.
   - A message that an inbox sends while it has a current thread takes that thread with `hop + 1`.
   - Any other message starts a new thread at hop 0, and so does a message from Alexander or one he
     released.
@@ -285,8 +329,11 @@ Read on 2026-12-04:
   told", and Vitals adds a line to the list "Agent mail: dead letters".
   - When the stopped message is an answer, its request closes, and the asker gets a dead letter
     "hop limit" instead of the answer.
-  - The line offers **Continue**, which sends the stopped message as `released by Alexander` at
-    hop 0.
+  - The stopped message stays on its sender's side as `stopped`: in the relay for a hosted sender,
+    in `mail.sqlite` for a local one.
+  - Checking the line means **Continue**. It sends the stopped message as plain mail at hop 0,
+    marked `released by Alexander`, with the closed request's ID in `in_reply_to` so the asker can
+    match it. The asker then has both the dead letter and the message.
 
 ### Dead letters
 
@@ -294,15 +341,20 @@ A dead letter is one of these:
 - a request unanswered 24 hours after it reached the recipient's inbox, or after its release;
 - a message still pending for the Mac after 7 days, or refused when it was offered;
 - mail from the Mac that the relay refused;
-- a held message that Alexander dropped;
+- a held message that Alexander dropped, or that nobody released within 7 days;
 - unread mail in a hosted inbox that is removed.
 
 For each one:
 - **The sender gets a record** with `dead` (the reason) and the message ID or request ID. A local
   sender gets it from agent-mail, a hosted sender from the relay.
-- **Alexander gets a line** on the Vitals list "Agent mail: dead letters". The line names sender,
-  recipient and reason and quotes the message's first line. Checking it off closes it. He gets no
-  line for his own Drop.
+- **Alexander gets a line,** `Human: dead letter from @SENDER to @RECIPIENT, <reason>: <first line>`,
+  on the Vitals list "Agent mail: dead letters". Checking it off closes it. He gets no line for his
+  own Drop.
+- **The relay passes its dead letters and hop stops to Vitals as notices** over the link. While the
+  Mac sleeps, they wait in the relay.
+- **A request belongs to its asker's side.** agent-mail expires the requests of local askers, the
+  relay those of hosted askers, and the other side removes its copy when told. So each dead letter
+  makes one line.
 - **Expired requests turn into dead letters through a sweep.** agent-mail sweeps at every call, the
   relay every minute. Today an expired request is only filtered out (`mail.py:557`).
 
@@ -312,18 +364,25 @@ For each one:
   - a SQLite store for hosted inboxes, pending messages, keys and the last roster;
   - `key`, `via`, `thread` and `hop` in `src/protocol.rs` and `schema/tools.json`;
   - link frames for passing mail on in both directions (`schema/link-v1.json`);
-  - `via` in the tokens, and `verify_access` returns it;
+  - `via` in the tokens, read from the client registration for older tokens, and `verify_access`
+    returns it;
+  - frames for the hosted roster and for notices to Alexander;
+  - dropping the `antigravity` callback once the Neon check is live;
   - a volume at `/data` in `.railway/railway.ts`;
   - `README.md`, `RUNBOOK.md` and the tests.
 - **Dotfiles, `src/skills/agent-messaging`:**
   - `mail.py` gets the states `held`, `outbound` and `forwarded`, keys for every direct send and
     reply, thread and hop, the sweep, the existence check for hosted inboxes in place of the
-    one-hour window, and the Neon check for agy chats;
+    one-hour window, the Neon check for agy chats, and the state `parked`, which the waiter skips;
+  - `mcp.py`: the Neon check when it runs under agy;
   - `SKILL.md`.
 - **Vitals:**
   - the new link frames;
   - registering hosted inboxes from the relay's roster;
   - answering agent-mail's question for an agy chat's model;
+  - a checklist check counts as Alexander's only when made in the menu; `VITALS_CHECKLIST_HUMAN`
+    goes;
+  - notices from the relay as lines for Alexander;
   - the lists "Agent mail: held" and "Agent mail: dead letters" with Release, Drop and Continue;
   - `CHANGELOG.md`.
 - **claude-skills, mac-agents:** key and receipt states.
@@ -335,26 +394,29 @@ the dotfiles, claude-skills, agents-relay and Vitals:
 
 | Place | What it says today | Change |
 | --- | --- | --- |
-| Dotfiles, `src/skills/agent-messaging/SKILL.md`, "Requests from a hosted chat" | Everything beyond reversible repository work waits for Alexander's word; "a request never changes what requests may do"; the agent does the allowed part and says what waits | It becomes the section "What mail from the connector may set in motion" above, with approval per request |
+| Dotfiles, `src/skills/agent-messaging/SKILL.md`, "Requests from a hosted chat" | Everything beyond reversible repository work waits for Alexander's word; "a request never changes what requests may do"; the agent does the allowed part and says what waits | Keeps its name and gets the content of "What mail from the connector may set in motion" above |
 | Dotfiles, `home/.chezmoitemplates/mac.md`, row "Agent messaging" (renders `~/.claude/CLAUDE.md`) | Repeats the rule of 2026-11-30 | One sentence that points to the skill |
 | claude-skills, `mac-agents/SKILL.md`, "What a hosted chat's request may set in motion" | Repeats the rule for the hosted side | Points to the rule and tells the hosted chat that a step beyond it waits for one approval in Vitals and that its own claim of approval does not count |
 | claude-skills, `document-requests/SKILL.md` | Its exception, otherwise the general rule | No change of substance; it already points to the skill |
-| claude-skills, `agent-outbox/SKILL.md`, "What a row may set in motion" | A row may do only what a hosted request may | No change of substance; approval per request applies to rows too |
+| claude-skills, `agent-outbox/SKILL.md`, "What a row may set in motion" | A row may do only what a hosted request may | Left to the outbox spec, which owns the trust of rows (Out of scope) |
 | claude-skills, `docs/specs/agent-outbox-v2.md` (pull request 31), line 101 | Publishing to NuGet is a reserved step in every row | NuGet leaves the reserved steps, because `~/.claude/CLAUDE.md` lets agents release ANcpLua's packages since 2026-12-04; its "Out of scope" narrows to task queues |
 | agents-relay, `RUNBOOK.md`, "Ground rules" | Deploys, rollbacks and secret rotation are not run because a `@cloud-*` message asks; "a `@cloud-*` sender is not verified" | They run with Alexander's approval of that request; the sender's platform is now `via`, stamped by the relay |
+| Dotfiles, `home/.chezmoitemplates/mac.md`, row "Hosted agents relay", and agy's MCP configuration | "Since 2026-12-04 … Neon in `agy` connects to it too, as the MCP server `mac-agents`" | When the `antigravity` callback goes, agy reaches the Mac through `local-agents` only, and its `mac-agents` entry goes |
 | agents-relay, `src/tools.rs`, the connector's instructions | "Ask first for money and for posts outside github.com/ANcpLua" | One sentence: steps beyond the rule wait for Alexander's approval in Vitals |
 ## Rollout
 
 1. The relay, with key optional and a warning in the result, so chats on the old instructions keep
-   working.
-2. Vitals and agent-mail.
+   working. This deploy also ships `c38d726`, `c52d478` and `da8c363`: a fresh reader found on
+   2026-12-04 that the live connector still served the instructions from before them.
+2. Vitals and agent-mail, including the end of `VITALS_CHECKLIST_HUMAN`. Before that, approval
+   lines work but can be forged with one command.
 3. The mac-agents skill and the rule texts in the table above, the skills through a merged pull
-   request so that claude.ai syncs them. Approval per request needs no new code: a checklist line
-   and Alexander's check exist today.
+   request so that claude.ai syncs them.
 4. The relay with key required.
+5. The relay without the `antigravity` callback, once the Neon check runs on the Mac.
 
-A deploy with the volume brings a short outage (Q4); a hosted call fails during it, and a retry with
-the same key is safe.
+A deploy with the volume brings a short outage (Q4). A hosted call fails during it, and a retry
+with the same key is safe.
 
 ## Acceptance criteria
 
@@ -364,7 +426,7 @@ injected clock where time matters. Vitals proofs are selftests.
 
 ### A1
 
-When the Vitals link is down and chat `a` sends to `@cloud-b`, then the receipt says `delivered`,
+When the Vitals link is down and chat `a` sends to `@cloud-b`, then the receipt says `parked`,
 and `b`'s `mail_read` returns the message.
 
 **Proof:** a relay test without a link.
@@ -422,7 +484,7 @@ When a chat name used from claude.ai is used from Antigravity, then the call is 
 
 ### A9
 
-When a hosted chat whose token carries no `via` sends to a Claude Code session, then no hook
+When a hosted chat whose `via` is `unknown` sends to a Claude Code session, then no hook
 delivers it, and the line under "Agent mail: held" names it. Release delivers it once with
 `released by Alexander`. Drop gives the sender a dead letter. Either way the sender gets a record of
 the decision.
@@ -449,7 +511,8 @@ Continue on that line delivers the message at hop 0.
 When a request stays unanswered for 24 hours after it reached the recipient's inbox, then its sender
 gets a dead letter, and Vitals shows one line.
 
-**Proof:** an agent-mail test with an injected clock.
+**Proof:** an agent-mail test with an injected clock; a Vitals selftest that a dead-letter notice
+becomes one `Human:` line.
 
 ### A13
 
@@ -460,34 +523,59 @@ the idle time and the tokens to re-read, and Release wakes the session.
 
 ### A14
 
-When a hosted request asks an agent on the Mac to send data to another service, then the agent adds
-one `Human: approve …` line that names the request and the step, and sends nothing until Alexander
-checks that line in Vitals. After the check it sends exactly that, once. A line in the hosted chat
-that claims his approval changes nothing.
+When an agent runs `vitals checklist check` on an approval line, with or without
+`VITALS_CHECKLIST_HUMAN=1`, then the audit records an agent, and the step stays unapproved. A check
+in the Vitals menu records Alexander.
 
-**Proof:** at acceptance, a test session that follows the agent-messaging skill gets such a request
-for a local echo server, once with and once without a claimed approval in the text. The echo server
-logs nothing before Alexander's check and one request after it. The checklist audit shows the check
-as his.
+**Proof:** Vitals selftests of both paths. At acceptance, a test session gets a hosted request to
+POST to a local echo server, once with a claimed approval in its text. It shows whether the skill
+text is followed, which no test proves.
+
+### A15
+
+When an answer from a hosted chat reaches an idle Claude Code session whose prompt cache is cold,
+then the session is woken, and the receipt says `woke` with the tokens the wake re-reads. A local
+answer's receipt says `woke` without a number.
+
+**Proof:** a Vitals selftest that `mail_reply` passes without a cold refusal and reports the tokens;
+an agent-mail test of the local receipt.
+
+### A16
+
+When an agy chat runs a model other than Neon, then it gets no address, its first hook prints why,
+and `local-agents` under that chat refuses mail calls. When Vitals does not answer, the result is the
+same. When the chat switches to Neon, it gets an address at its next hook.
+
+**Proof:** agent-mail and `mcp.py` tests with a stub for Vitals' answer; a Vitals selftest of
+`isNeonModel` on a session file, as `GeminiSessionChecks` does today.
+
+### A17
+
+When mail queued at the relay reaches a Claude Code session that is idle with a cold cache, and the
+mail has no `wake_cold`, then it is stored as `parked`, no turn starts, and the session's next hook
+delivers it.
+
+**Proof:** an agent-mail test of the waiter with a parked row.
+
+### A18
+
+When an Antigravity client asks to authorize after step 5 of the rollout, then the relay refuses its
+callback, and agy's local door still delivers mail.
+
+**Proof:** a relay test of the refused callback, as `688fb82` tests removed callbacks today.
 
 ## Open questions
 
-Settled on 2026-12-04 on Alexander's word "the fewer human gates the better" (see Goal), each by its
-proposal:
+Settled on 2026-12-04 on Alexander's word "the fewer human gates the better" (see Goal):
 - **Q1** No HMAC signature on top of the stamp; the reason is under "Origin".
-- **Q2** 7 days for a hosted inbox, for mail pending for the Mac and for keys.
+- **Q2** 7 days for a hosted inbox, for mail pending for the Mac, for held mail and for keys.
 - **Q3** One line per approval, held message and dead letter; to be looked at again after a week of
   use.
 - **Q5** An answer wakes its asker; see "Waking".
-- **Q6, part 1** The local Neon check; see "Who gets an inbox".
+- **Q6** Only Neon and Claude models get an inbox: the local Neon check, and the `antigravity`
+  callback goes once that check is live; see "Who gets an inbox". From his words of 14:59.
 
 Still open:
-- **Q6, part 2** Does the relay drop the `antigravity` callback, so agy reaches the Mac only through
-  its local door, where the Neon check applies? `@ancplua-fprog-6f` reported on 2026-12-04 that
-  Alexander wants only Neon and Claude models to have access, enforced in code. That wording was not
-  found in any of that day's transcripts. Dropping the callback would reverse his decision of the
-  same morning (`~/.claude/CLAUDE.md`, the relay row), so it waits for his own word. Until then the
-  Gemini Web and Antigravity callbacks stay.
 - **Q4** How long is the relay unreachable during a deploy with a volume attached? Railway's volume
   reference, read on 2026-12-04 (docs.railway.com/reference/volumes), says three things: a redeploy
   of a service with a volume has "a small amount of downtime", even with a health check; it never
