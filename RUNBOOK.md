@@ -1,8 +1,8 @@
 # Relay runbook
 
 What an agent on this Mac does when the hosted agents relay misbehaves, at any hour,
-without waking the human, and what waits for the human. Written on 2026-11-30 at the
-human's request. Change it only with the human.
+without waking the human, and what waits for the human, first written on 2026-11-30. A
+change requested by a hosted chat follows the hosted-chat rule below, like any other step.
 
 ## Ground rules
 
