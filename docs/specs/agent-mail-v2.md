@@ -51,8 +51,17 @@ approval per request: while he is present, a hosted request may also send data t
   calls it `--delivery-key`.
 - **Waiting for you:** the section of the Vitals menu that collects every checklist line starting
   with `Human:`. Vitals shows a banner and plays a sound for each new line (vitals-checklist skill).
-- **Receipt:** what a send returns: the message `id`, `state` (`delivered`, `held` or
-  `queuedForMac`), the recipient as addressed, and `requestID` for a request.
+- **Receipt:** what a send returns: the message `id`, its `state`, the recipient as addressed, and
+  `requestID` for a request. The state says what happened to the message:
+  - `delivered`: the recipient is working and reads it at its next tool step or prompt;
+  - `woke`: the recipient was an idle Claude Code session, and its waiter started a turn;
+  - `refused`: the recipient is an idle Claude Code session with a cold prompt cache. The receipt
+    carries Vitals' refusal text (idle time, tokens a wake re-reads, who is live), and nothing is
+    stored;
+  - `parked`: the recipient cannot be woken (an agy, Claude.app or hosted chat) and reads it at its
+    next turn;
+  - `queuedForMac`: the Mac did not answer in time, and the relay keeps the message (below);
+  - `held`: the sender's platform is not known (below).
 
 ## Out of scope
 
@@ -109,6 +118,14 @@ Read on 2026-12-04:
   agent-messaging skill ("Requests from a hosted chat") and the relay's instructions. The receiving
   sessions run with `bypassPermissions`.
 - **Nothing counts the hops of an exchange between agents.**
+- **A late answer wakes a cold session.** Vitals checks the cold cache on `mail_send` only; its
+  `mail_reply` branch has no such check (`HostedAgentsProtocol.swift`), and `mail.py` checks
+  neither. Pointed out by `@ancplua-fprog-6f` on 2026-12-04, confirmed in the code that day.
+- **Agents on the Mac cannot reach the Agent Outbox.** Since about 14:10 on 2026-12-04,
+  `~/.claude/settings.json` sets `enableArtifact` to `false` (read at 14:54). `@ancplua-fprog-6f`
+  measured three `claude -p` runs that day (Claude Code 2.1.336): no Artifact tool in any of them,
+  which answers the outbox spec's Q1 with no. This session lost its Artifact tools the same
+  afternoon.
 - **Vitals refuses some sends to idle sessions** (since 2026-12-04, Vitals pull request 3 and relay
   `c52d478`). A hosted `mail_send` that would wake an idle Claude Code session with a cold prompt
   cache is refused unless it sets `wake_cold`.
@@ -436,6 +453,25 @@ as his.
 - **Q3** Do approval lines, held mail and dead letters fill "Waiting for you" too much? Each line
   plays a sound. This is for Alexander. Proposal: one line each, and look again after a week of use.
   Held mail should be rare once every token carries `via`.
+- **Q5** Does an answer wake its asker when the asker's prompt cache is cold? This is for
+  Alexander. `@ancplua-fprog-6f` proposes to park it (state `parked`): the asker reads it at its next
+  turn, and no wake re-reads its context. Proposal here: wake it, state `woke`, with the tokens
+  re-read in the receipt. The asker asked and waits for exactly this answer, and parking stops the
+  work until Alexander prompts that session again.
+- **Q6** Only Neon and Claude models get an inbox, as an invariant in code. `@ancplua-fprog-6f`
+  relayed this as Alexander's wish (2026-12-04, 14:30); it stands here until he confirms it in this
+  spec. The relay sees the program, not the model. Two enforceable parts:
+  1. agent-mail gives no address to an agy chat whose model Vitals does not report as Neon
+     (`GeminiSessionParser.isNeonModel`). The agy hook reads no model today (`mail.py:618`), so
+     agent-mail asks Vitals or reads the session itself.
+  2. The relay drops the `antigravity` and `gemini-web` callbacks, so agy keeps only the local door
+     and Gemini web has none. This reverses two decisions of 2026-12-04.
+
+  Proposal: part 1 yes; part 2 only on Alexander's word.
+- **Q7** Who holds the task queue while agents on the Mac cannot reach the Agent Outbox? This is out
+  of this spec and belongs to the outbox spec. It is listed here so that it is not lost.
+  `@ancplua-fprog-6f` offers rows on the relay volume as one option, which touches Alexander's rule
+  of 2026-12-02.
 - **Q4** How long is the relay unreachable during a deploy with a volume attached? Railway's volume
   reference, read on 2026-12-04 (docs.railway.com/reference/volumes), says three things: a redeploy
   of a service with a volume has "a small amount of downtime", even with a health check; it never
