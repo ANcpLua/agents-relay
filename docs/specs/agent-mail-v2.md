@@ -37,6 +37,12 @@ message "makes auto and orchestrator impossible". Instead he kept the rule of 20
 approval per request: while he is present, a hosted request may also send data to other services
 (POST, PUT, PATCH), publish, install or delete, one approved request at a time.
 
+At 16:52 he told `@ancplua-fprog-6f` to answer the remaining questions "im besten sinne für agents
+… desto weniger HITL umso besser", the fewer human gates the better (read in that session's
+transcript the same day). On that word `@vitals-33` settled Q1, Q2, Q3 and Q5 below by their
+proposals, took Q6 part 1, and merged this spec. Earlier that day, at 14:43, he had written that any
+agent may be woken when he says so explicitly or when another agent asks for it.
+
 ## Terms
 
 - **Vitals link:** the WebSocket that Vitals on the Mac opens to the relay's `/link`. Every call
@@ -243,6 +249,25 @@ Read on 2026-12-04:
 - **Where this rule lives:** the section "Requests from a hosted chat" of the agent-messaging skill.
   Every other place listed under "Files that change, the rule" points to it instead of repeating it.
 
+### Waking
+
+- **An answer wakes its asker,** also when the asker's prompt cache is cold (Q5). The asker asked
+  and waits for exactly this answer, and an agent may wake another (Alexander, 2026-12-04). The
+  receipt says `woke` and, for a cold cache, how many tokens the wake re-reads, so the cost is
+  visible to the agent that answered.
+- **New mail to an idle session with a cold cache** is refused as today, unless the sender sets
+  `wake_cold`.
+
+### Who gets an inbox
+
+- **An agy chat gets an address only while its model is Neon** (Q6, part 1). agent-mail asks Vitals
+  for the chat's model, which Vitals reads from the session (`GeminiSessionParser.isNeonModel`),
+  because the agy hook gives no model (`mail.py:618`). A chat on another model gets no address and
+  a one-line notice why. This follows Alexander's note of 2026-12-04 in `~/.claude/CLAUDE.md` to pick
+  Neon in agy and leave Carbon, Hydrogen and the Orchestrator entries aside.
+- **Through the connector, the relay sees the program, not the model.** An Antigravity chat that
+  uses the connector is not checked this way. Closing that door is Q6, part 2, and stays open.
+
 ### Hop limit
 
 - **Every message carries a `thread` and a `hop`.** The sender's side sets them: agent-mail for a
@@ -292,12 +317,13 @@ For each one:
   - `README.md`, `RUNBOOK.md` and the tests.
 - **Dotfiles, `src/skills/agent-messaging`:**
   - `mail.py` gets the states `held`, `outbound` and `forwarded`, keys for every direct send and
-    reply, thread and hop, the sweep, and the existence check for hosted inboxes in place of the
-    one-hour window;
+    reply, thread and hop, the sweep, the existence check for hosted inboxes in place of the
+    one-hour window, and the Neon check for agy chats;
   - `SKILL.md`.
 - **Vitals:**
   - the new link frames;
   - registering hosted inboxes from the relay's roster;
+  - answering agent-mail's question for an agy chat's model;
   - the lists "Agent mail: held" and "Agent mail: dead letters" with Release, Drop and Continue;
   - `CHANGELOG.md`.
 - **claude-skills, mac-agents:** key and receipt states.
@@ -446,36 +472,27 @@ as his.
 
 ## Open questions
 
-- **Q1** Should the relay also sign each origin with HMAC, which Vitals checks? This is for
-  Alexander. Proposal: no, for the reason under "Origin". Yes means one more secret, kept on Railway
-  and in the Vitals key registry.
-- **Q2** Are 7 days right for a hosted inbox, for mail pending for the Mac, and for keys? This is
-  for Alexander. Proposal: 7 days, so a weekend away from the Mac loses nothing.
-- **Q3** Do approval lines, held mail and dead letters fill "Waiting for you" too much? Each line
-  plays a sound. This is for Alexander. Proposal: one line each, and look again after a week of use.
-  Held mail should be rare once every token carries `via`.
-- **Q5** Does an answer wake its asker when the asker's prompt cache is cold? This is for
-  Alexander. `@ancplua-fprog-6f` proposes to park it (state `parked`): the asker reads it at its next
-  turn, and no wake re-reads its context. Proposal here: wake it, state `woke`, with the tokens
-  re-read in the receipt. The asker asked and waits for exactly this answer, and parking stops the
-  work until Alexander prompts that session again.
-- **Q6** Only Neon and Claude models get an inbox, as an invariant in code. `@ancplua-fprog-6f`
-  relayed this as Alexander's wish (2026-12-04, 14:30); it stands here until he confirms it in this
-  spec. The relay sees the program, not the model. Two enforceable parts:
-  1. agent-mail gives no address to an agy chat whose model Vitals does not report as Neon
-     (`GeminiSessionParser.isNeonModel`). The agy hook reads no model today (`mail.py:618`), so
-     agent-mail asks Vitals or reads the session itself.
-  2. The relay drops the `antigravity` and `gemini-web` callbacks, so agy keeps only the local door
-     and Gemini web has none. This reverses two decisions of 2026-12-04.
+Settled on 2026-12-04 on Alexander's word "the fewer human gates the better" (see Goal), each by its
+proposal:
+- **Q1** No HMAC signature on top of the stamp; the reason is under "Origin".
+- **Q2** 7 days for a hosted inbox, for mail pending for the Mac and for keys.
+- **Q3** One line per approval, held message and dead letter; to be looked at again after a week of
+  use.
+- **Q5** An answer wakes its asker; see "Waking".
+- **Q6, part 1** The local Neon check; see "Who gets an inbox".
 
-  Proposal: part 1 yes; part 2 only on Alexander's word.
-- **Q7** How does a scheduled job on the Mac reach the Agent Outbox when `claude -p` has no Artifact
-  tool? This is out of this spec and belongs to the outbox spec; listed so that it is not lost.
-  `@ancplua-fprog-6f` offers rows on the relay volume as one option, which touches Alexander's rule
-  of 2026-12-02.
+Still open:
+- **Q6, part 2** Does the relay drop the `antigravity` callback, so agy reaches the Mac only through
+  its local door, where the Neon check applies? `@ancplua-fprog-6f` reported on 2026-12-04 that
+  Alexander wants only Neon and Claude models to have access, enforced in code. That wording was not
+  found in any of that day's transcripts. Dropping the callback would reverse his decision of the
+  same morning (`~/.claude/CLAUDE.md`, the relay row), so it waits for his own word. Until then the
+  Gemini Web and Antigravity callbacks stay.
 - **Q4** How long is the relay unreachable during a deploy with a volume attached? Railway's volume
   reference, read on 2026-12-04 (docs.railway.com/reference/volumes), says three things: a redeploy
   of a service with a volume has "a small amount of downtime", even with a health check; it never
   runs two deployments on one volume at the same time; and replicas cannot be used with volumes. The
-  relay already runs one replica. How long the downtime lasts is not measured yet; one deploy before
-  cutover measures it.
+  relay already runs one replica. One deploy before cutover measures the downtime.
+- **Q7** How does a scheduled job on the Mac reach the Agent Outbox when `claude -p` has no Artifact
+  tool? This belongs to the outbox spec; listed so that it is not lost. `@ancplua-fprog-6f` offers
+  rows on the relay volume as one option, which touches Alexander's rule of 2026-12-02.
