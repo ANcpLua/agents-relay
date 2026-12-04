@@ -1,0 +1,14 @@
+#!/bin/sh
+# Container start for agents-relay (agent mail v2, 2026-12-04).
+# Railway mounts the relay's volume at /data as root, and the relay keeps its mail store there
+# (RELAY_DB, default /data/relay.sqlite). Started as root, this script hands /data to user 65532
+# and then runs the relay as 65532 with no way back to root. Started as 65532 directly, it only
+# runs the command. Same pattern as heizoel-monitor's heizoel-start.
+set -eu
+if [ "$(id -u)" = 0 ]; then
+    mkdir -p /data
+    chown -R 65532:65532 /data
+    chmod 0700 /data
+    exec setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- "$@"
+fi
+exec "$@"
