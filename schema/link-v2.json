@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agents.otel.cc/schema/link-v2.json",
+  "title": "agents-relay /link protocol v2",
+  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2).",
+  "x-max-frame-bytes": 33554432,
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "replyId": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+    },
+    "chatName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+    },
+    "hostedInbox": {
+      "type": "object",
+      "required": ["name", "address", "via", "last_call_at"],
+      "properties": {
+        "name": { "$ref": "#/$defs/chatName" },
+        "address": { "type": "string" },
+        "via": { "type": "string", "enum": ["claude.ai", "antigravity", "gemini-web", "unknown"] },
+        "last_call_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "notice": {
+      "type": "object",
+      "required": ["notice_id", "kind", "message_id", "sender", "via", "recipient", "preview", "created_at"],
+      "properties": {
+        "notice_id": { "$ref": "#/$defs/uuid" },
+        "kind": { "type": "string", "enum": ["dead_letter", "hop_limit"] },
+        "message_id": { "$ref": "#/$defs/uuid" },
+        "sender": { "type": "string" },
+        "via": { "type": "string" },
+        "recipient": { "type": "string" },
+        "reason": { "type": ["string", "null"] },
+        "request_id": { "type": ["string", "null"] },
+        "preview": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "data"],
+          "properties": {
+            "status": { "const": "ok" },
+            "data": {}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["status", "message"],
+          "properties": {
+            "status": { "const": "error" },
+            "message": { "type": "string" },
+            "code": {
+              "type": ["string", "null"],
+              "enum": [
+                "unknown_recipient",
+                "ambiguous_recipient",
+                "request_not_found",
+                "key_conflict",
+                "invalid_argument",
+                "hop_limit",
+                "expired",
+                "internal",
+                null
+              ]
+            },
+            "retryable": { "type": ["boolean", "null"] }
+          }
+        }
+      ]
+    },
+    "toMac": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "heartbeat" } }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "deadline_ms", "operation"],
+          "properties": {
+            "type": { "const": "call" },
+            "id": { "$ref": "#/$defs/uuid" },
+            "deadline_ms": { "type": "integer" },
+            "operation": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "inboxes"],
+          "properties": {
+            "type": { "const": "hosted_roster" },
+            "inboxes": { "type": "array", "items": { "$ref": "#/$defs/hostedInbox" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "key", "status", "error_code", "reason"],
+          "properties": {
+            "type": { "const": "outbound_ack" },
+            "key": { "$ref": "#/$defs/uuid" },
+            "status": { "type": "string", "enum": ["stored", "rejected", "retry"] },
+            "error_code": { "type": ["string", "null"] },
+            "reason": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "items"],
+          "properties": {
+            "type": { "const": "notices" },
+            "items": { "type": "array", "items": { "$ref": "#/$defs/notice" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "request_id", "reason"],
+          "properties": {
+            "type": { "const": "cancel_request" },
+            "request_id": { "$ref": "#/$defs/replyId" },
+            "reason": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "fromMac": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "version", "checklists", "roster"],
+          "properties": {
+            "type": { "const": "snapshot" },
+            "version": { "type": "integer", "enum": [1, 2] },
+            "checklists": { "type": "array" },
+            "roster": { "type": "array" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "checklists"],
+          "properties": {
+            "type": { "const": "checklists" },
+            "checklists": { "type": "array" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "roster"],
+          "properties": {
+            "type": { "const": "roster" },
+            "roster": { "type": "array" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "result"],
+          "properties": {
+            "type": { "const": "result" },
+            "id": { "$ref": "#/$defs/uuid" },
+            "result": { "$ref": "#/$defs/outcome" },
+            "checklist": { "type": ["object", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "key", "sender", "to_chat", "text", "thread", "hop"],
+          "properties": {
+            "type": { "const": "outbound_deliver" },
+            "key": { "$ref": "#/$defs/uuid" },
+            "sender": { "type": "string" },
+            "to_chat": { "$ref": "#/$defs/chatName" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
+            "thread": { "$ref": "#/$defs/uuid" },
+            "hop": { "type": "integer", "minimum": 0, "maximum": 6 },
+            "request_reply": { "type": "boolean" },
+            "request_id": { "type": ["string", "null"] },
+            "urgent": { "type": "boolean" },
+            "in_reply_to": { "type": ["string", "null"] },
+            "released": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "key", "to_chat", "record"],
+          "properties": {
+            "type": { "const": "sender_record" },
+            "key": { "$ref": "#/$defs/uuid" },
+            "to_chat": { "$ref": "#/$defs/chatName" },
+            "record": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "notice_ids"],
+          "properties": {
+            "type": { "const": "notices_ack" },
+            "notice_ids": { "type": "array", "items": { "$ref": "#/$defs/uuid" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "message_id", "action"],
+          "properties": {
+            "type": { "const": "continue_stopped" },
+            "message_id": { "$ref": "#/$defs/uuid" },
+            "action": { "type": "string", "enum": ["continue", "dismiss"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "request_id", "reason"],
+          "properties": {
+            "type": { "const": "cancel_request" },
+            "request_id": { "$ref": "#/$defs/replyId" },
+            "reason": { "type": "string" }
+          }
+        }
+      ]
+    }
+  }
+}

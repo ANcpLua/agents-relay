@@ -1,9 +1,10 @@
 mod broker;
 mod oauth;
 pub mod protocol;
+mod store;
 mod tools;
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -27,12 +28,19 @@ use uuid::Uuid;
 
 use broker::Broker;
 use oauth::{Auth, OAuth};
-use protocol::{FromMac, ToMac, VERSION};
+use protocol::{FromMac, ToMac, VERSION_V1, VERSION_V2};
+use store::Store;
 use tools::AgentTools;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct RelayOptions<'a> {
+    pub db_path: Option<&'a Path>,
+    pub require_key: bool,
+}
 
 pub fn app(
     issuer: &str,
@@ -41,8 +49,30 @@ pub fn app(
     signing_key: &str,
     stopping: watch::Receiver<bool>,
 ) -> Result<Router, &'static str> {
+    app_with_options(
+        issuer,
+        passphrase,
+        link_token,
+        signing_key,
+        stopping,
+        RelayOptions::default(),
+    )
+}
+
+pub fn app_with_options(
+    issuer: &str,
+    passphrase: &str,
+    link_token: &str,
+    signing_key: &str,
+    stopping: watch::Receiver<bool>,
+    options: RelayOptions<'_>,
+) -> Result<Router, &'static str> {
     let auth = Auth::new(issuer, passphrase, link_token, signing_key)?;
-    let broker = Broker::start();
+    let store = match options.db_path {
+        Some(path) => Store::open_path(path).map_err(|_| "failed to open relay SQLite database")?,
+        None => Store::open_memory().map_err(|_| "failed to open in-memory SQLite database")?,
+    };
+    let broker = Broker::start_with_store(store, options.require_key);
     let tools = AgentTools::new(broker.clone());
     let transport = StreamableHttpService::new(
         move || Ok(tools.clone()),
@@ -72,14 +102,15 @@ pub fn app(
         .merge(oauth::routes(state).layer(DefaultBodyLimit::max(32 * 1024))))
 }
 
-async fn authorize_mcp(State(auth): State<Auth>, request: Request, next: Next) -> Response {
-    if !auth.verify_access(request.headers()) {
+async fn authorize_mcp(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
+    let Some(verified) = auth.verify_access(request.headers()) else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, auth.challenge())],
         )
             .into_response();
-    }
+    };
+    request.extensions_mut().insert(verified);
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -123,16 +154,22 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         return;
     };
     let Ok(FromMac::Snapshot {
-        version: VERSION,
+        version,
         checklists,
         roster,
     }) = serde_json::from_str(&text)
     else {
         return;
     };
-    let (sender, mut outgoing) = mpsc::channel(16);
+    if version != VERSION_V1 && version != VERSION_V2 {
+        return;
+    }
+    let (sender, mut outgoing) = mpsc::channel(64);
     let id = Uuid::new_v4();
-    let Some(mut replaced) = broker.connect(id, sender, checklists, roster).await else {
+    let Some(mut replaced) = broker
+        .connect(id, version, sender, checklists, roster)
+        .await
+    else {
         return;
     };
 

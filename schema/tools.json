@@ -7,6 +7,7 @@
       "properties": {
         "list": {
           "type": "string",
+          "format": "uuid",
           "description": "Checklist ID; omit to list all."
         }
       }
@@ -30,7 +31,8 @@
           "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "list": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "action": {
           "type": "string",
@@ -44,6 +46,7 @@
         },
         "item": {
           "type": "string",
+          "minLength": 1,
           "description": "Text for add; item ID for every other action."
         }
       },
@@ -68,7 +71,8 @@
       "type": "object",
       "properties": {
         "list": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "revision": {
           "type": "integer"
@@ -88,7 +92,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "Every known agent-mail inbox on this Mac: address (the name to send to, a Claude Code session's name), name (its original address), aliases (earlier names), harness, session, label and whether it is live. @human is Alexander's mailbox.",
+    "description": "Known local agent-mail inboxes mirrored from the Mac plus active hosted inboxes stored on the relay ({ macOnline, mirroredAt, peers, hosted }). Served even when the Mac is offline. @human is Alexander's mailbox.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -113,10 +117,17 @@
         },
         "to": {
           "type": "string",
-          "description": "An address from mail_roster, such as @onboarding, or all."
+          "minLength": 1,
+          "description": "An address from mail_roster, such as @onboarding, @cloud-<chat>, or all."
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Idempotency key: a fresh UUID for this message; repeat the exact same key if you retry."
         },
         "request_reply": {
           "type": "boolean",
@@ -208,10 +219,17 @@
           "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
         },
         "reply_id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$"
         },
         "text": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Idempotency key: a fresh UUID for this reply; repeat the exact same key if you retry."
         }
       },
       "required": [

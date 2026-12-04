@@ -1,0 +1,754 @@
+use std::{path::Path, time::Duration};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, redirect::Policy};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use url::Url;
+use uuid::Uuid;
+
+const OWNER: &str = "synthetic owner passphrase";
+const LINK: &str = "synthetic-link-token";
+const KEY: &str = "synthetic-signing-key-for-local-tests-only";
+const CLAUDE_CB: &str = "https://claude.ai/api/mcp/auth_callback";
+const GEMINI_CB: &str =
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+type Link = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Relay {
+    base: String,
+    client: Client,
+    server: JoinHandle<()>,
+    _stop: watch::Sender<bool>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Relay {
+    async fn start(db_path: Option<&Path>, require_key: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopping) = watch::channel(false);
+        let app = agents_relay::app_with_options(
+            &base,
+            OWNER,
+            LINK,
+            KEY,
+            stopping,
+            agents_relay::RelayOptions {
+                db_path,
+                require_key,
+            },
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Self {
+            base,
+            client,
+            server,
+            _stop: stop,
+        }
+    }
+
+    async fn authorize_token(&self, callback: &str) -> String {
+        let reg: Value = self
+            .client
+            .post(format!("{}/register", self.base))
+            .json(&json!({
+                "redirect_uris": [callback],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let client_id = reg["client_id"].as_str().unwrap();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+        let mut auth_url = Url::parse(&format!("{}/authorize", self.base)).unwrap();
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", callback)
+            .append_pair("response_type", "code")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", &format!("{}/mcp", self.base));
+        let resp = self
+            .client
+            .post(auth_url)
+            .form(&[("passphrase", OWNER)])
+            .send()
+            .await
+            .unwrap();
+        let loc = Url::parse(resp.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+        let code = loc
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let tok: Value = self
+            .client
+            .post(format!("{}/token", self.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", client_id),
+                ("code", code.as_str()),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", callback),
+                ("resource", &format!("{}/mcp", self.base)),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tok["access_token"].as_str().unwrap().to_owned()
+    }
+
+    async fn connect_v2(&self) -> Link {
+        let ws_url = self.base.replacen("http://", "ws://", 1) + "/link";
+        let mut req = ws_url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {LINK}").parse().unwrap());
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "snapshot",
+                "version": 2,
+                "checklists": [],
+                "roster": [{"address": "onboarding", "live": true}]
+            }),
+        )
+        .await;
+        ws
+    }
+
+    async fn tool(&self, token: &str, name: &str, arguments: Value) -> Value {
+        let resp: Value = self
+            .client
+            .post(format!("{}/mcp", self.base))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp["result"].clone()
+    }
+
+    async fn list_tools(&self, token: &str) -> Value {
+        let resp: Value = self
+            .client
+            .post(format!("{}/mcp", self.base))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp["result"]["tools"].clone()
+    }
+}
+
+fn text(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+fn payload(result: &Value) -> Value {
+    assert_eq!(result["isError"], false, "unexpected error: {result}");
+    serde_json::from_str(text(result)).unwrap()
+}
+
+async fn write_frame(ws: &mut Link, frame: Value) {
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn next_non_heartbeat(ws: &mut Link) -> Value {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let val: Value = serde_json::from_str(&raw).unwrap();
+                if val["type"] != "heartbeat" {
+                    return val;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a1_hosted_to_hosted_offline_and_mail_wait_wakes() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+
+    // A1: link is down, chat a sends to @cloud-b -> parked, b reads it.
+    let key = Uuid::new_v4().hyphenated().to_string();
+    let receipt = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@cloud-beta", "text": "hello offline", "key": key}),
+            )
+            .await,
+    );
+    assert_eq!(receipt["state"], "parked");
+    assert_eq!(receipt["id"], key);
+    assert_eq!(receipt["recipient"], "cloud-beta");
+
+    let inbox = payload(
+        &relay
+            .tool(&gemini, "mail_read", json!({"chat": "beta"}))
+            .await,
+    );
+    assert_eq!(inbox.as_array().unwrap().len(), 1);
+    assert_eq!(inbox[0]["from"], "cloud-alpha");
+    assert_eq!(inbox[0]["via"], "claude.ai");
+    assert_eq!(inbox[0]["text"], "hello offline");
+    assert_eq!(inbox[0]["hop"], 0);
+
+    // Second read is empty.
+    assert_eq!(
+        payload(
+            &relay
+                .tool(&gemini, "mail_read", json!({"chat": "beta"}))
+                .await
+        ),
+        json!([])
+    );
+
+    // mail_wait wakes immediately when a second message arrives.
+    let key2 = Uuid::new_v4().hyphenated().to_string();
+    let waiter = relay.tool(&gemini, "mail_wait", json!({"chat": "beta", "seconds": 10}));
+    let sender = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        payload(
+            &relay
+                .tool(
+                    &claude,
+                    "mail_send",
+                    json!({"chat": "alpha", "to": "@cloud-beta", "text": "wake up", "key": key2}),
+                )
+                .await,
+        );
+    };
+    let (waited, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(waiter, sender)
+    })
+    .await
+    .unwrap();
+    let msgs = payload(&waited);
+    assert_eq!(msgs[0]["text"], "wake up");
+}
+
+#[tokio::test]
+async fn a2_a17_offline_send_queues_and_drains_with_key_and_queued_flag() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let k1 = Uuid::new_v4().hyphenated().to_string();
+    let k2 = Uuid::new_v4().hyphenated().to_string();
+
+    let r1 = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@onboarding", "text": "first", "key": k1}),
+            )
+            .await,
+    );
+    let r2 = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@onboarding", "text": "second", "key": k2}),
+            )
+            .await,
+    );
+    assert_eq!(r1["state"], "queuedForMac");
+    assert_eq!(r2["state"], "queuedForMac");
+
+    let mut ws = relay.connect_v2().await;
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let frame = next_non_heartbeat(&mut ws).await;
+        if frame["type"] == "call" {
+            let args = &frame["operation"]["arguments"];
+            assert_eq!(args["queued"], true);
+            assert_eq!(args["via"], "claude.ai");
+            delivered.push((
+                args["key"].as_str().unwrap().to_owned(),
+                args["text"].as_str().unwrap().to_owned(),
+            ));
+            write_frame(
+                &mut ws,
+                json!({
+                    "type": "result",
+                    "id": frame["id"],
+                    "result": {"status": "ok", "data": {"id": args["key"], "state": "parked", "recipient": "onboarding"}}
+                }),
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        delivered,
+        vec![(k1, "first".to_owned()), (k2, "second".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a3_idempotency_conflict_and_refused_does_not_consume_key() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2().await;
+    let _roster = next_non_heartbeat(&mut ws).await; // hosted_roster
+
+    // Cold-wake refusal returns isError: false and does NOT consume key.
+    let k = Uuid::new_v4().hyphenated().to_string();
+    let call1 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({"chat": "alpha", "to": "@cold-peer", "text": "ping", "key": k}),
+    );
+    let mac1 = async {
+        let mut frame = next_non_heartbeat(&mut ws).await;
+        while frame["type"] != "call" {
+            frame = next_non_heartbeat(&mut ws).await;
+        }
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": frame["id"],
+                "result": {"status": "ok", "data": {"state": "refused", "reason": "cold cache"}}
+            }),
+        )
+        .await;
+    };
+    let (res1, ()) = tokio::join!(call1, mac1);
+    let r1 = payload(&res1);
+    assert_eq!(r1["state"], "refused");
+
+    // Retrying same key with wake_cold: true succeeds as a fresh attempt.
+    let call2 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({"chat": "alpha", "to": "@cold-peer", "text": "ping", "key": k, "wake_cold": true}),
+    );
+    let mac2 = async {
+        let frame = next_non_heartbeat(&mut ws).await;
+        assert_eq!(frame["type"], "call");
+        assert_eq!(frame["operation"]["arguments"]["wake_cold"], true);
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": frame["id"],
+                "result": {"status": "ok", "data": {"id": k, "state": "woke", "recipient": "cold-peer"}}
+            }),
+        )
+        .await;
+    };
+    let (res2, ()) = tokio::join!(call2, mac2);
+    let r2 = payload(&res2);
+    assert_eq!(r2["state"], "woke");
+
+    // Re-sending same key after link drop returns exact stored first receipt without hitting Mac.
+    ws.close(None).await.unwrap();
+    let r3 = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@cold-peer", "text": "ping", "key": k}),
+            )
+            .await,
+    );
+    assert_eq!(r3, r2);
+
+    // Same key with different text is rejected.
+    let conflict = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "alpha", "to": "@cold-peer", "text": "different", "key": k}),
+        )
+        .await;
+    assert_eq!(conflict["isError"], true);
+    assert_eq!(
+        text(&conflict),
+        "delivery key already used for a different target or message"
+    );
+}
+
+#[tokio::test]
+async fn a4_key_required_and_tools_schema_hides_provenance() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+
+    let tools = relay.list_tools(&claude).await;
+    for tool in tools.as_array().unwrap() {
+        let props = &tool["inputSchema"]["properties"];
+        assert!(props.get("via").is_none());
+        assert!(props.get("thread").is_none());
+        assert!(props.get("hop").is_none());
+    }
+
+    let missing_send = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "alpha", "to": "@cloud-beta", "text": "no key"}),
+        )
+        .await;
+    assert_eq!(missing_send["isError"], true);
+    assert_eq!(
+        text(&missing_send),
+        "key required: add key, a new UUID for this message, and repeat the same key if you retry"
+    );
+
+    let missing_reply = relay
+        .tool(
+            &claude,
+            "mail_reply",
+            json!({"chat": "alpha", "reply_id": "0123456789abcdef0123456789abcdef", "text": "no key"}),
+        )
+        .await;
+    assert_eq!(missing_reply["isError"], true);
+    assert_eq!(
+        text(&missing_reply),
+        "key required: add key, a new UUID for this message, and repeat the same key if you retry"
+    );
+}
+
+#[tokio::test]
+async fn a5_outbound_deliver_deduplicates_retries() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+
+    let mut ws = relay.connect_v2().await;
+    let _roster = next_non_heartbeat(&mut ws).await;
+
+    let out_key = Uuid::new_v4().hyphenated().to_string();
+    let frame = json!({
+        "type": "outbound_deliver",
+        "key": out_key,
+        "sender": "fprog-6f",
+        "to_chat": "alpha",
+        "text": "from mac",
+        "thread": Uuid::new_v4().hyphenated().to_string(),
+        "hop": 0
+    });
+    write_frame(&mut ws, frame.clone()).await;
+    let ack1 = next_non_heartbeat(&mut ws).await;
+    assert_eq!(ack1["type"], "outbound_ack");
+    assert_eq!(ack1["status"], "stored");
+
+    // Re-offer same key (simulating reconnect before ack arrived).
+    write_frame(&mut ws, frame).await;
+    let ack2 = next_non_heartbeat(&mut ws).await;
+    assert_eq!(ack2["status"], "stored");
+
+    let inbox = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    assert_eq!(inbox.as_array().unwrap().len(), 1);
+    assert_eq!(inbox[0]["text"], "from mac");
+}
+
+#[tokio::test]
+async fn a7_a8_provenance_cannot_be_forged_and_chat_name_is_bound() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+
+    let key = Uuid::new_v4().hyphenated().to_string();
+    // Attempt to spoof via/hop/thread in arguments.
+    let _ = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({
+                    "chat": "owned",
+                    "to": "@cloud-reader",
+                    "text": "spoof test",
+                    "key": key,
+                    "via": "gemini-web",
+                    "hop": 4,
+                    "thread": "forged-thread"
+                }),
+            )
+            .await,
+    );
+    let inbox = payload(
+        &relay
+            .tool(&gemini, "mail_read", json!({"chat": "reader"}))
+            .await,
+    );
+    assert_eq!(inbox[0]["via"], "claude.ai");
+    assert_eq!(inbox[0]["hop"], 0);
+    assert_ne!(inbox[0]["thread"], "forged-thread");
+
+    // A8: gemini cannot reuse chat name 'owned' bound to claude.ai.
+    let hijack = relay
+        .tool(&gemini, "mail_read", json!({"chat": "owned"}))
+        .await;
+    assert_eq!(hijack["isError"], true);
+    assert_eq!(
+        text(&hijack),
+        "chat name 'owned' is bound to platform 'claude.ai'; pick another chat name"
+    );
+}
+
+#[tokio::test]
+async fn a11_hop_six_stops_notifies_vitals_and_continue_releases_at_hop_zero() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let mut ws = relay.connect_v2().await;
+    let _ = next_non_heartbeat(&mut ws).await; // hosted_roster
+
+    // Bounce hops 0..=5 between chat a and chat b.
+    for hop in 0..6u8 {
+        let (tok, from, to) = if hop % 2 == 0 {
+            (&claude, "a", "b")
+        } else {
+            (&gemini, "b", "a")
+        };
+        let key = Uuid::new_v4().hyphenated().to_string();
+        let _ = payload(
+            &relay
+                .tool(
+                    tok,
+                    "mail_send",
+                    json!({"chat": from, "to": format!("@cloud-{to}"), "text": format!("hop {hop}"), "key": key}),
+                )
+                .await,
+        );
+        let recv_tok = if to == "b" { &gemini } else { &claude };
+        let msgs = payload(&relay.tool(recv_tok, "mail_read", json!({"chat": to})).await);
+        assert_eq!(msgs[0]["hop"], hop);
+    }
+
+    // Hop 6 stops.
+    let stop_key = Uuid::new_v4().hyphenated().to_string();
+    let stopped = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "a", "to": "@cloud-b", "text": "too far", "key": stop_key}),
+        )
+        .await;
+    assert_eq!(stopped["isError"], true);
+    assert_eq!(text(&stopped), "hop limit: Alexander was told");
+
+    let mut notice_frame = next_non_heartbeat(&mut ws).await;
+    while notice_frame["type"] != "notices" {
+        notice_frame = next_non_heartbeat(&mut ws).await;
+    }
+    let item = &notice_frame["items"][0];
+    assert_eq!(item["kind"], "hop_limit");
+    let msg_id = item["message_id"].as_str().unwrap().to_owned();
+    let notice_id = item["notice_id"].as_str().unwrap().to_owned();
+
+    write_frame(
+        &mut ws,
+        json!({"type": "notices_ack", "notice_ids": [notice_id]}),
+    )
+    .await;
+    write_frame(
+        &mut ws,
+        json!({"type": "continue_stopped", "message_id": msg_id, "action": "continue"}),
+    )
+    .await;
+
+    let released = timeout(Duration::from_secs(2), async {
+        loop {
+            let msgs = payload(&relay.tool(&gemini, "mail_read", json!({"chat": "b"})).await);
+            if !msgs.as_array().unwrap().is_empty() {
+                return msgs;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(released[0]["text"], "too far");
+    assert_eq!(released[0]["hop"], 0);
+    assert_eq!(released[0]["released"], "released by Alexander");
+}
+
+#[tokio::test]
+async fn sqlite_store_persists_roster_and_inbox_across_restart() {
+    let dir = std::env::temp_dir().join(format!("agents-relay-test-{}", Uuid::new_v4()));
+    let db = dir.join("relay.sqlite");
+    let key = Uuid::new_v4().hyphenated().to_string();
+
+    {
+        let relay = Relay::start(Some(&db), true).await;
+        let claude = relay.authorize_token(CLAUDE_CB).await;
+        let mut ws = relay.connect_v2().await;
+        let _ = next_non_heartbeat(&mut ws).await;
+        let _ = payload(
+            &relay
+                .tool(
+                    &claude,
+                    "mail_send",
+                    json!({"chat": "alpha", "to": "@cloud-beta", "text": "survives restart", "key": key}),
+                )
+                .await,
+        );
+    }
+
+    {
+        let relay = Relay::start(Some(&db), true).await;
+        let gemini = relay.authorize_token(GEMINI_CB).await;
+        let roster = payload(&relay.tool(&gemini, "mail_roster", json!({})).await);
+        assert_eq!(roster["macOnline"], false);
+        assert_eq!(roster["peers"][0]["address"], "onboarding");
+        let msgs = payload(
+            &relay
+                .tool(&gemini, "mail_read", json!({"chat": "beta"}))
+                .await,
+        );
+        assert_eq!(msgs[0]["text"], "survives restart");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pending_permanent_error_creates_dead_letter_and_sender_record_delivers() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let k = Uuid::new_v4().hyphenated().to_string();
+
+    let r = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@ghost", "text": "hello ghost", "key": k}),
+            )
+            .await,
+    );
+    assert_eq!(r["state"], "queuedForMac");
+
+    let mut ws = relay.connect_v2().await;
+    let mut call_frame = next_non_heartbeat(&mut ws).await;
+    while call_frame["type"] != "call" {
+        call_frame = next_non_heartbeat(&mut ws).await;
+    }
+    write_frame(
+        &mut ws,
+        json!({
+            "type": "result",
+            "id": call_frame["id"],
+            "result": {
+                "status": "error",
+                "code": "unknown_recipient",
+                "retryable": false,
+                "message": "no unique live recipient"
+            }
+        }),
+    )
+    .await;
+
+    let mut notice = next_non_heartbeat(&mut ws).await;
+    while notice["type"] != "notices" {
+        notice = next_non_heartbeat(&mut ws).await;
+    }
+    assert_eq!(notice["type"], "notices");
+    assert_eq!(notice["items"][0]["kind"], "dead_letter");
+    assert_eq!(notice["items"][0]["reason"], "unknown recipient");
+
+    // Also deliver a sender_record (e.g. held mail released by Alexander) and verify idempotent ack.
+    let rec_key = Uuid::new_v4().hyphenated().to_string();
+    let rec_frame = json!({
+        "type": "sender_record",
+        "key": rec_key,
+        "to_chat": "alpha",
+        "record": {
+            "kind": "released",
+            "id": Uuid::new_v4().hyphenated().to_string(),
+            "recipient": "fprog-6f",
+            "note": "released by Alexander"
+        }
+    });
+    write_frame(&mut ws, rec_frame.clone()).await;
+    assert_eq!(next_non_heartbeat(&mut ws).await["status"], "stored");
+    write_frame(&mut ws, rec_frame).await;
+    assert_eq!(next_non_heartbeat(&mut ws).await["status"], "stored");
+
+    let msgs = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    let arr = msgs.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["kind"], "dead_letter");
+    assert_eq!(arr[0]["dead"], "unknown recipient");
+    assert_eq!(arr[1]["kind"], "released");
+    assert_eq!(arr[1]["note"], "released by Alexander");
+}

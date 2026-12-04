@@ -563,11 +563,15 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         );
     }
 
-    let disconnected = relay
-        .tool(access, "mail_read", json!({"chat": "fixture"}))
-        .await;
+    let disconnected = relay.tool(access, "checklist_show", json!({})).await;
     assert_eq!(disconnected["isError"], true);
     assert_eq!(text(&disconnected), "the Mac is offline");
+    let empty_inbox = payload(
+        relay
+            .tool(access, "mail_read", json!({"chat": "fixture"}))
+            .await,
+    );
+    assert_eq!(empty_inbox, json!([]));
     assert!(
         relay.connect(access).await.is_err(),
         "an OAuth bearer cannot authenticate the Mac"
@@ -578,15 +582,16 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     let roster = timeout(Duration::from_secs(2), async {
         loop {
             let roster = relay.tool(access, "mail_roster", json!({})).await;
-            if roster["isError"] == false {
-                return payload(roster);
+            let body = payload(roster);
+            if body["macOnline"] == true {
+                return body;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(roster["data"][0]["address"], "cloud-fixture");
+    assert_eq!(roster["peers"][0]["address"], "cloud-fixture");
     assert!(chrono::DateTime::parse_from_rfc3339(roster["mirroredAt"].as_str().unwrap()).is_ok());
     let summary = payload(relay.tool(access, "checklist_show", json!({})).await);
     assert_eq!(summary["data"][0]["itemCount"], 0);
@@ -758,7 +763,8 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     .await
     .unwrap();
     let roster = payload(relay.tool(access, "mail_roster", json!({})).await);
-    assert_eq!(roster["data"][0]["address"], "cloud-new");
+    assert_eq!(roster["peers"][0]["address"], "cloud-new");
+    assert_eq!(roster["macOnline"], true);
     let checklists = payload(relay.tool(access, "checklist_show", json!({})).await);
     assert_eq!(checklists["data"], json!([]));
 
@@ -776,26 +782,31 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         ("checklist_show", json!({})),
         ("checklist_show", json!({"list": LIST})),
         ("checklist_changes", json!({"list": LIST, "revision": 0})),
-        ("mail_roster", json!({})),
         (
             "checklist_update",
             json!({"chat": "fixture", "list": LIST, "action": "add", "item": "offline"}),
-        ),
-        ("mail_read", json!({"chat": "fixture"})),
-        ("mail_wait", json!({"chat": "fixture"})),
-        (
-            "mail_send",
-            json!({"chat": "fixture", "to": "@onboarding", "text": "offline"}),
-        ),
-        (
-            "mail_reply",
-            json!({"chat": "fixture", "reply_id": "0123456789abcdef0123456789abcdef", "text": "offline"}),
         ),
     ] {
         let result = relay.tool(access, name, arguments).await;
         assert_eq!(result["isError"], true, "{name}");
         assert_eq!(text(&result), "the Mac is offline", "{name}");
     }
+    // mail_roster stays available offline from the SQLite mirror with macOnline: false.
+    let offline_roster = payload(relay.tool(access, "mail_roster", json!({})).await);
+    assert_eq!(offline_roster["macOnline"], false);
+    assert_eq!(offline_roster["peers"][0]["address"], "cloud-new");
+    // mail_send and mail_reply queue offline instead of failing.
+    let queued = payload(
+        relay
+            .tool(
+                access,
+                "mail_send",
+                json!({"chat": "fixture", "to": "@onboarding", "text": "offline"}),
+            )
+            .await,
+    );
+    assert_eq!(queued["state"], "queuedForMac");
+    assert_eq!(queued["warning"], "key will be required in a future update");
 }
 
 #[tokio::test]

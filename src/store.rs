@@ -1,0 +1,1420 @@
+use std::path::Path;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    oauth::Platform,
+    protocol::{
+        HOP_LIMIT, HostedInboxEntry, KEY_CONFLICT_ERROR, OutboundAckStatus, PENDING_TTL_SECS,
+        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name,
+        preview_line,
+    },
+};
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingMacItem {
+    pub id: Uuid,
+    pub chat: String,
+    pub via: String,
+    pub op_kind: String, // "send" | "reply"
+    pub target: String,
+    pub text: String,
+    pub key: Uuid,
+    pub thread: String,
+    pub hop: u8,
+    pub request_reply: bool,
+    pub request_id: Option<String>,
+    pub urgent: bool,
+    pub wake_cold: bool,
+    pub in_reply_to: Option<String>,
+    pub released: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundInput {
+    pub key: Uuid,
+    pub sender: String,
+    pub to_chat: String,
+    pub text: String,
+    pub thread: String,
+    pub hop: u8,
+    pub request_reply: bool,
+    pub request_id: Option<String>,
+    pub urgent: bool,
+    pub in_reply_to: Option<String>,
+    pub released: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundAckResult {
+    pub status: OutboundAckStatus,
+    pub error_code: Option<String>,
+    pub reason: Option<String>,
+    pub wake_chat: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestInfo {
+    pub asker_chat: String,
+    pub asker_local: bool,
+    pub thread: String,
+    pub hop: u8,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum IdempotencyLookup {
+    Miss,
+    Hit(Value),
+    Conflict,
+}
+
+#[derive(Debug, Default)]
+pub struct SweepOutcome {
+    pub roster_changed: bool,
+    pub wake_chats: Vec<String>,
+    pub has_notices: bool,
+    pub has_cancellations: bool,
+}
+
+impl Store {
+    pub fn open_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    pub fn open_path(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS inboxes (
+                name TEXT PRIMARY KEY,
+                via TEXT NOT NULL DEFAULT '',
+                last_call_at INTEGER NOT NULL,
+                current_thread TEXT NOT NULL DEFAULT '',
+                current_hop INTEGER NOT NULL DEFAULT 0,
+                current_thread_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                to_chat TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                thread TEXT NOT NULL DEFAULT '',
+                hop INTEGER NOT NULL DEFAULT 0,
+                seen INTEGER NOT NULL DEFAULT 0,
+                arrived_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_chat, seen, seq);
+            CREATE TABLE IF NOT EXISTS requests (
+                request_id TEXT PRIMARY KEY,
+                asker_chat TEXT NOT NULL,
+                asker_local INTEGER NOT NULL DEFAULT 0,
+                target TEXT NOT NULL,
+                target_local INTEGER NOT NULL DEFAULT 0,
+                thread TEXT NOT NULL,
+                hop INTEGER NOT NULL,
+                preview TEXT NOT NULL,
+                arrived_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pending_for_mac (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                chat TEXT NOT NULL,
+                via TEXT NOT NULL,
+                op_kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                text TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                thread TEXT NOT NULL,
+                hop INTEGER NOT NULL,
+                request_reply INTEGER NOT NULL,
+                request_id TEXT,
+                urgent INTEGER NOT NULL,
+                wake_cold INTEGER NOT NULL,
+                in_reply_to TEXT,
+                released TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS stopped (
+                id TEXT PRIMARY KEY,
+                chat TEXT NOT NULL,
+                via TEXT NOT NULL,
+                op_kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                text TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                request_id TEXT,
+                in_reply_to TEXT,
+                preview TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deliveries (
+                chat TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                target TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                receipt_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat, key_id)
+            );
+            CREATE TABLE IF NOT EXISTS outbound_keys (
+                key_id TEXT PRIMARY KEY,
+                target TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notices (
+                notice_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                via TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                reason TEXT,
+                request_id TEXT,
+                preview TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                acked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS cancellations (
+                request_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS roster_mirror (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mirrored_at TEXT NOT NULL,
+                peers_json TEXT NOT NULL
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn digest(text: &str) -> String {
+        let hash = Sha256::digest(text.as_bytes());
+        let mut out = String::with_capacity(64);
+        for byte in hash {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub fn fmt_ts(ts: i64) -> String {
+        DateTime::<Utc>::from_timestamp(ts, 0)
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    /// Touch or bind a hosted chat inbox. Returns whether `hosted_roster` changed.
+    /// Implements section 1.4 (A8): first non-`unknown` platform owns `chat` for 7 days.
+    /// Calling with `unknown` on an unbound name leaves it unbound (`via = ''`).
+    pub fn touch_inbox(&self, chat: &str, via: Platform, now: i64) -> Result<bool, String> {
+        let existing: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT via, last_call_at FROM inboxes WHERE name = ?1",
+                params![chat],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("store error: {e}"))?;
+
+        let expired = existing
+            .as_ref()
+            .is_some_and(|(_, last)| now - *last > PENDING_TTL_SECS);
+        if expired {
+            let _ = self
+                .conn
+                .execute("DELETE FROM inboxes WHERE name = ?1", params![chat]);
+        }
+
+        let active = if expired { None } else { existing };
+        match active {
+            None => {
+                let bound = if via.is_known() { via.as_str() } else { "" };
+                self.conn
+                    .execute(
+                        "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, ?2, ?3)",
+                        params![chat, bound, now],
+                    )
+                    .map_err(|e| format!("store error: {e}"))?;
+                Ok(true)
+            }
+            Some((owner, _)) if owner.is_empty() => {
+                let bound = if via.is_known() { via.as_str() } else { "" };
+                self.conn
+                    .execute(
+                        "UPDATE inboxes SET via = ?2, last_call_at = ?3 WHERE name = ?1",
+                        params![chat, bound, now],
+                    )
+                    .map_err(|e| format!("store error: {e}"))?;
+                Ok(!bound.is_empty())
+            }
+            Some((owner, _)) if via.is_known() && owner == via.as_str() => {
+                self.conn
+                    .execute(
+                        "UPDATE inboxes SET last_call_at = ?2 WHERE name = ?1",
+                        params![chat, now],
+                    )
+                    .map_err(|e| format!("store error: {e}"))?;
+                Ok(false)
+            }
+            Some((owner, _)) => Err(format!(
+                "chat name '{chat}' is bound to platform '{owner}'; pick another chat name"
+            )),
+        }
+    }
+
+    pub fn ensure_recipient_inbox(&self, to_chat: &str, now: i64) -> Result<bool, String> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_call_at FROM inboxes WHERE name = ?1",
+                params![to_chat],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("store error: {e}"))?;
+        if let Some(last) = exists {
+            if now - last <= PENDING_TTL_SECS {
+                return Ok(false);
+            }
+            let _ = self
+                .conn
+                .execute("DELETE FROM inboxes WHERE name = ?1", params![to_chat]);
+        }
+        self.conn
+            .execute(
+                "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, '', ?2)",
+                params![to_chat, now],
+            )
+            .map_err(|e| format!("store error: {e}"))?;
+        Ok(true)
+    }
+
+    pub fn inbox_exists(&self, chat: &str, now: i64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT last_call_at FROM inboxes WHERE name = ?1",
+                params![chat],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|last| now - last <= PENDING_TTL_SECS)
+    }
+
+    pub fn hosted_roster(&self, now: i64) -> Vec<HostedInboxEntry> {
+        let cutoff = now - PENDING_TTL_SECS;
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT name, via, last_call_at FROM inboxes WHERE last_call_at >= ?1 ORDER BY name",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+            let name: String = row.get(0)?;
+            let via: String = row.get(1)?;
+            let ts: i64 = row.get(2)?;
+            Ok(HostedInboxEntry {
+                address: format!("cloud-{name}"),
+                name,
+                via: if via.is_empty() {
+                    "unknown".into()
+                } else {
+                    via
+                },
+                last_call_at: Self::fmt_ts(ts),
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn save_mac_roster(&self, peers: &[Value], mirrored_at: &str) {
+        let json = serde_json::to_string(peers).unwrap_or_else(|_| "[]".into());
+        let _ = self.conn.execute(
+            "INSERT INTO roster_mirror(id, mirrored_at, peers_json) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET mirrored_at = excluded.mirrored_at, peers_json = excluded.peers_json",
+            params![mirrored_at, json],
+        );
+    }
+
+    pub fn load_mac_roster(&self) -> Option<(String, Vec<Value>)> {
+        self.conn
+            .query_row(
+                "SELECT mirrored_at, peers_json FROM roster_mirror WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|(at, raw)| serde_json::from_str(&raw).ok().map(|peers| (at, peers)))
+    }
+
+    pub fn next_send_thread(&self, chat: &str, now: i64) -> (String, u8) {
+        let row: Option<(String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT current_thread, current_hop, current_thread_at FROM inboxes WHERE name = ?1",
+                params![chat],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((thread, hop, at)) = row
+            && !thread.is_empty()
+            && now - at <= THREAD_IDLE_TTL_SECS
+        {
+            return (thread, (hop.max(0) as u8).saturating_add(1));
+        }
+        (Uuid::new_v4().hyphenated().to_string(), 0)
+    }
+
+    pub fn lookup_delivery(
+        &self,
+        chat: &str,
+        key: Uuid,
+        target: &str,
+        digest: &str,
+        now: i64,
+    ) -> IdempotencyLookup {
+        let key_s = key.hyphenated().to_string();
+        let row: Option<(String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT target, digest, receipt_json, created_at FROM deliveries WHERE chat = ?1 AND key_id = ?2",
+                params![chat, key_s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((saved_target, saved_digest, receipt_raw, created_at)) = row else {
+            return IdempotencyLookup::Miss;
+        };
+        if now - created_at > PENDING_TTL_SECS {
+            let _ = self.conn.execute(
+                "DELETE FROM deliveries WHERE chat = ?1 AND key_id = ?2",
+                params![chat, key_s],
+            );
+            return IdempotencyLookup::Miss;
+        }
+        if saved_target != target || saved_digest != digest {
+            return IdempotencyLookup::Conflict;
+        }
+        match serde_json::from_str(&receipt_raw) {
+            Ok(v) => IdempotencyLookup::Hit(v),
+            Err(_) => IdempotencyLookup::Miss,
+        }
+    }
+
+    pub fn save_delivery(
+        &self,
+        chat: &str,
+        key: Uuid,
+        target: &str,
+        digest: &str,
+        receipt: &Value,
+        now: i64,
+    ) {
+        let key_s = key.hyphenated().to_string();
+        let raw = serde_json::to_string(receipt).unwrap_or_else(|_| "{}".into());
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO deliveries(chat, key_id, target, digest, receipt_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![chat, key_s, target, digest, raw, now],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_message(
+        &self,
+        id: Uuid,
+        to_chat: &str,
+        kind: &str,
+        record: &Value,
+        thread: &str,
+        hop: u8,
+        arrived_at: i64,
+    ) -> Result<(), String> {
+        let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![id.hyphenated().to_string(), to_chat, kind, raw, thread, i64::from(hop), arrived_at],
+            )
+            .map_err(|e| format!("store error: {e}"))?;
+        Ok(())
+    }
+
+    /// Pop all unread records for `chat` in arrival order, updating `current_thread` and
+    /// `current_hop` solely from `kind == 'message'` rows (highest hop, tie-breaker latest seq).
+    pub fn pop_messages(&self, chat: &str, now: i64) -> Vec<Value> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT seq, kind, record_json, thread, hop FROM messages
+             WHERE to_chat = ?1 AND seen = 0 ORDER BY seq ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![chat], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut records = Vec::new();
+        let mut max_seq: Option<i64> = None;
+        let mut best_thread: Option<(i64, i64, String)> = None; // (hop, seq, thread)
+        for row in rows.flatten() {
+            let (seq, kind, raw, thread, hop) = row;
+            max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
+            if kind == "message"
+                && !thread.is_empty()
+                && best_thread
+                    .as_ref()
+                    .is_none_or(|(bh, bs, _)| hop > *bh || (hop == *bh && seq > *bs))
+            {
+                best_thread = Some((hop, seq, thread));
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                records.push(val);
+            }
+        }
+        if let Some(last) = max_seq {
+            let _ = self.conn.execute(
+                "UPDATE messages SET seen = 1 WHERE to_chat = ?1 AND seen = 0 AND seq <= ?2",
+                params![chat, last],
+            );
+        }
+        if let Some((hop, _, thread)) = best_thread {
+            let _ = self.conn.execute(
+                "UPDATE inboxes SET current_thread = ?2, current_hop = ?3, current_thread_at = ?4 WHERE name = ?1",
+                params![chat, thread, hop, now],
+            );
+        }
+        records
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_request(
+        &self,
+        request_id: &str,
+        asker_chat: &str,
+        asker_local: bool,
+        target: &str,
+        target_local: bool,
+        thread: &str,
+        hop: u8,
+        text: &str,
+        arrived_at: i64,
+    ) {
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO requests(request_id, asker_chat, asker_local, target, target_local, thread, hop, preview, arrived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                request_id,
+                asker_chat,
+                i64::from(asker_local),
+                target,
+                i64::from(target_local),
+                thread,
+                i64::from(hop),
+                preview_line(text),
+                arrived_at
+            ],
+        );
+    }
+
+    pub fn lookup_request(&self, request_id: &str) -> Option<RequestInfo> {
+        self.conn
+            .query_row(
+                "SELECT asker_chat, asker_local, thread, hop, preview FROM requests WHERE request_id = ?1",
+                params![request_id],
+                |r| {
+                    Ok(RequestInfo {
+                        asker_chat: r.get(0)?,
+                        asker_local: r.get::<_, i64>(1)? != 0,
+                        thread: r.get(2)?,
+                        hop: r.get::<_, i64>(3)?.max(0) as u8,
+                        preview: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn close_request(&self, request_id: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM requests WHERE request_id = ?1",
+            params![request_id],
+        );
+    }
+
+    pub fn enqueue_pending(&self, item: &PendingMacItem, now: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO pending_for_mac(
+                    id, chat, via, op_kind, target, text, key_id, thread, hop,
+                    request_reply, request_id, urgent, wake_cold, in_reply_to, released, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    item.id.hyphenated().to_string(),
+                    item.chat,
+                    item.via,
+                    item.op_kind,
+                    item.target,
+                    item.text,
+                    item.key.hyphenated().to_string(),
+                    item.thread,
+                    i64::from(item.hop),
+                    i64::from(item.request_reply),
+                    item.request_id,
+                    i64::from(item.urgent),
+                    i64::from(item.wake_cold),
+                    item.in_reply_to,
+                    item.released,
+                    now
+                ],
+            )
+            .map_err(|e| format!("store error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_pending(&self) -> Vec<PendingMacItem> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, chat, via, op_kind, target, text, key_id, thread, hop,
+                    request_reply, request_id, urgent, wake_cold, in_reply_to, released
+             FROM pending_for_mac ORDER BY seq ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            let id_s: String = r.get(0)?;
+            let key_s: String = r.get(6)?;
+            Ok((
+                id_s,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                key_s,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<String>>(14)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|row| {
+                Some(PendingMacItem {
+                    id: Uuid::parse_str(&row.0).ok()?,
+                    chat: row.1,
+                    via: row.2,
+                    op_kind: row.3,
+                    target: row.4,
+                    text: row.5,
+                    key: Uuid::parse_str(&row.6).ok()?,
+                    thread: row.7,
+                    hop: row.8.max(0) as u8,
+                    request_reply: row.9 != 0,
+                    request_id: row.10,
+                    urgent: row.11 != 0,
+                    wake_cold: row.12 != 0,
+                    in_reply_to: row.13,
+                    released: row.14,
+                })
+            })
+            .collect()
+    }
+
+    pub fn remove_pending(&self, id: Uuid) {
+        let _ = self.conn.execute(
+            "DELETE FROM pending_for_mac WHERE id = ?1",
+            params![id.hyphenated().to_string()],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_stopped(
+        &self,
+        id: Uuid,
+        chat: &str,
+        via: &str,
+        op_kind: &str,
+        target: &str,
+        text: &str,
+        key: Uuid,
+        request_id: Option<&str>,
+        in_reply_to: Option<&str>,
+        now: i64,
+    ) -> bool {
+        let key_s = key.hyphenated().to_string();
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM stopped WHERE chat = ?1 AND key_id = ?2 LIMIT 1",
+                params![chat, key_s],
+                |_| Ok(1),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if exists.is_some() {
+            return false;
+        }
+        let preview = preview_line(text);
+        let id_s = id.hyphenated().to_string();
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO stopped(id, chat, via, op_kind, target, text, key_id, request_id, in_reply_to, preview, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![id_s, chat, via, op_kind, target, text, key_s, request_id, in_reply_to, preview, now],
+        );
+        self.add_notice(
+            "hop_limit",
+            id,
+            &format!("cloud-{chat}"),
+            via,
+            target,
+            None,
+            request_id.or(in_reply_to),
+            &preview,
+            now,
+        );
+        true
+    }
+
+    pub fn take_stopped(&self, id: Uuid) -> Option<PendingMacItem> {
+        let id_s = id.hyphenated().to_string();
+        let row = self
+            .conn
+            .query_row(
+                "SELECT chat, via, op_kind, target, text, in_reply_to FROM stopped WHERE id = ?1",
+                params![id_s],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let _ = self
+            .conn
+            .execute("DELETE FROM stopped WHERE id = ?1", params![id_s]);
+        let fresh = Uuid::new_v4();
+        Some(PendingMacItem {
+            id: fresh,
+            chat: row.0,
+            via: row.1,
+            op_kind: "send".into(),
+            target: row.3,
+            text: row.4,
+            key: fresh,
+            thread: Uuid::new_v4().hyphenated().to_string(),
+            hop: 0,
+            request_reply: false,
+            request_id: None,
+            urgent: false,
+            wake_cold: false,
+            in_reply_to: row.5,
+            released: Some(RELEASED_NOTE.into()),
+        })
+    }
+
+    pub fn dismiss_stopped(&self, id: Uuid) {
+        let _ = self.conn.execute(
+            "DELETE FROM stopped WHERE id = ?1",
+            params![id.hyphenated().to_string()],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_dead_letter_to_hosted(
+        &self,
+        sender_chat: &str,
+        via: &str,
+        message_id: Uuid,
+        recipient: &str,
+        reason: &str,
+        request_id: Option<&str>,
+        preview: &str,
+        add_vitals_notice: bool,
+        now: i64,
+    ) {
+        let mut record = json!({
+            "kind": "dead_letter",
+            "dead": reason,
+            "id": message_id.hyphenated().to_string(),
+            "recipient": recipient,
+            "preview": preview,
+        });
+        if let Some(req) = request_id {
+            record["request_id"] = json!(req);
+        }
+        let _ = self.insert_message(
+            Uuid::new_v4(),
+            sender_chat,
+            "dead_letter",
+            &record,
+            "",
+            0,
+            now,
+        );
+        if add_vitals_notice {
+            self.add_notice(
+                "dead_letter",
+                message_id,
+                &format!("cloud-{sender_chat}"),
+                via,
+                recipient,
+                Some(reason),
+                request_id,
+                preview,
+                now,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_notice(
+        &self,
+        kind: &str,
+        message_id: Uuid,
+        sender: &str,
+        via: &str,
+        recipient: &str,
+        reason: Option<&str>,
+        request_id: Option<&str>,
+        preview: &str,
+        now: i64,
+    ) {
+        let notice_id = Uuid::new_v4().hyphenated().to_string();
+        let _ = self.conn.execute(
+            "INSERT INTO notices(notice_id, kind, message_id, sender, via, recipient, reason, request_id, preview, created_at, acked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            params![
+                notice_id,
+                kind,
+                message_id.hyphenated().to_string(),
+                sender,
+                via,
+                recipient,
+                reason,
+                request_id,
+                preview,
+                now
+            ],
+        );
+    }
+
+    pub fn pending_notices(&self) -> Vec<RelayNotice> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT notice_id, kind, message_id, sender, via, recipient, reason, request_id, preview, created_at
+             FROM notices WHERE acked = 0 ORDER BY created_at ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|row| {
+                Some(RelayNotice {
+                    notice_id: Uuid::parse_str(&row.0).ok()?,
+                    kind: row.1,
+                    message_id: Uuid::parse_str(&row.2).ok()?,
+                    sender: row.3,
+                    via: row.4,
+                    recipient: row.5,
+                    reason: row.6,
+                    request_id: row.7,
+                    preview: row.8,
+                    created_at: Self::fmt_ts(row.9),
+                })
+            })
+            .collect()
+    }
+
+    pub fn ack_notices(&self, ids: &[Uuid]) {
+        for id in ids {
+            let _ = self.conn.execute(
+                "UPDATE notices SET acked = 1 WHERE notice_id = ?1",
+                params![id.hyphenated().to_string()],
+            );
+        }
+    }
+
+    pub fn take_cancellations(&self) -> Vec<(String, String)> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT request_id, reason FROM cancellations ORDER BY created_at ASC")
+        else {
+            return Vec::new();
+        };
+        let items: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for (req_id, _) in &items {
+            let _ = self.conn.execute(
+                "DELETE FROM cancellations WHERE request_id = ?1",
+                params![req_id],
+            );
+        }
+        items
+    }
+
+    pub fn accept_outbound(&self, input: OutboundInput, now: i64) -> OutboundAckResult {
+        if !is_valid_chat_name(&input.to_chat) {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("invalid_argument".into()),
+                reason: Some("invalid target chat name".into()),
+                wake_chat: None,
+            };
+        }
+        let key_s = input.key.hyphenated().to_string();
+        let digest = Self::digest(&input.text);
+        if let Some((saved_target, saved_digest)) = self.lookup_outbound_key(&key_s) {
+            if saved_target == input.to_chat && saved_digest == digest {
+                return OutboundAckResult {
+                    status: OutboundAckStatus::Stored,
+                    error_code: None,
+                    reason: None,
+                    wake_chat: None,
+                };
+            }
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("key_conflict".into()),
+                reason: Some(KEY_CONFLICT_ERROR.into()),
+                wake_chat: None,
+            };
+        }
+        if !self.inbox_exists(&input.to_chat, now) {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("inbox_expired".into()),
+                reason: Some("inbox expired".into()),
+                wake_chat: None,
+            };
+        }
+        let mut record = json!({
+            "id": key_s,
+            "from": input.sender,
+            "text": input.text,
+            "thread": input.thread,
+            "hop": input.hop,
+        });
+        if input.request_reply
+            && let Some(req_id) = input.request_id.as_deref()
+        {
+            record["reply_id"] = json!(req_id);
+            self.record_request(
+                req_id,
+                &input.sender,
+                true,
+                &format!("cloud-{}", input.to_chat),
+                false,
+                &input.thread,
+                input.hop,
+                &input.text,
+                now,
+            );
+        }
+        if let Some(in_reply) = input.in_reply_to.as_deref() {
+            record["in_reply_to"] = json!(in_reply);
+            self.close_request(in_reply);
+        }
+        if let Some(released) = input.released.as_deref() {
+            record["released"] = json!(released);
+        }
+        if input.urgent {
+            record["urgent"] = json!("urgent");
+        }
+        if self
+            .insert_message(
+                input.key,
+                &input.to_chat,
+                "message",
+                &record,
+                &input.thread,
+                input.hop,
+                now,
+            )
+            .is_err()
+        {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Retry,
+                error_code: Some("internal".into()),
+                reason: Some("failed to persist message".into()),
+                wake_chat: None,
+            };
+        }
+        self.save_outbound_key(&key_s, &input.to_chat, &digest, now);
+        OutboundAckResult {
+            status: OutboundAckStatus::Stored,
+            error_code: None,
+            reason: None,
+            wake_chat: Some(input.to_chat),
+        }
+    }
+
+    pub fn accept_sender_record(
+        &self,
+        key: Uuid,
+        to_chat: &str,
+        record: &Value,
+        now: i64,
+    ) -> OutboundAckResult {
+        if !is_valid_chat_name(to_chat) {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("invalid_argument".into()),
+                reason: Some("invalid target chat name".into()),
+                wake_chat: None,
+            };
+        }
+        let key_s = key.hyphenated().to_string();
+        let raw = serde_json::to_string(record).unwrap_or_default();
+        let digest = Self::digest(&raw);
+        if let Some((saved_target, saved_digest)) = self.lookup_outbound_key(&key_s) {
+            if saved_target == to_chat && saved_digest == digest {
+                return OutboundAckResult {
+                    status: OutboundAckStatus::Stored,
+                    error_code: None,
+                    reason: None,
+                    wake_chat: None,
+                };
+            }
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("key_conflict".into()),
+                reason: Some(KEY_CONFLICT_ERROR.into()),
+                wake_chat: None,
+            };
+        }
+        if !self.inbox_exists(to_chat, now) {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("inbox_expired".into()),
+                reason: Some("inbox expired".into()),
+                wake_chat: None,
+            };
+        }
+        let kind = record
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("dead_letter");
+        if self
+            .insert_message(key, to_chat, kind, record, "", 0, now)
+            .is_err()
+        {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Retry,
+                error_code: Some("internal".into()),
+                reason: Some("failed to persist sender record".into()),
+                wake_chat: None,
+            };
+        }
+        self.save_outbound_key(&key_s, to_chat, &digest, now);
+        OutboundAckResult {
+            status: OutboundAckStatus::Stored,
+            error_code: None,
+            reason: None,
+            wake_chat: Some(to_chat.to_owned()),
+        }
+    }
+
+    fn lookup_outbound_key(&self, key_s: &str) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT target, digest FROM outbound_keys WHERE key_id = ?1",
+                params![key_s],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn save_outbound_key(&self, key_s: &str, target: &str, digest: &str, now: i64) {
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![key_s, target, digest, now],
+        );
+    }
+
+    /// Expire 7-day inboxes, idempotency keys, pending Mac sends, and 24-hour unanswered requests.
+    pub fn sweep(&self, now: i64) -> SweepOutcome {
+        let mut out = SweepOutcome::default();
+        let cutoff_7d = now - PENDING_TTL_SECS;
+        let cutoff_24h = now - REQUEST_TTL_SECS;
+
+        // 1. Expire pending_for_mac older than 7 days -> dead letter "delivery expired".
+        let expired_pending: Vec<(String, String, String, String, String, Option<String>)> = self
+            .conn
+            .prepare(
+                "SELECT id, chat, via, target, text, request_id FROM pending_for_mac WHERE created_at < ?1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![cutoff_7d], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (id_s, chat, via, target, text, req_id) in expired_pending {
+            let _ = self
+                .conn
+                .execute("DELETE FROM pending_for_mac WHERE id = ?1", params![id_s]);
+            if let Ok(msg_id) = Uuid::parse_str(&id_s) {
+                self.push_dead_letter_to_hosted(
+                    &chat,
+                    &via,
+                    msg_id,
+                    &target,
+                    "delivery expired",
+                    req_id.as_deref(),
+                    &preview_line(&text),
+                    true,
+                    now,
+                );
+                out.wake_chats.push(chat);
+                out.has_notices = true;
+            }
+        }
+
+        // 2. Expire unanswered requests older than 24 h (A12).
+        let expired_reqs: Vec<(String, String, i64, String, i64, String)> = self
+            .conn
+            .prepare(
+                "SELECT request_id, asker_chat, asker_local, target, target_local, preview
+                 FROM requests WHERE arrived_at < ?1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![cutoff_24h], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (req_id, asker_chat, asker_local, target, target_local, preview) in expired_reqs {
+            let _ = self.conn.execute(
+                "DELETE FROM requests WHERE request_id = ?1",
+                params![req_id],
+            );
+            if asker_local == 0 {
+                let via = self.inbox_via(&asker_chat);
+                self.push_dead_letter_to_hosted(
+                    &asker_chat,
+                    &via,
+                    Uuid::new_v4(),
+                    &target,
+                    "request expired",
+                    Some(&req_id),
+                    &preview,
+                    true,
+                    now,
+                );
+                out.wake_chats.push(asker_chat);
+                out.has_notices = true;
+                if target_local != 0 {
+                    let _ = self.conn.execute(
+                        "INSERT OR IGNORE INTO cancellations(request_id, reason, created_at) VALUES (?1, 'request expired', ?2)",
+                        params![req_id, now],
+                    );
+                    out.has_cancellations = true;
+                }
+            }
+        }
+
+        // 3. Expire 7-day idempotency records, seen messages, acked notices, and idle inboxes.
+        let _ = self.conn.execute(
+            "DELETE FROM deliveries WHERE created_at < ?1",
+            params![cutoff_7d],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM outbound_keys WHERE created_at < ?1",
+            params![cutoff_7d],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM messages WHERE seen = 1 AND arrived_at < ?1",
+            params![cutoff_7d],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM notices WHERE acked = 1 AND created_at < ?1",
+            params![cutoff_7d],
+        );
+        if let Ok(removed) = self.conn.execute(
+            "DELETE FROM inboxes WHERE last_call_at < ?1",
+            params![cutoff_7d],
+        ) && removed > 0
+        {
+            out.roster_changed = true;
+        }
+        out
+    }
+
+    pub fn inbox_via(&self, chat: &str) -> String {
+        let via: String = self
+            .conn
+            .query_row(
+                "SELECT via FROM inboxes WHERE name = ?1",
+                params![chat],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if via.is_empty() {
+            "unknown".into()
+        } else {
+            via
+        }
+    }
+
+    pub fn check_hop_limit(hop: u8) -> bool {
+        hop >= HOP_LIMIT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_binding_enforces_first_known_platform_and_unknown_does_not_bind() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        // Unknown does not bind an unbound name.
+        assert!(store.touch_inbox("alpha", Platform::Unknown, t0).unwrap());
+        // First known platform binds it.
+        assert!(
+            store
+                .touch_inbox("alpha", Platform::ClaudeAi, t0 + 1)
+                .unwrap()
+        );
+        // Same platform refreshes cleanly.
+        assert!(
+            !store
+                .touch_inbox("alpha", Platform::ClaudeAi, t0 + 2)
+                .unwrap()
+        );
+        // Different platform rejected (A8).
+        let err = store
+            .touch_inbox("alpha", Platform::GeminiWeb, t0 + 3)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "chat name 'alpha' is bound to platform 'claude.ai'; pick another chat name"
+        );
+        // Unknown also rejected once bound.
+        assert!(
+            store
+                .touch_inbox("alpha", Platform::Unknown, t0 + 4)
+                .is_err()
+        );
+        // After 7-day expiry, another platform may claim it.
+        assert!(
+            store
+                .touch_inbox("alpha", Platform::GeminiWeb, t0 + PENDING_TTL_SECS + 10)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn hosted_inbox_survives_two_hours_and_expires_requests_at_24h() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("asker", Platform::ClaudeAi, t0).unwrap();
+        store
+            .touch_inbox("idle-peer", Platform::GeminiWeb, t0)
+            .unwrap();
+
+        // A6: 2 hours later, idle hosted inbox still receives local outbound mail.
+        let t2h = t0 + 2 * 3600;
+        let out_key = Uuid::new_v4();
+        let ack = store.accept_outbound(
+            OutboundInput {
+                key: out_key,
+                sender: "fprog-6f".into(),
+                to_chat: "idle-peer".into(),
+                text: "still alive".into(),
+                thread: Uuid::new_v4().hyphenated().to_string(),
+                hop: 0,
+                request_reply: false,
+                request_id: None,
+                urgent: false,
+                in_reply_to: None,
+                released: None,
+            },
+            t2h,
+        );
+        assert_eq!(ack.status, OutboundAckStatus::Stored);
+        // A5: duplicate key with same payload returns Stored without adding a second row.
+        let dup = store.accept_outbound(
+            OutboundInput {
+                key: out_key,
+                sender: "fprog-6f".into(),
+                to_chat: "idle-peer".into(),
+                text: "still alive".into(),
+                thread: Uuid::new_v4().hyphenated().to_string(),
+                hop: 0,
+                request_reply: false,
+                request_id: None,
+                urgent: false,
+                in_reply_to: None,
+                released: None,
+            },
+            t2h + 1,
+        );
+        assert_eq!(dup.status, OutboundAckStatus::Stored);
+        assert_eq!(store.pop_messages("idle-peer", t2h + 2).len(), 1);
+
+        // A12: request expires after 24 h -> dead letter to asker + Vitals notice + cancel_request.
+        store.record_request(
+            "req-1234",
+            "asker",
+            false,
+            "fprog-6f",
+            true,
+            "thread-1",
+            0,
+            "please check",
+            t0,
+        );
+        let sweep = store.sweep(t0 + REQUEST_TTL_SECS + 1);
+        assert!(sweep.has_notices);
+        assert!(sweep.has_cancellations);
+        let msgs = store.pop_messages("asker", t0 + REQUEST_TTL_SECS + 2);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["kind"], "dead_letter");
+        assert_eq!(msgs[0]["dead"], "request expired");
+        assert_eq!(
+            store.take_cancellations(),
+            vec![("req-1234".into(), "request expired".into())]
+        );
+        let notices = store.pending_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].reason.as_deref(), Some("request expired"));
+    }
+
+    #[test]
+    fn dead_letter_does_not_overwrite_current_thread() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("a", Platform::ClaudeAi, t0).unwrap();
+        store
+            .insert_message(
+                Uuid::new_v4(),
+                "a",
+                "message",
+                &json!({"text": "hi", "thread": "t-1", "hop": 2}),
+                "t-1",
+                2,
+                t0,
+            )
+            .unwrap();
+        store
+            .insert_message(
+                Uuid::new_v4(),
+                "a",
+                "dead_letter",
+                &json!({"kind": "dead_letter", "dead": "unknown recipient"}),
+                "",
+                0,
+                t0 + 1,
+            )
+            .unwrap();
+        let popped = store.pop_messages("a", t0 + 2);
+        assert_eq!(popped.len(), 2);
+        assert_eq!(store.next_send_thread("a", t0 + 10), ("t-1".into(), 3));
+        // Thread expires after 10 min idle.
+        let (fresh, hop) = store.next_send_thread("a", t0 + THREAD_IDLE_TTL_SECS + 10);
+        assert_ne!(fresh, "t-1");
+        assert_eq!(hop, 0);
+    }
+}

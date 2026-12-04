@@ -33,6 +33,51 @@ const CALLBACKS: [&str; 3] = [
 const ACCESS_SECONDS: i64 = 3600;
 const REFRESH_SECONDS: i64 = 90 * 86400;
 
+/// Platform provenance bound to an OAuth token via its validated authorization redirect URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Platform {
+    #[serde(rename = "claude.ai")]
+    ClaudeAi,
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    #[serde(rename = "gemini-web")]
+    GeminiWeb,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl Platform {
+    pub fn from_redirect_uri(uri: &str) -> Self {
+        match uri {
+            "https://claude.ai/api/mcp/auth_callback" => Self::ClaudeAi,
+            "https://antigravity.google/oauth-callback" => Self::Antigravity,
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb" => {
+                Self::GeminiWeb
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeAi => "claude.ai",
+            Self::Antigravity => "antigravity",
+            Self::GeminiWeb => "gemini-web",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// Verified caller provenance injected by `authorize_mcp` into HTTP request extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAccess {
+    pub via: Platform,
+}
+
 #[derive(Clone)]
 pub struct Auth(Arc<Config>);
 
@@ -77,10 +122,34 @@ impl Auth {
         self.0.issuer.split_once("://").unwrap().1
     }
 
-    pub fn verify_access(&self, headers: &HeaderMap) -> bool {
-        bearer(headers)
-            .and_then(|token| self.verify::<Token>("access", token))
-            .is_some_and(|token| self.valid_token(&token))
+    pub fn verify_access(&self, headers: &HeaderMap) -> Option<VerifiedAccess> {
+        let token = bearer(headers).and_then(|token| self.verify::<Token>("access", token))?;
+        if !self.valid_token(&token) {
+            return None;
+        }
+        let via = token
+            .via
+            .unwrap_or_else(|| self.infer_client_via(&token.client_id));
+        Some(VerifiedAccess { via })
+    }
+
+    fn infer_client_via(&self, client_id: &str) -> Platform {
+        let Some(client) = self.verify::<Client>("client", client_id) else {
+            return Platform::Unknown;
+        };
+        let mut inferred: Option<Platform> = None;
+        for redirect in &client.redirects {
+            let platform = Platform::from_redirect_uri(redirect);
+            if !platform.is_known() {
+                return Platform::Unknown;
+            }
+            match inferred {
+                None => inferred = Some(platform),
+                Some(prev) if prev != platform => return Platform::Unknown,
+                Some(_) => {}
+            }
+        }
+        inferred.unwrap_or(Platform::Unknown)
     }
 
     pub fn verify_link(&self, headers: &HeaderMap) -> bool {
@@ -163,7 +232,7 @@ impl Auth {
         CALLBACKS.contains(&redirect)
     }
 
-    fn mint_tokens(&self, client_id: &str) -> Response {
+    fn mint_tokens(&self, client_id: &str, via: Platform) -> Response {
         let now = Utc::now().timestamp();
         let claims = |lifetime| Token {
             iss: self.0.issuer.clone(),
@@ -171,6 +240,7 @@ impl Auth {
             exp: now + lifetime,
             client_id: client_id.into(),
             nonce: Uuid::new_v4(),
+            via: Some(via),
         };
         no_store(Json(json!({
             "access_token": self.sign("access", &claims(ACCESS_SECONDS)),
@@ -343,6 +413,8 @@ struct Token {
     exp: i64,
     client_id: String,
     nonce: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<Platform>,
 }
 
 enum AuthorizationError {
@@ -499,7 +571,7 @@ async fn token(
     if !valid_scope(input.scope.as_deref()) {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_scope");
     }
-    match input.grant_type.as_str() {
+    let via = match input.grant_type.as_str() {
         "authorization_code" => {
             let Some(code) = input
                 .code
@@ -518,6 +590,7 @@ async fn token(
             {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
             }
+            Platform::from_redirect_uri(&code.redirect_uri)
         }
         "refresh_token" => {
             let Some(refresh) = input
@@ -530,10 +603,11 @@ async fn token(
             if !auth.valid_token(&refresh) || refresh.client_id != id {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
             }
+            refresh.via.unwrap_or_else(|| auth.infer_client_via(&id))
         }
         _ => return oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
-    }
-    auth.mint_tokens(&id)
+    };
+    auth.mint_tokens(&id, via)
 }
 
 fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Option<String> {
@@ -696,5 +770,70 @@ mod tests {
             Err(AuthorizationError::InvalidRedirect)
         ));
         assert!(validate_authorization(&auth, &request(kept)).is_ok());
+    }
+
+    #[test]
+    fn legacy_token_inherits_unambiguous_client_platform_or_unknown() {
+        let auth = Auth::new(
+            "https://agents.example",
+            "owner-passphrase",
+            "link-token-value",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let single_id = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![CALLBACKS[2].to_owned()],
+                auth: ClientAuth::None,
+            },
+        );
+        let multi_id = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![CALLBACKS[0].to_owned(), CALLBACKS[2].to_owned()],
+                auth: ClientAuth::None,
+            },
+        );
+        let make_headers = |client_id: String, via: Option<Platform>| {
+            let tok = auth.sign(
+                "access",
+                &Token {
+                    iss: "https://agents.example".into(),
+                    aud: "https://agents.example/mcp".into(),
+                    exp: Utc::now().timestamp() + 300,
+                    client_id,
+                    nonce: Uuid::new_v4(),
+                    via,
+                },
+            );
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+            );
+            h
+        };
+
+        assert_eq!(
+            auth.verify_access(&make_headers(single_id, None)),
+            Some(VerifiedAccess {
+                via: Platform::GeminiWeb
+            })
+        );
+        assert_eq!(
+            auth.verify_access(&make_headers(multi_id.clone(), None)),
+            Some(VerifiedAccess {
+                via: Platform::Unknown
+            })
+        );
+        assert_eq!(
+            auth.verify_access(&make_headers(multi_id, Some(Platform::ClaudeAi))),
+            Some(VerifiedAccess {
+                via: Platform::ClaudeAi
+            })
+        );
     }
 }
