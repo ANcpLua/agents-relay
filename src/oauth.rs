@@ -411,12 +411,18 @@ async fn authorize_page(
          <form method=\"post\"><label>Owner passphrase <input name=\"passphrase\" type=\"password\" autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Authorize</button></form></html>"
     )));
-    // Browsers apply form-action to the redirect that answers the form, so the
+    // Browsers apply form-action to every redirect that answers the form, so the
     // registered callback's origin must be allowed or the browser stays on this page.
+    // Google's callback answers with a further redirect into its own app (seen 2026-12-04).
+    let onward = if origin == "https://oauth-redirect.googleusercontent.com" {
+        " https://gemini.google.com https://accounts.google.com"
+    } else {
+        ""
+    };
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
-            "default-src 'none'; frame-ancestors 'none'; form-action 'self' {origin}; base-uri 'none'"
+            "default-src 'none'; frame-ancestors 'none'; form-action 'self' {origin}{onward}; base-uri 'none'"
         ))
         .expect("an ASCII origin is a valid header value"),
     );
