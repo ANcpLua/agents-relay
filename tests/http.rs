@@ -334,6 +334,22 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
             "{callback}"
         );
     }
+    let neon = relay
+        .register("https://antigravity.google/oauth-callback", "none")
+        .await;
+    assert_eq!(neon.status(), StatusCode::CREATED);
+    for lookalike in [
+        "https://antigravity.google.attacker.invalid/oauth-callback",
+        "https://antigravity.google/oauth-callback/extra",
+        "https://antigravity.google:8443/oauth-callback",
+        "http://antigravity.google/oauth-callback",
+    ] {
+        assert_eq!(
+            relay.register(lookalike, "none").await.status(),
+            StatusCode::BAD_REQUEST,
+            "{lookalike}"
+        );
+    }
     let rejected = relay
         .register(
             "https://claude.ai.attacker.invalid/api/mcp/auth_callback",

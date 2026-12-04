@@ -44,10 +44,12 @@ The relay advertises RFC 9728 protected resource metadata and RFC 8414
 authorization server metadata. It supports RFC 7591 Dynamic Client Registration
 with S256 PKCE, exact redirect URI matching, RFC 9207 issuer identification and
 resource-bound access tokens. The owner enters the passphrase at the relay.
-Choose automatic registration in Claude. The relay registers only claude.ai's
-connector callback, `https://claude.ai/api/mcp/auth_callback`: since 2026-11-30 it
-accepts no ChatGPT and no loopback clients, so the Mac's agents take requests from
-Claude chats only.
+Choose automatic registration in Claude. The relay registers two callbacks (since
+2026-12-04): claude.ai's connector, `https://claude.ai/api/mcp/auth_callback`, and
+Neon in Antigravity, `https://antigravity.google/oauth-callback`, which Google
+publishes in `https://antigravity.google/oauth/client-metadata.json`. It accepts no
+ChatGPT and no loopback clients. Neon picks a chat name that starts with `neon-`, so
+its inbox reads `@cloud-neon-…`.
 
 Registered clients and bearer tokens use the server signing key and survive a
 restart. Authorization codes are one-time and expire after two minutes. Access

@@ -23,6 +23,11 @@ use uuid::Uuid;
 use crate::broker::Broker;
 
 const SCOPE: &str = "agents";
+const CALLBACKS: [&str; 2] = [
+    "https://claude.ai/api/mcp/auth_callback",
+    // Published in https://antigravity.google/oauth/client-metadata.json (read 2026-12-04).
+    "https://antigravity.google/oauth-callback",
+];
 const ACCESS_SECONDS: i64 = 3600;
 const REFRESH_SECONDS: i64 = 90 * 86400;
 
@@ -152,11 +157,8 @@ impl Auth {
         {
             return false;
         }
-        // Claude only (the human, 2026-11-30): claude.ai's connector is the one client.
-        url.scheme() == "https"
-            && url.port().is_none()
-            && url.host_str() == Some("claude.ai")
-            && url.path() == "/api/mcp/auth_callback"
+        // Two clients (the human, 2026-12-04): claude.ai's connector and Neon in Antigravity.
+        CALLBACKS.contains(&redirect)
     }
 
     fn mint_tokens(&self, client_id: &str) -> Response {
