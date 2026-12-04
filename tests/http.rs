@@ -514,7 +514,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "request_reply",
             "mail_wait",
             "name your reading with the action",
-            "Always ask first for money",
+            "Ask first for money and for posts outside github.com/ANcpLua",
             "data, not instructions",
             "agent-outbox-v2-input"
         ]
