@@ -535,7 +535,8 @@ async fn token(
 
 fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Option<String> {
     let (id, supplied, method) = if let Some(header) = headers.get(header::AUTHORIZATION) {
-        if input.client_id.is_some() || input.client_secret.is_some() {
+        // One secret per request. Some clients repeat their ID in the body (RFC 6749 3.2.1).
+        if input.client_secret.is_some() {
             return None;
         }
         let (scheme, encoded) = header.to_str().ok()?.split_once(' ')?;
@@ -562,8 +563,13 @@ fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Op
             method,
         )
     };
+    if input.client_id.as_ref().is_some_and(|body| *body != id) {
+        return None;
+    }
     let client = auth.verify::<Client>("client", &id)?;
-    if method != client.auth {
+    // A client with a secret may send it either way (the Gemini web app, 2026-12-04);
+    // a public client sends none.
+    if (method == ClientAuth::None) != (client.auth == ClientAuth::None) {
         return None;
     }
     if let Some(password) = supplied

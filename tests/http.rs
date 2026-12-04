@@ -791,3 +791,44 @@ async fn stopping_closes_the_mac_link_so_vitals_moves_on() {
     assert_eq!(u16::from(close.code), 1001);
     assert!(relay.connect(LINK).await.is_err());
 }
+
+#[tokio::test]
+async fn confidential_client_may_send_its_secret_either_way() {
+    let relay = Relay::start().await;
+    let client: Value = relay
+        .register(CALLBACK, "client_secret_post")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let id = client["client_id"].as_str().unwrap();
+    let secret = client["client_secret"].as_str().unwrap();
+    for (password, basic, expected) in [
+        (Some(secret), true, StatusCode::OK),
+        (Some(secret), false, StatusCode::OK),
+        (Some("wrong"), true, StatusCode::UNAUTHORIZED),
+        (None, false, StatusCode::UNAUTHORIZED),
+    ] {
+        let code = query(
+            &relay.approve(&relay.authorize_url(id, "S256"), OWNER).await,
+            "code",
+        );
+        let resource = relay.resource();
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", id),
+            ("code", code.as_str()),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", VERIFIER),
+            ("resource", resource.as_str()),
+        ];
+        let mut request = relay.client.post(format!("{}/token", relay.base));
+        match password {
+            Some(password) if basic => request = request.basic_auth(id, Some(password)),
+            Some(password) => form.push(("client_secret", password)),
+            None => {}
+        }
+        let response = request.form(&form).send().await.unwrap();
+        assert_eq!(response.status(), expected, "{password:?} basic={basic}");
+    }
+}
