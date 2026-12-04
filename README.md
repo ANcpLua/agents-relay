@@ -38,6 +38,17 @@ seconds and defaults to 25. It returns the same records as `mail_read`. A woken
 agent can take several minutes, so repeat the wait after an empty batch or
 unrelated mail.
 
+## Cold sessions
+
+A mail to an idle Claude Code session wakes it. Once that session's prompt cache has
+expired, the wake re-reads its whole context at full price. Vitals refuses such a
+`mail_send` (since ANcpLua/vitals pull request 3, 2026-12-04) and the relay returns its
+reason word for word: the idle time, about how many tokens a wake would re-read and the
+addresses that are live. The sender picks one of those or queues the work in the Agent
+Outbox. `wake_cold: true` sends anyway, for the one session the person named; the relay
+refuses it together with `all` and otherwise passes it to the Mac. A Vitals from before
+that change ignores the argument and wakes as before.
+
 ## OAuth
 
 The relay advertises RFC 9728 protected resource metadata and RFC 8414

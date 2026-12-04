@@ -619,6 +619,16 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         )
         .await;
     assert_eq!(urgent_all["isError"], true);
+    let wake_cold_send = json!({"chat": "fixture", "to": "@onboarding", "text": "named by the person", "request_reply": true, "wake_cold": true});
+    let wake_cold_all = relay
+        .tool(
+            access,
+            "mail_send",
+            json!({"chat": "fixture", "to": "all", "text": "everyone", "wake_cold": true}),
+        )
+        .await;
+    assert_eq!(wake_cold_all["isError"], true);
+    assert_eq!(text(&wake_cold_all), "wake_cold needs one address, not all");
     let mail_read = json!({"chat": "fixture"});
     let mail_wait = json!({"chat": "fixture"});
     for seconds in [json!(0), json!(26), json!(1.5)] {
@@ -643,6 +653,11 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_send",
             urgent_send,
             json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "urgent-id"}),
+        ),
+        (
+            "mail_send",
+            wake_cold_send,
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "cold-id", "wakesIdleChat": "onboarding"}),
         ),
         (
             "mail_read",
@@ -693,6 +708,29 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             .unwrap();
         assert_eq!(payload(actual), expected);
     }
+    // The Mac refuses to wake a cold session; the sender gets its reason word for word.
+    let refusal =
+        "@onboarding has been idle for 2 h 14 min and its prompt cache is cold. Not sent.";
+    let cold_send =
+        json!({"chat": "fixture", "to": "@onboarding", "text": "marker", "request_reply": true});
+    let client = relay.tool(access, "mail_send", cold_send.clone());
+    let mac = async {
+        let call = read_call(&mut link).await;
+        assert_eq!(
+            call["operation"],
+            json!({"name": "mail_send", "arguments": cold_send})
+        );
+        write(
+            &mut link,
+            json!({"type": "result", "id": call["id"], "result": {"status": "error", "message": refusal}}),
+        )
+        .await;
+    };
+    let (refused, ()) = timeout(Duration::from_secs(3), async { tokio::join!(client, mac) })
+        .await
+        .unwrap();
+    assert_eq!(refused["isError"], true);
+    assert_eq!(text(&refused), refusal);
     let checklist = payload(
         relay
             .tool(access, "checklist_show", json!({"list": LIST}))

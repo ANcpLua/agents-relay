@@ -288,6 +288,10 @@
             "urgent": {
               "type": "boolean",
               "default": false
+            },
+            "wake_cold": {
+              "type": "boolean",
+              "default": false
             }
           },
           "required": [
