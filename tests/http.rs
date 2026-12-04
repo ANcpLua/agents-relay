@@ -350,6 +350,21 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
             "{lookalike}"
         );
     }
+    let gemini = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+    assert_eq!(
+        relay.register(gemini, "client_secret_post").await.status(),
+        StatusCode::CREATED
+    );
+    for other in [
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-000000000000000000000000",
+        "https://oauth-redirect.googleusercontent.com/r/",
+    ] {
+        assert_eq!(
+            relay.register(other, "none").await.status(),
+            StatusCode::BAD_REQUEST,
+            "{other}"
+        );
+    }
     let rejected = relay
         .register(
             "https://claude.ai.attacker.invalid/api/mcp/auth_callback",
