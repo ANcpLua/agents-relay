@@ -368,7 +368,10 @@ fn validate_authorization(
     let Some(client) = auth.verify::<Client>("client", &request.client_id) else {
         return Err(AuthorizationError::InvalidClient);
     };
-    if !client.redirects.contains(&request.redirect_uri) {
+    // The list at registration time isn't enough: a callback removed since then stays refused.
+    if !client.redirects.contains(&request.redirect_uri)
+        || !auth.valid_redirect(&request.redirect_uri)
+    {
         return Err(AuthorizationError::InvalidRedirect);
     }
     if request.response_type.as_deref() != Some("code") {
@@ -557,16 +560,14 @@ fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Op
             ClientAuth::ClientSecretBasic,
         )
     } else {
-        let method = if input.client_secret.is_some() {
+        // An empty body field carries no secret here either (found by Neon, 2026-12-04).
+        let secret = input.client_secret.clone().filter(|body| !body.is_empty());
+        let method = if secret.is_some() {
             ClientAuth::ClientSecretPost
         } else {
             ClientAuth::None
         };
-        (
-            input.client_id.clone()?,
-            input.client_secret.clone(),
-            method,
-        )
+        (input.client_id.clone()?, secret, method)
     };
     if input.client_id.as_ref().is_some_and(|body| *body != id) {
         return None;

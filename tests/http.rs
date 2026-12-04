@@ -872,3 +872,32 @@ async fn basic_authentication_rejects_a_second_secret_and_another_id() {
         assert_eq!(response.status(), expected, "{body_id} {body_secret}");
     }
 }
+
+#[tokio::test]
+async fn public_client_may_send_an_empty_secret_field() {
+    let relay = Relay::start().await;
+    let client: Value = relay.register(CALLBACK, "none").await.json().await.unwrap();
+    let id = client["client_id"].as_str().unwrap();
+    for (secret, expected) in [("", StatusCode::OK), ("x", StatusCode::UNAUTHORIZED)] {
+        let code = query(
+            &relay.approve(&relay.authorize_url(id, "S256"), OWNER).await,
+            "code",
+        );
+        let response = relay
+            .client
+            .post(format!("{}/token", relay.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", id),
+                ("client_secret", secret),
+                ("code", code.as_str()),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", VERIFIER),
+                ("resource", relay.resource().as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "secret={secret:?}");
+    }
+}
