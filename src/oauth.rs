@@ -655,3 +655,46 @@ fn no_store(response: impl IntoResponse) -> Response {
 fn oauth_error(status: StatusCode, error: &'static str) -> Response {
     no_store((status, Json(json!({ "error": error }))))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_refuses_callback_removed_after_registration() {
+        let auth = Auth::new(
+            "https://agents.example",
+            "owner-passphrase",
+            "link-token-value",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let removed = "https://chatgpt.com/connector_platform_oauth_redirect".to_owned();
+        let kept = CALLBACKS[0].to_owned();
+        let client_id = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![removed.clone(), kept.clone()],
+                auth: ClientAuth::None,
+            },
+        );
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest("v".repeat(43)));
+        let request = |redirect_uri| Authorization {
+            client_id: client_id.clone(),
+            redirect_uri,
+            response_type: Some("code".into()),
+            state: Some("s".into()),
+            scope: Some(SCOPE.into()),
+            resource: Some("https://agents.example/mcp".into()),
+            code_challenge: Some(challenge.clone()),
+            code_challenge_method: Some("S256".into()),
+        };
+
+        assert!(matches!(
+            validate_authorization(&auth, &request(removed)),
+            Err(AuthorizationError::InvalidRedirect)
+        ));
+        assert!(validate_authorization(&auth, &request(kept)).is_ok());
+    }
+}
