@@ -28,6 +28,10 @@ pub enum Operation {
         /// One recipient answers before its next tool call (`agent-mail send --urgent`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         urgent: bool,
+        /// Wake one idle recipient although its prompt cache is cold. Without it the Mac
+        /// refuses such a send and names the idle time and who is live instead.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wake_cold: bool,
     },
     MailRead {
         chat: String,
@@ -96,6 +100,13 @@ impl Operation {
             Self::MailSend {
                 to, urgent: true, ..
             } if matches!(to.as_str(), "all" | "@all") => Err("urgent needs one address, not all"),
+            Self::MailSend {
+                to,
+                wake_cold: true,
+                ..
+            } if matches!(to.as_str(), "all" | "@all") => {
+                Err("wake_cold needs one address, not all")
+            }
             Self::MailSend { to, text, .. }
                 if to.len() > 256 || !valid_text(to) || !valid_text(text) =>
             {
