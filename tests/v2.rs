@@ -890,12 +890,11 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
             }),
         )
         .await;
-    assert_eq!(
-        unknown_res
+    assert!(
+        !unknown_res
             .get("isError")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
-        false
+            .unwrap_or(false)
     );
 
     let held_res = relay
@@ -911,12 +910,11 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
             }),
         )
         .await;
-    assert_eq!(
-        held_res
+    assert!(
+        !held_res
             .get("isError")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
-        false
+            .unwrap_or(false)
     );
     let _ws = mac_task.await.unwrap();
 

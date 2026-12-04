@@ -65,7 +65,7 @@ enum Event {
         chat: String,
         reply: Reply<Vec<Value>>,
     },
-    Cancel(Uuid),
+    Cancel(Uuid, Reply<Option<Value>>),
     LoginAttempt(Reply<bool>),
     IssueCode(Uuid, Reply<bool>),
     ConsumeCode(Uuid, Reply<bool>),
@@ -207,8 +207,15 @@ impl Broker {
             Ok(Some(result)) => result,
             Ok(None) => Err(OFFLINE.into()),
             Err(_) => {
-                let _ = self.0.try_send(Event::Cancel(id));
-                Err(TIMEOUT.into())
+                match timeout_at(
+                    Instant::now() + Duration::from_secs(1),
+                    self.ask(|reply| Event::Cancel(id, reply)),
+                )
+                .await
+                {
+                    Ok(Some(Some(receipt))) => Ok(receipt),
+                    _ => Err(TIMEOUT.into()),
+                }
             }
         }
     }
@@ -363,12 +370,12 @@ impl State {
                     self.handle_call(id, deadline, via, operation, reply, now_ts);
                 }
             }
-            Event::Cancel(id) => {
-                if let Some(InFlight::Direct {
+            Event::Cancel(id, reply) => {
+                let queued = if let Some(InFlight::Direct {
                     mail: Some(meta), ..
                 }) = self.calls.remove(&id)
                 {
-                    if let Some(pending) = meta.pending_fallback {
+                    meta.pending_fallback.map(|pending| {
                         let _ = self.store.enqueue_pending(&pending, now_ts);
                         let receipt = queued_receipt(&pending, meta.missing_key);
                         self.store.save_delivery(
@@ -379,10 +386,12 @@ impl State {
                             &receipt,
                             now_ts,
                         );
-                    }
+                        receipt
+                    })
                 } else {
-                    self.calls.remove(&id);
-                }
+                    None
+                };
+                let _ = reply.send(queued);
             }
             Event::LoginAttempt(reply) => {
                 self.login_attempts
@@ -425,7 +434,9 @@ impl State {
                         self.in_flight_pending.remove(&item.id);
                     }
                     InFlight::Direct {
-                        mail: Some(meta), ..
+                        reply,
+                        mail: Some(meta),
+                        ..
                     } => {
                         if let Some(pending) = meta.pending_fallback {
                             let _ = self.store.enqueue_pending(&pending, now_ts);
@@ -438,6 +449,7 @@ impl State {
                                 &receipt,
                                 now_ts,
                             );
+                            let _ = reply.send(Ok(receipt));
                         }
                     }
                     InFlight::Direct { .. } => {}
@@ -470,14 +482,14 @@ impl State {
         }
     }
 
-    fn send_v2_frame(&mut self, frame: ToMac) {
+    fn send_v2_frame(&mut self, frame: ToMac) -> bool {
         let Some(link) = self.connection.as_ref() else {
-            return;
+            return false;
         };
         if link.version < VERSION_V2 {
-            return;
+            return false;
         }
-        let _ = link.output.try_send(frame);
+        link.output.try_send(frame).is_ok()
     }
 
     fn push_hosted_roster(&mut self, now_ts: i64) {
@@ -485,7 +497,23 @@ impl State {
             return;
         }
         let inboxes = self.store.hosted_roster(now_ts);
-        self.send_v2_frame(ToMac::HostedRoster { inboxes });
+        let _ = self.send_v2_frame(ToMac::HostedRoster { inboxes });
+    }
+
+    fn push_cancellations(&mut self) {
+        if !self.is_v2_connected() {
+            return;
+        }
+        for (request_id, reason) in self.store.pending_cancellations() {
+            if self.send_v2_frame(ToMac::CancelRequest {
+                request_id: request_id.clone(),
+                reason,
+            }) {
+                self.store.remove_cancellation(&request_id);
+            } else {
+                break;
+            }
+        }
     }
 
     fn push_notices_and_cancellations(&mut self) {
@@ -494,11 +522,9 @@ impl State {
         }
         let items = self.store.pending_notices();
         if !items.is_empty() {
-            self.send_v2_frame(ToMac::Notices { items });
+            let _ = self.send_v2_frame(ToMac::Notices { items });
         }
-        for (request_id, reason) in self.store.take_cancellations() {
-            self.send_v2_frame(ToMac::CancelRequest { request_id, reason });
-        }
+        self.push_cancellations();
     }
 
     fn on_link_ready(&mut self, now_ts: i64) {
@@ -509,6 +535,7 @@ impl State {
     }
 
     fn sweep_and_flush(&mut self, now_ts: i64) {
+        self.prune_calls(Instant::now(), now_ts);
         let outcome = self.store.sweep(now_ts);
         for chat in outcome.wake_chats {
             self.wake_chat(&chat);
@@ -516,8 +543,10 @@ impl State {
         if outcome.roster_changed {
             self.push_hosted_roster(now_ts);
         }
-        if outcome.has_notices || outcome.has_cancellations {
+        if outcome.has_notices {
             self.push_notices_and_cancellations();
+        } else {
+            self.push_cancellations();
         }
         self.drain_pending();
     }
@@ -1279,7 +1308,9 @@ impl State {
                 StoppedAction::Continue => {
                     if let Some(item) = self.store.take_stopped(message_id) {
                         if let Some(dest_chat) = hosted_target_chat(&item.target) {
-                            let _ = self.store.ensure_recipient_inbox(dest_chat, now_ts);
+                            if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
+                                self.push_hosted_roster(now_ts);
+                            }
                             let mut record = json!({
                                 "id": item.id.hyphenated().to_string(),
                                 "from": format!("cloud-{}", item.chat),
@@ -1676,5 +1707,181 @@ mod tests {
             )
             .await;
         assert!(new_mailbox.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_v2_send_returns_queued_for_mac_and_retries_after_drain_timeout() {
+        let broker = Broker::start();
+        let conn_id = Uuid::new_v4();
+        let (output, mut mailbox) = mpsc::channel(16);
+        let _replaced = broker
+            .connect(conn_id, VERSION_V2, output, vec![], vec![])
+            .await
+            .unwrap();
+        // Drain initial hosted_roster frame.
+        let _ = mailbox.recv().await;
+
+        let key = Uuid::new_v4();
+        let req = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                broker
+                    .call_as(
+                        Platform::ClaudeAi,
+                        Operation::MailSend {
+                            chat: "alpha".into(),
+                            to: "@onboarding".into(),
+                            text: "slow mac".into(),
+                            key: Some(key),
+                            via: None,
+                            thread: None,
+                            hop: None,
+                            queued: false,
+                            request_reply: false,
+                            urgent: false,
+                            wake_cold: false,
+                            in_reply_to: None,
+                            released: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        // Consume hosted_roster + initial live ToMac::Call.
+        let mut saw_live = false;
+        while let Some(frame) = mailbox.recv().await {
+            if let ToMac::Call {
+                operation: Operation::MailSend { queued, .. },
+                ..
+            } = frame
+            {
+                assert!(!queued);
+                saw_live = true;
+                break;
+            }
+        }
+        assert!(saw_live);
+
+        // Live call times out -> must return Ok(state == "queuedForMac"), not Err(TIMEOUT).
+        tokio::time::advance(CALL_TIMEOUT + Duration::from_millis(10)).await;
+        let receipt = req.await.unwrap().expect("timed-out v2 send queues");
+        assert_eq!(receipt["state"], "queuedForMac");
+        assert_eq!(receipt["id"], key.hyphenated().to_string());
+
+        // First periodic sweep drains queued item with queued=true.
+        tokio::time::advance(Duration::from_secs(RETRY_INTERVAL_SECS)).await;
+        let first_drain = loop {
+            match mailbox.recv().await.unwrap() {
+                ToMac::Call {
+                    id,
+                    operation: Operation::MailSend { queued, .. },
+                    ..
+                } => {
+                    assert!(queued);
+                    break id;
+                }
+                _ => continue,
+            }
+        };
+
+        // Never answer first_drain and send NO new MCP calls; next sweep after CALL_TIMEOUT must prune and retry.
+        tokio::time::advance(Duration::from_secs(RETRY_INTERVAL_SECS)).await;
+        let second_drain = loop {
+            match mailbox.recv().await.unwrap() {
+                ToMac::Call {
+                    id,
+                    operation: Operation::MailSend { queued, .. },
+                    ..
+                } => {
+                    assert!(queued);
+                    break id;
+                }
+                _ => continue,
+            }
+        };
+        assert_ne!(first_drain, second_drain);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellations_retry_when_link_channel_is_full() {
+        let broker = Broker::start();
+        let conn_id = Uuid::new_v4();
+        // Capacity 1 so we can deterministically fill the outgoing link buffer.
+        let (output, mut mailbox) = mpsc::channel(1);
+        let _replaced = broker
+            .connect(conn_id, VERSION_V2, output.clone(), vec![], vec![])
+            .await
+            .unwrap();
+        // Drain initial hosted_roster.
+        let _ = mailbox.recv().await;
+
+        // Register hosted inbox first while channel has room.
+        let _ = broker
+            .call_as(
+                Platform::ClaudeAi,
+                Operation::MailRead {
+                    chat: "alpha".into(),
+                },
+            )
+            .await;
+        while mailbox.try_recv().is_ok() {}
+
+        // Deliver a local request at hop 5 so replying hits hop 6 and enqueues cancel_request.
+        let req_id = "0123456789abcdef0123456789abcdef".to_owned();
+        broker
+            .receive(
+                conn_id,
+                FromMac::OutboundDeliver {
+                    key: Uuid::new_v4(),
+                    sender: "local-1".into(),
+                    to_chat: "alpha".into(),
+                    text: "hop 5".into(),
+                    thread: Uuid::new_v4().hyphenated().to_string(),
+                    hop: 5,
+                    request_reply: true,
+                    request_id: Some(req_id.clone()),
+                    urgent: false,
+                    in_reply_to: None,
+                    released: None,
+                },
+            )
+            .await;
+        let _ = mailbox.recv().await; // OutboundAck
+
+        // Fill channel completely before triggering hop-6 reply.
+        output.try_send(ToMac::Heartbeat).unwrap();
+        let err = broker
+            .call_as(
+                Platform::ClaudeAi,
+                Operation::MailReply {
+                    chat: "alpha".into(),
+                    reply_id: req_id.clone(),
+                    text: "hop 6".into(),
+                    key: Some(Uuid::new_v4()),
+                    via: None,
+                    thread: None,
+                    hop: None,
+                    queued: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, HOP_LIMIT_ERROR);
+
+        // Drain the blocker frame; cancel_request was NOT lost and must arrive on next sweep tick.
+        assert!(matches!(mailbox.try_recv().unwrap(), ToMac::Heartbeat));
+        assert!(mailbox.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_secs(RETRY_INTERVAL_SECS)).await;
+        let frame = mailbox.recv().await.unwrap();
+        match frame {
+            ToMac::CancelRequest {
+                request_id, reason, ..
+            } => {
+                assert_eq!(request_id, req_id);
+                assert_eq!(reason, "hop limit");
+            }
+            other => panic!("expected CancelRequest after retry, got {other:?}"),
+        }
     }
 }

@@ -951,3 +951,122 @@ async fn public_client_may_send_an_empty_secret_field() {
         assert_eq!(response.status(), expected, "secret={secret:?}");
     }
 }
+
+#[tokio::test]
+async fn authorize_csp_and_mcp_and_link_origin_guards() {
+    let relay = Relay::start().await;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+    let auth_url_for = |client_id: &str, redirect_uri: &str| {
+        let mut url = Url::parse(&format!("{}/authorize", relay.base)).unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("state", "s")
+            .append_pair("resource", &relay.resource())
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge);
+        url
+    };
+
+    // Gemini web callback includes onward Google redirect origins in CSP form-action.
+    let gemini_cb = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+    let gemini_client: Value = relay
+        .register(gemini_cb, "client_secret_post")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let gemini_page = relay
+        .client
+        .get(auth_url_for(
+            gemini_client["client_id"].as_str().unwrap(),
+            gemini_cb,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gemini_page.status(), StatusCode::OK);
+    let gemini_csp = gemini_page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(
+        gemini_csp.contains(
+            "form-action 'self' https://oauth-redirect.googleusercontent.com https://gemini.google.com https://accounts.google.com;"
+        ),
+        "{gemini_csp}"
+    );
+
+    // Antigravity callback keeps tight form-action on its own origin (callback stays registered).
+    let agy_cb = "https://antigravity.google/oauth-callback";
+    let agy_client: Value = relay.register(agy_cb, "none").await.json().await.unwrap();
+    let agy_page = relay
+        .client
+        .get(auth_url_for(
+            agy_client["client_id"].as_str().unwrap(),
+            agy_cb,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agy_page.status(), StatusCode::OK);
+    let agy_csp = agy_page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(
+        agy_csp.contains("form-action 'self' https://antigravity.google;"),
+        "{agy_csp}"
+    );
+
+    // /mcp allows https://claude.ai origin and rejects untrusted browser Origin headers.
+    let (_, tokens) = relay.tokens().await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let init_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {}
+    });
+    let allowed = relay
+        .client
+        .post(relay.resource())
+        .bearer_auth(access)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Origin", "https://claude.ai")
+        .json(&init_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    for denied_origin in ["https://attacker.invalid", "http://claude.ai"] {
+        let denied = relay
+            .client
+            .post(relay.resource())
+            .bearer_auth(access)
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Origin", denied_origin)
+            .json(&init_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{denied_origin}");
+    }
+
+    // /link refuses WebSocket upgrades that carry any browser Origin header.
+    let link_resp = relay
+        .client
+        .get(format!("{}/link", relay.base))
+        .bearer_auth(LINK)
+        .header("Origin", "https://claude.ai")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_resp.status(), StatusCode::FORBIDDEN);
+}
