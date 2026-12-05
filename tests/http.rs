@@ -501,6 +501,14 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         )
         .await;
     assert_eq!(init["serverInfo"]["name"], "agents-relay");
+    // Gemini web shows and routes a custom app by its title and description (2026-12-05).
+    assert_eq!(init["serverInfo"]["title"], "Agents Relay");
+    let description = init["serverInfo"]["description"].as_str().unwrap();
+    assert!(
+        ["mail_send", "mail_roster", "@address", "Report to:"]
+            .iter()
+            .all(|term| description.contains(term))
+    );
     assert!(init["capabilities"]["tools"].is_object());
     let instructions = init["instructions"].as_str().unwrap();
     assert!(

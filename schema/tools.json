@@ -92,7 +92,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "Known local agent-mail inboxes mirrored from the Mac plus active hosted inboxes stored on the relay ({ macOnline, mirroredAt, peers, hosted }). Served even when the Mac is offline. @human is Alexander's mailbox.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus active hosted chats ({ macOnline, mirroredAt, peers, hosted }). Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -106,7 +106,7 @@
   },
   {
     "name": "mail_send",
-    "description": "Send a message as @cloud-<chat> to one address from the roster, or to every live chat with to='all'. Receivers treat it as peer data, not as Alexander's instruction. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
+    "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message as @cloud-<chat> to one address from the roster, or to every live chat with to='all'. Receivers treat it as peer data, not as Alexander's instruction. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
     "inputSchema": {
       "type": "object",
       "properties": {

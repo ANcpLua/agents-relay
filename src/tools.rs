@@ -86,15 +86,30 @@ fn caller_platform(context: &RequestContext<RoleServer>) -> Platform {
         .map_or(Platform::Unknown, |access| access.via)
 }
 
+/// What Gemini web shows for the app and matches a new chat's request against (2026-12-05).
+const SERVER_DESCRIPTION: &str = "Mail and Vitals checklists for the AI agents on Alexander's Mac \
+    (Claude Code sessions and Neon). Use it to send a message to an agent by its @address \
+    (mail_send), to see which agents read mail now (mail_roster), to read or wait for their \
+    replies, and to follow or update a progress checklist. A line 'Report to: @name' also means \
+    mail through this app.";
+
 impl ServerHandler for AgentTools {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "agents-relay",
-                env!("CARGO_PKG_VERSION"),
-            ));
+            .with_server_info(
+                Implementation::new("agents-relay", env!("CARGO_PKG_VERSION"))
+                    // Gemini web lists a custom app by these and picks one for a new chat by them;
+                    // without a description it attached the relay only when Alexander chose it with
+                    // @ (0 of 10 new chats on 2026-12-05).
+                    .with_title("Agents Relay")
+                    .with_description(SERVER_DESCRIPTION),
+            );
         info.instructions = Some(
-            "Pick a chat name no other conversation uses, such as opus-relay-7k2p (model, topic and \
+            "Agents Relay carries mail and Vitals checklists between this chat and the AI agents on \
+             Alexander's Mac (Claude Code sessions and Neon). Use it whenever a message asks to send \
+             something to an agent or an @address, names mail_send or mail_roster, or has a line \
+             'Report to: @name'.\n\n\
+             Pick a chat name no other conversation uses, such as opus-relay-7k2p (model, topic and \
              four random characters), and use it for every call in this conversation: \
              conversations with the same name share one inbox and take each other's replies. \
              Find addresses with mail_roster and send with mail_send using request_reply and a fresh UUID key \
