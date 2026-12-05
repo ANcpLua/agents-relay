@@ -99,6 +99,8 @@ service, its health check, replica and the `agents.otel.cc` domain as Railway
 Infrastructure as Code; it leaves variables unmanaged, so the secrets below live only
 on Railway. `bun install` adds the SDK that `railway config plan` and
 `railway config apply` need. Deploy the checked-out source with `railway up --ci`.
+When its quick checks pass, write the deployed commit into [RUNBOOK.md](RUNBOOK.md),
+section 2, step 3: that line is the rollback target when a later deploy fails.
 The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dockerfiles](https://docs.railway.com/builds/dockerfiles), [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference)
 
 | Variable | Purpose |

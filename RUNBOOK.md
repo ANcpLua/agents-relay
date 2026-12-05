@@ -62,10 +62,16 @@ The relay has no live link from Vitals.
    `relay-volume` at `/data`. Railway never runs two deployments on one volume, so it stops the
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
-   server errors right after a relay deploy, roll back; don't wait. Last good v2 build:
-   `e11fa86`. `69b7983`, the last build before v2, also runs with the volume attached and
-   ignores it.
-   Railway can't redeploy an old upload, so deploy the last good
+   server errors right after a relay deploy, roll back; don't wait. The build to go back to is
+   the one that ran before the failed deploy: `6617f1e` on 2026-12-05 (deployment `84d24a62`,
+   05:19 CET). Whoever deploys writes the new commit into this line once its quick checks
+   pass, so the line names the running build when a later deploy fails. Before you use it,
+   compare it with `railway deployment list`: the entry just before the failed one should
+   carry that deploy's time. `e11fa86` stood here until 2026-12-05, with `69b7983` beside it.
+   Both predate `bf5fd53`, so their `CALLBACKS` in `src/oauth.rs` list the Antigravity address
+   again, and agy's sign-in and the tokens it holds count again. They also lack the fixes from
+   `2591648` to `6617f1e`.
+   Railway can't redeploy an old upload, so deploy that
    commit from a temporary worktree. Run it from the clone, which holds the Railway link:
    ```sh
    cd ~/RiderProjects/agents-relay
@@ -75,7 +81,7 @@ The relay has no live link from Vitals.
    ```
 4. Fix forward when the cause is clear: change, `cargo test --locked`,
    `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push,
-   `railway up --ci`, then the quick checks.
+   `railway up --ci`, then the quick checks, then the deployed commit into step 3.
 5. Railway itself down or the account stopped (plan, limit, billing): waits for Alexander.
    Money stays with Alexander.
 
