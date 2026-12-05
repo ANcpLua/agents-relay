@@ -931,6 +931,7 @@ impl State {
                 wake_cold,
                 in_reply_to: None,
                 released: None,
+                request_id: None,
             };
             let meta = LiveMailMeta {
                 chat,
@@ -944,8 +945,9 @@ impl State {
             return;
         }
 
-        // Single local target (A2, A3, A7, A17).
-        let req_id = request_reply.then(|| Uuid::new_v4().hyphenated().to_string());
+        // Single local target (A2, A3, A7, A17). The request ID takes agent-mail's tag form and
+        // travels with the call, live or queued, so the receipt and the answer agree (item E).
+        let req_id = request_reply.then(|| Uuid::new_v4().simple().to_string());
         let pending_item = PendingMacItem {
             id: key,
             chat: chat.clone(),
@@ -990,6 +992,7 @@ impl State {
             wake_cold,
             in_reply_to: None,
             released: None,
+            request_id: pending_item.request_id.clone(),
         };
         let meta = LiveMailMeta {
             chat,
@@ -1693,6 +1696,11 @@ fn pending_to_operation(item: &PendingMacItem) -> Operation {
             wake_cold: item.wake_cold,
             in_reply_to: item.in_reply_to.clone(),
             released: item.released.clone(),
+            // Items queued before 2026-12-05 hold a hyphenated relay UUID, which agent-mail
+            // refuses; they keep the Mac's own tag as before.
+            request_id: item.request_id.clone().filter(|id| {
+                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }),
         }
     }
 }
@@ -2076,6 +2084,7 @@ mod tests {
                             wake_cold: false,
                             in_reply_to: None,
                             released: None,
+                            request_id: None,
                         },
                     )
                     .await
@@ -2134,6 +2143,120 @@ mod tests {
             }
         };
         assert_ne!(first_drain, second_drain);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_to_a_local_inbox_carries_one_request_id_live_and_queued() {
+        // Item E (2026-12-05): the queuedForMac receipt names the ID the answer will carry.
+        let broker = Broker::start();
+        let (output, mut mailbox) = mpsc::channel(16);
+        let _replaced = broker
+            .connect(Uuid::new_v4(), VERSION_V2, output, vec![], vec![])
+            .await
+            .unwrap();
+        let req = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                broker
+                    .call_as(
+                        Platform::ClaudeAi,
+                        Operation::MailSend {
+                            chat: "alpha".into(),
+                            to: "@onboarding".into(),
+                            text: "a question".into(),
+                            key: Some(Uuid::new_v4()),
+                            via: None,
+                            thread: None,
+                            hop: None,
+                            queued: false,
+                            request_reply: true,
+                            urgent: false,
+                            wake_cold: false,
+                            in_reply_to: None,
+                            released: None,
+                            // A caller's own value is cleared by tools.rs; the relay chooses.
+                            request_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        let request_id_of = |frame: ToMac| match frame {
+            ToMac::Call {
+                operation:
+                    Operation::MailSend {
+                        queued, request_id, ..
+                    },
+                ..
+            } => Some((queued, request_id)),
+            _ => None,
+        };
+        let live = loop {
+            if let Some(found) = request_id_of(mailbox.recv().await.unwrap()) {
+                break found;
+            }
+        };
+        let (false, Some(id)) = live else {
+            panic!("the live call carries the relay's request ID: {live:?}");
+        };
+        assert_eq!(id.len(), 32);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        tokio::time::advance(CALL_TIMEOUT + Duration::from_millis(10)).await;
+        let receipt = req.await.unwrap().expect("a timed-out v2 send queues");
+        assert_eq!(receipt["state"], "queuedForMac");
+        assert_eq!(receipt["requestID"], id.as_str());
+
+        tokio::time::advance(Duration::from_secs(RETRY_INTERVAL_SECS)).await;
+        let queued = loop {
+            if let Some(found) = request_id_of(mailbox.recv().await.unwrap()) {
+                break found;
+            }
+        };
+        assert_eq!(queued, (true, Some(id)));
+    }
+
+    #[test]
+    fn an_old_hyphenated_request_id_is_not_sent_to_the_mac() {
+        let item = PendingMacItem {
+            id: Uuid::new_v4(),
+            chat: "alpha".into(),
+            via: "claude.ai".into(),
+            op_kind: "send".into(),
+            target: "@onboarding".into(),
+            text: "queued before the change".into(),
+            key: Uuid::new_v4(),
+            thread: String::new(),
+            hop: 0,
+            request_reply: true,
+            request_id: Some(Uuid::new_v4().hyphenated().to_string()),
+            urgent: false,
+            wake_cold: false,
+            in_reply_to: None,
+            released: None,
+        };
+        let Operation::MailSend { request_id, .. } = pending_to_operation(&item) else {
+            panic!("a send");
+        };
+        assert_eq!(request_id, None);
+    }
+
+    #[test]
+    fn a_caller_cannot_choose_the_request_id() {
+        let mut op: Operation = serde_json::from_value(json!({
+            "name": "mail_send",
+            "arguments": {"chat": "alpha", "to": "@onboarding", "text": "x",
+                          "request_reply": true, "request_id": "0123456789abcdef0123456789abcdef"}
+        }))
+        .unwrap();
+        op.clear_caller_provenance();
+        let Operation::MailSend { request_id, .. } = op else {
+            panic!("a send");
+        };
+        assert_eq!(request_id, None);
     }
 
     #[tokio::test(start_paused = true)]

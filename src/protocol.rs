@@ -114,6 +114,10 @@ pub enum Operation {
         in_reply_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         released: Option<String>,
+        /// The relay's ID for this request (32 hex, agent-mail's tag form), so the receipt a
+        /// hosted asker gets before the Mac sees the mail names the ID the answer will carry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     MailRead {
         chat: String,
@@ -163,6 +167,7 @@ impl Operation {
                 queued,
                 in_reply_to,
                 released,
+                request_id,
                 ..
             } => {
                 *via = None;
@@ -171,6 +176,7 @@ impl Operation {
                 *queued = false;
                 *in_reply_to = None;
                 *released = None;
+                *request_id = None;
             }
             Self::MailReply {
                 via,

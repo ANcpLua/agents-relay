@@ -205,6 +205,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      ```
      - `queued: true` on pending-queue retries (oldest first on connect and every 60 s). When `queued == true` and `wake_cold == false` and the target is an idle cold-cache Claude Code session, the Mac stores the message as `parked` instead of returning `refused` (A17).
      - `in_reply_to` and `released: "released by Alexander"` are set when the relay releases a hosted hop-6 `stopped` reply as plain mail at `hop: 0` after receiving `continue_stopped`.
+     - `request_id` (since 2026-12-05, agents-relay with Vitals `daf6f3e` and dotfiles `3992435`): for `request_reply` to one local inbox the relay chooses the request ID as 32 lowercase hex characters and sends it live and on every queued retry; Vitals passes it as `agent-mail send --request-id`, which uses it as the request's tag. A `queuedForMac` receipt therefore names the ID the answer's `in_reply_to` carries. Callers cannot set it; broadcasts and items queued before the change keep agent-mail's own tag.
    - `mail_reply` (hosted -> local):
      ```json
      {
