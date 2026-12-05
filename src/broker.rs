@@ -27,6 +27,9 @@ const TIMEOUT: &str = "the Mac did not answer before the deadline";
 const BUSY: &str = "the relay is busy";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CODE_LIFETIME: Duration = Duration::from_secs(120);
+/// How long an answer that arrived after its caller's deadline waits for that caller's Cancel.
+/// `call_as` sends Cancel within one second of giving up.
+const SETTLED_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_CALLS: usize = 16;
 const MAX_CODES: usize = 32;
 
@@ -279,6 +282,8 @@ struct State {
     connection: Option<Connection>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
     calls: HashMap<Uuid, InFlight>,
+    /// Ok answers of calls that ended at or after their deadline, kept for the caller's Cancel.
+    settled: HashMap<Uuid, (Instant, Value)>,
     in_flight_pending: HashSet<Uuid>,
     waiters: HashMap<String, Vec<oneshot::Sender<()>>>,
     codes: HashMap<Uuid, Instant>,
@@ -318,6 +323,7 @@ impl State {
             connection: None,
             checklists: None,
             calls: HashMap::new(),
+            settled: HashMap::new(),
             in_flight_pending: HashSet::new(),
             waiters: HashMap::new(),
             codes: HashMap::new(),
@@ -371,11 +377,10 @@ impl State {
                 }
             }
             Event::Cancel(id, reply) => {
-                let queued = if let Some(InFlight::Direct {
-                    mail: Some(meta), ..
-                }) = self.calls.remove(&id)
-                {
-                    meta.pending_fallback.map(|pending| {
+                let queued = match self.calls.remove(&id) {
+                    Some(InFlight::Direct {
+                        mail: Some(meta), ..
+                    }) => meta.pending_fallback.map(|pending| {
                         let _ = self.store.enqueue_pending(&pending, now_ts);
                         let receipt = queued_receipt(&pending, meta.missing_key);
                         self.store.save_delivery(
@@ -387,9 +392,10 @@ impl State {
                             now_ts,
                         );
                         receipt
-                    })
-                } else {
-                    None
+                    }),
+                    Some(_) => None,
+                    // A sweep, a late answer or a dropped link ended the call first.
+                    None => self.settled.remove(&id).map(|(_, answer)| answer),
                 };
                 let _ = reply.send(queued);
             }
@@ -421,6 +427,7 @@ impl State {
     }
 
     fn prune_calls(&mut self, now_inst: Instant, now_ts: i64) {
+        self.settled.retain(|_, (expires, _)| *expires > now_inst);
         let expired: Vec<Uuid> = self
             .calls
             .iter()
@@ -434,9 +441,9 @@ impl State {
                         self.in_flight_pending.remove(&item.id);
                     }
                     InFlight::Direct {
+                        deadline,
                         reply,
                         mail: Some(meta),
-                        ..
                     } => {
                         if let Some(pending) = meta.pending_fallback {
                             let _ = self.store.enqueue_pending(&pending, now_ts);
@@ -449,12 +456,33 @@ impl State {
                                 &receipt,
                                 now_ts,
                             );
-                            let _ = reply.send(Ok(receipt));
+                            self.settle(id, deadline, reply, Ok(receipt));
                         }
                     }
                     InFlight::Direct { .. } => {}
                 }
             }
+        }
+    }
+
+    /// Answer a direct call. A caller whose deadline has passed may have given up already: its
+    /// answer can be lost even when the send succeeds, because `call_as` drops the receiver
+    /// right after its timeout fires. Keep an Ok answer then, so the caller's Cancel returns
+    /// the stored receipt instead of a timeout.
+    fn settle(
+        &mut self,
+        id: Uuid,
+        deadline: Instant,
+        reply: Reply<ToolResult>,
+        answer: ToolResult,
+    ) {
+        let kept = answer.as_ref().ok().cloned();
+        let sent = reply.send(answer).is_ok();
+        let now = Instant::now();
+        if let Some(value) = kept
+            && (!sent || now >= deadline)
+        {
+            self.settled.insert(id, (now + SETTLED_LIFETIME, value));
         }
     }
 
@@ -537,6 +565,9 @@ impl State {
     fn sweep_and_flush(&mut self, now_ts: i64) {
         self.prune_calls(Instant::now(), now_ts);
         let outcome = self.store.sweep(now_ts);
+        for failure in &outcome.failures {
+            eprintln!("agents-relay sweep: {failure}");
+        }
         for chat in outcome.wake_chats {
             self.wake_chat(&chat);
         }
@@ -595,8 +626,14 @@ impl State {
         self.connection = None;
         self.checklists = None;
         self.in_flight_pending.clear();
-        for (_, entry) in self.calls.drain() {
-            if let InFlight::Direct { reply, mail, .. } = entry {
+        let calls: Vec<_> = self.calls.drain().collect();
+        for (id, entry) in calls {
+            if let InFlight::Direct {
+                deadline,
+                reply,
+                mail,
+            } = entry
+            {
                 if let Some(meta) = mail
                     && let Some(pending) = meta.pending_fallback
                 {
@@ -610,7 +647,7 @@ impl State {
                         &receipt,
                         now_ts,
                     );
-                    let _ = reply.send(Ok(receipt));
+                    self.settle(id, deadline, reply, Ok(receipt));
                 } else {
                     let _ = reply.send(Err(OFFLINE.into()));
                 }
@@ -1235,9 +1272,7 @@ impl State {
                         mail,
                     } => {
                         let answer = self.finalize_direct_result(result, mail, now_ts);
-                        if deadline > Instant::now() {
-                            let _ = reply.send(answer);
-                        }
+                        self.settle(id, deadline, reply, answer);
                     }
                     InFlight::PendingDrain { item, .. } => {
                         self.in_flight_pending.remove(&item.id);
@@ -1662,6 +1697,119 @@ fn changes(list: &Checklist, cursor: u64) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live v2 send whose call is in flight, as `handle_mail_send` leaves it.
+    fn in_flight_send(
+        state: &mut State,
+        deadline: Instant,
+    ) -> (Uuid, Uuid, oneshot::Receiver<ToolResult>) {
+        let call = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let pending = PendingMacItem {
+            id: key,
+            chat: "alpha".into(),
+            via: "claude.ai".into(),
+            op_kind: "send".into(),
+            target: "@onboarding".into(),
+            text: "slow mac".into(),
+            key,
+            thread: Uuid::new_v4().hyphenated().to_string(),
+            hop: 0,
+            request_reply: false,
+            request_id: None,
+            urgent: false,
+            wake_cold: false,
+            in_reply_to: None,
+            released: None,
+        };
+        let (reply, answer) = oneshot::channel();
+        state.calls.insert(
+            call,
+            InFlight::Direct {
+                deadline,
+                reply,
+                mail: Some(LiveMailMeta {
+                    chat: "alpha".into(),
+                    key,
+                    target: "onboarding".into(),
+                    digest: Store::digest("slow mac"),
+                    missing_key: false,
+                    pending_fallback: Some(pending),
+                }),
+            },
+        );
+        (call, key, answer)
+    }
+
+    fn cancel(state: &mut State, call: Uuid) -> Option<Value> {
+        let (reply, mut answer) = oneshot::channel();
+        state.apply(Event::Cancel(call, reply));
+        answer.try_recv().expect("Cancel answers at once")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_after_a_sweep_took_the_expired_call_returns_the_stored_receipt() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (call, key, answer) = in_flight_send(&mut state, deadline);
+
+        // call_as gives up at the deadline and drops its receiver; before its Cancel arrives,
+        // the periodic sweep takes the expired call, queues the mail and stores the receipt.
+        tokio::time::advance(CALL_TIMEOUT).await;
+        drop(answer);
+        state.sweep_and_flush(Utc::now().timestamp());
+        assert!(state.calls.is_empty());
+        assert_eq!(state.store.list_pending().len(), 1);
+
+        let receipt = cancel(&mut state, call).expect("Cancel returns the stored receipt");
+        assert_eq!(receipt["state"], "queuedForMac");
+        assert_eq!(receipt["id"], key.hyphenated().to_string());
+        let IdempotencyLookup::Hit(stored) = state.store.lookup_delivery(
+            "alpha",
+            key,
+            "onboarding",
+            &Store::digest("slow mac"),
+            Utc::now().timestamp(),
+        ) else {
+            panic!("the receipt is stored under the key");
+        };
+        assert_eq!(stored, receipt);
+        // The kept answer is handed out once.
+        assert!(cancel(&mut state, call).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_after_a_late_mac_answer_returns_that_answer_and_kept_answers_expire() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (call, key, answer) = in_flight_send(&mut state, deadline);
+        tokio::time::advance(CALL_TIMEOUT).await;
+        drop(answer);
+        let delivered = json!({"id": key.hyphenated().to_string(), "state": "delivered"});
+        state.receive(
+            FromMac::Result {
+                id: call,
+                result: Outcome::Ok {
+                    data: delivered.clone(),
+                },
+                checklist: None,
+            },
+            Utc::now().timestamp(),
+        );
+        assert_eq!(cancel(&mut state, call), Some(delivered));
+
+        // An answer nobody asks for is dropped after SETTLED_LIFETIME.
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (call, _, answer) = in_flight_send(&mut state, deadline);
+        tokio::time::advance(CALL_TIMEOUT).await;
+        drop(answer);
+        state.prune_calls(Instant::now(), Utc::now().timestamp());
+        assert_eq!(state.settled.len(), 1);
+        tokio::time::advance(SETTLED_LIFETIME).await;
+        state.prune_calls(Instant::now(), Utc::now().timestamp());
+        assert!(state.settled.is_empty());
+        assert!(cancel(&mut state, call).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn calls_have_a_deadline_and_are_never_replayed_on_reconnect() {

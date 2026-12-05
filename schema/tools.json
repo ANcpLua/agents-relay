@@ -127,7 +127,7 @@
         "key": {
           "type": "string",
           "format": "uuid",
-          "description": "Idempotency key: a fresh UUID for this message; repeat the exact same key if you retry."
+          "description": "Required: a new UUID for this message. Repeat it unchanged if you retry this message, so it is stored once and you get the first receipt back."
         },
         "request_reply": {
           "type": "boolean",
@@ -145,7 +145,8 @@
       "required": [
         "chat",
         "to",
-        "text"
+        "text",
+        "key"
       ]
     },
     "annotations": {
@@ -229,13 +230,14 @@
         "key": {
           "type": "string",
           "format": "uuid",
-          "description": "Idempotency key: a fresh UUID for this reply; repeat the exact same key if you retry."
+          "description": "Required: a new UUID for this reply. Repeat it unchanged if you retry this reply, so it is stored once and you get the first receipt back."
         }
       },
       "required": [
         "chat",
         "reply_id",
-        "text"
+        "text",
+        "key"
       ]
     },
     "annotations": {

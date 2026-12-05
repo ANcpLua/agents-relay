@@ -444,6 +444,16 @@ async fn a4_key_required_and_tools_schema_hides_provenance() {
         assert!(props.get("via").is_none());
         assert!(props.get("thread").is_none());
         assert!(props.get("hop").is_none());
+        // Rollout step 4: chats learn about the key from the tool list, so the schema says it.
+        let name = tool["name"].as_str().unwrap();
+        let requires_key = tool["inputSchema"]["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|field| field == "key"));
+        assert_eq!(
+            requires_key,
+            matches!(name, "mail_send" | "mail_reply"),
+            "{name}: key must be required exactly for mail_send and mail_reply"
+        );
     }
 
     let missing_send = relay

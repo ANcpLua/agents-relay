@@ -83,6 +83,8 @@ pub struct SweepOutcome {
     pub wake_chats: Vec<String>,
     pub has_notices: bool,
     pub has_cancellations: bool,
+    /// Steps that failed and are retried at the next sweep, for the log.
+    pub failures: Vec<String>,
 }
 
 impl Store {
@@ -244,24 +246,12 @@ impl Store {
         let expired = existing
             .as_ref()
             .is_some_and(|(_, last)| now - *last > PENDING_TTL_SECS);
-        if expired {
-            let _ = self
-                .conn
-                .execute("DELETE FROM messages WHERE to_chat = ?1", params![chat]);
-            let _ = self
-                .conn
-                .execute("DELETE FROM inboxes WHERE name = ?1", params![chat]);
-        }
 
         let active = if expired { None } else { existing };
         match active {
             None => {
                 let bound = if via.is_known() { via.as_str() } else { "" };
-                self.conn
-                    .execute(
-                        "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, ?2, ?3)",
-                        params![chat, bound, now],
-                    )
+                self.create_inbox(chat, bound, now, expired)
                     .map_err(|e| format!("store error: {e}"))?;
                 Ok(true)
             }
@@ -300,24 +290,26 @@ impl Store {
             )
             .optional()
             .map_err(|e| format!("store error: {e}"))?;
-        if let Some(last) = exists {
-            if now - last <= PENDING_TTL_SECS {
-                return Ok(false);
-            }
-            let _ = self
-                .conn
-                .execute("DELETE FROM messages WHERE to_chat = ?1", params![to_chat]);
-            let _ = self
-                .conn
-                .execute("DELETE FROM inboxes WHERE name = ?1", params![to_chat]);
+        if exists.is_some_and(|last| now - last <= PENDING_TTL_SECS) {
+            return Ok(false);
         }
-        self.conn
-            .execute(
-                "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, '', ?2)",
-                params![to_chat, now],
-            )
+        self.create_inbox(to_chat, "", now, exists.is_some())
             .map_err(|e| format!("store error: {e}"))?;
         Ok(true)
+    }
+
+    /// Create an inbox. With `reclaim`, the expired inbox of that name and its messages go in the
+    /// same transaction, so a new owner never inherits mail (A8) and a failure changes nothing.
+    fn create_inbox(&self, name: &str, via: &str, now: i64, reclaim: bool) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if reclaim {
+            clear_inbox(&tx, name)?;
+        }
+        tx.execute(
+            "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, ?2, ?3)",
+            params![name, via, now],
+        )?;
+        tx.commit()
     }
 
     pub fn inbox_exists(&self, chat: &str, now: i64) -> bool {
@@ -1014,6 +1006,7 @@ impl Store {
         };
         let persist = (|| -> rusqlite::Result<()> {
             let tx = self.conn.unchecked_transaction()?;
+            clear_stale_key(&tx, &key_s)?;
             if input.request_reply
                 && let Some(req_id) = input.request_id.as_deref()
             {
@@ -1038,12 +1031,12 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+                "INSERT INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, 'message', ?3, ?4, ?5, 0, ?6)",
                 params![&key_s, &input.to_chat, &raw, &input.thread, i64::from(input.hop), now],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&key_s, &input.to_chat, &digest, now],
             )?;
             tx.commit()
@@ -1112,13 +1105,14 @@ impl Store {
             .unwrap_or("dead_letter");
         let persist = (|| -> rusqlite::Result<()> {
             let tx = self.conn.unchecked_transaction()?;
+            clear_stale_key(&tx, &key_s)?;
             tx.execute(
-                "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+                "INSERT INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, ?3, ?4, '', 0, 0, ?5)",
                 params![&key_s, to_chat, kind, &raw, now],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&key_s, to_chat, &digest, now],
             )?;
             tx.commit()
@@ -1139,6 +1133,8 @@ impl Store {
         }
     }
 
+    /// The target and digest a key stored within the last 7 days. An expired key reads as unused;
+    /// the store that reuses it removes the expired row and its old message (`clear_stale_key`).
     fn lookup_outbound_key(&self, key_s: &str, now: i64) -> Option<(String, String)> {
         let (target, digest, created_at): (String, String, i64) = self
             .conn
@@ -1150,14 +1146,7 @@ impl Store {
             .optional()
             .ok()
             .flatten()?;
-        if now - created_at > PENDING_TTL_SECS {
-            let _ = self.conn.execute(
-                "DELETE FROM outbound_keys WHERE key_id = ?1",
-                params![key_s],
-            );
-            return None;
-        }
-        Some((target, digest))
+        (now - created_at <= PENDING_TTL_SECS).then_some((target, digest))
     }
 
     /// Expire 7-day inboxes, idempotency keys, pending Mac sends, and 24-hour unanswered requests.
@@ -1301,13 +1290,16 @@ impl Store {
             })
             .unwrap_or_default();
         for name in expired_inboxes {
-            let _ = self
-                .conn
-                .execute("DELETE FROM messages WHERE to_chat = ?1", params![name]);
-            let _ = self
-                .conn
-                .execute("DELETE FROM inboxes WHERE name = ?1", params![name]);
-            out.roster_changed = true;
+            let cleared = self.conn.unchecked_transaction().and_then(|tx| {
+                clear_inbox(&tx, &name)?;
+                tx.commit()
+            });
+            match cleared {
+                Ok(()) => out.roster_changed = true,
+                Err(e) => out
+                    .failures
+                    .push(format!("could not clear expired inbox {name}: {e}")),
+            }
         }
         out
     }
@@ -1334,6 +1326,26 @@ impl Store {
     pub fn check_hop_limit(hop: u8) -> bool {
         hop >= HOP_LIMIT
     }
+}
+
+/// Delete an inbox with its messages, read or not.
+fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM messages WHERE to_chat = ?1", params![name])?;
+    tx.execute("DELETE FROM inboxes WHERE name = ?1", params![name])?;
+    Ok(())
+}
+
+/// Remove what an unused or expired outbound key left behind, inside the transaction that stores
+/// the key's new message. The key's earlier message keeps the key as its `id` and can outlive the
+/// key (unread mail stays while its inbox lives, the sweep deletes the key first); left in place,
+/// it would make the new message's insert a no-op while the Mac is told "stored".
+fn clear_stale_key(tx: &rusqlite::Transaction<'_>, key_s: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM outbound_keys WHERE key_id = ?1",
+        params![key_s],
+    )?;
+    tx.execute("DELETE FROM messages WHERE id = ?1", params![key_s])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1616,5 +1628,138 @@ mod tests {
             store.accept_outbound(make("different"), after).status,
             OutboundAckStatus::Stored
         );
+    }
+    fn unread_texts(store: &Store, chat: &str, now: i64) -> Vec<String> {
+        store
+            .pop_messages(chat, now)
+            .iter()
+            .map(|record| record["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn message_count(store: &Store, chat: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_chat = ?1",
+                params![chat],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn reusing_an_expired_outbound_key_stores_the_new_message() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        let make = |key: Uuid, text: &str| OutboundInput {
+            key,
+            sender: "local-1".into(),
+            to_chat: "peer".into(),
+            text: text.into(),
+            thread: Uuid::new_v4().hyphenated().to_string(),
+            hop: 0,
+            request_reply: false,
+            request_id: None,
+            urgent: false,
+            in_reply_to: None,
+            released: None,
+        };
+        // The chat keeps its inbox alive by calling, but never reads, so the first message stays.
+        let alive = t0 + PENDING_TTL_SECS - 60;
+        let after = t0 + PENDING_TTL_SECS + 10;
+
+        // Expired key, no sweep in between.
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let key = Uuid::new_v4();
+        assert_eq!(
+            store.accept_outbound(make(key, "first"), t0).status,
+            OutboundAckStatus::Stored
+        );
+        store
+            .touch_inbox("peer", Platform::ClaudeAi, alive)
+            .unwrap();
+        assert_eq!(
+            store.accept_outbound(make(key, "second"), after).status,
+            OutboundAckStatus::Stored
+        );
+        assert_eq!(unread_texts(&store, "peer", after), ["second"]);
+
+        // The sweep deleted the expired key first; its unread message stayed.
+        let key = Uuid::new_v4();
+        assert_eq!(
+            store.accept_outbound(make(key, "third"), alive).status,
+            OutboundAckStatus::Stored
+        );
+        store
+            .touch_inbox("peer", Platform::ClaudeAi, after + PENDING_TTL_SECS - 120)
+            .unwrap();
+        let later = alive + PENDING_TTL_SECS + 10;
+        store.sweep(later);
+        assert_eq!(
+            message_count(&store, "peer"),
+            2,
+            "\"third\" is still unread"
+        );
+        let record = json!({"kind": "dead_letter", "text": "fourth"});
+        assert_eq!(
+            store
+                .accept_sender_record(key, "peer", &record, later)
+                .status,
+            OutboundAckStatus::Stored
+        );
+        assert_eq!(unread_texts(&store, "peer", later), ["fourth"]);
+    }
+
+    #[test]
+    fn clearing_an_expired_inbox_is_one_transaction_and_a_failure_is_reported() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("alpha", Platform::ClaudeAi, t0).unwrap();
+        store
+            .insert_message(
+                Uuid::new_v4(),
+                "alpha",
+                "message",
+                &json!({"text": "unread"}),
+                "t-1",
+                0,
+                t0,
+            )
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER refuse_inbox_delete BEFORE DELETE ON inboxes
+                 BEGIN SELECT RAISE(ABORT, 'inbox delete refused'); END;",
+            )
+            .unwrap();
+        let after = t0 + PENDING_TTL_SECS + 10;
+
+        let err = store
+            .touch_inbox("alpha", Platform::GeminiWeb, after)
+            .unwrap_err();
+        assert!(err.contains("inbox delete refused"), "{err}");
+        assert_eq!(message_count(&store, "alpha"), 1);
+
+        let err = store.ensure_recipient_inbox("alpha", after).unwrap_err();
+        assert!(err.contains("inbox delete refused"), "{err}");
+        assert_eq!(message_count(&store, "alpha"), 1);
+
+        let swept = store.sweep(after);
+        assert!(!swept.roster_changed);
+        assert_eq!(swept.failures.len(), 1);
+        assert!(swept.failures[0].contains("alpha"), "{:?}", swept.failures);
+        assert_eq!(message_count(&store, "alpha"), 1);
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER refuse_inbox_delete")
+            .unwrap();
+        let swept = store.sweep(after);
+        assert!(swept.roster_changed);
+        assert!(swept.failures.is_empty());
+        assert_eq!(message_count(&store, "alpha"), 0);
+        assert!(!store.inbox_exists("alpha", after));
     }
 }
