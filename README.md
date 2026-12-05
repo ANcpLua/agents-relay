@@ -67,7 +67,10 @@ Antigravity's callback, `https://antigravity.google/oauth-callback`, was allowed
 relay sees the program, not the model, so it can't tell Neon in agy from another model
 there. agy reaches the Mac through its local MCP server `local-agents`, where the Neon
 check runs. A token counts only while its client still has an allowed callback, so the
-removal also ended the tokens agy held, without rotating the signing key. That the relay
+removal also ended the tokens agy held, without rotating the signing key. The rule holds
+for every callback: removing or replacing one signs its clients out with that deploy. When
+Gemini web's app gets a new address, deploy the new address next to the old one, connect
+the new app, then remove the old address. That the relay
 can't see the model in Gemini web either is a known gap; its callback stays as Neon's
 only way there to the Mac.
 
