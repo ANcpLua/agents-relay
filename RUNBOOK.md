@@ -65,7 +65,7 @@ The relay has no live link from Vitals.
    server errors right after a relay deploy, roll back; don't wait. Last good v2 build:
    `e11fa86`. `69b7983`, the last build before v2, also runs with the volume attached and
    ignores it.
-   Railway can't redeploy an old upload, so deploy the last good Railway can't redeploy an old upload, so deploy the last good
+   Railway can't redeploy an old upload, so deploy the last good
    commit from a temporary worktree. Run it from the clone, which holds the Railway link:
    ```sh
    cd ~/RiderProjects/agents-relay
