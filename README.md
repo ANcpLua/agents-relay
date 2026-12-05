@@ -55,14 +55,21 @@ The relay advertises RFC 9728 protected resource metadata and RFC 8414
 authorization server metadata. It supports RFC 7591 Dynamic Client Registration
 with S256 PKCE, exact redirect URI matching, RFC 9207 issuer identification and
 resource-bound access tokens. Alexander enters the passphrase at the relay.
-Choose automatic registration in Claude. The relay registers three callbacks (since
-2026-12-04): claude.ai's connector, `https://claude.ai/api/mcp/auth_callback`, and
-Neon in Antigravity, `https://antigravity.google/oauth-callback`, which Google
-publishes in `https://antigravity.google/oauth/client-metadata.json`, and Alexander's
-custom app in Gemini web, `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb`
-(copied from its connect dialog; a new app there gets a new address). It accepts no
-ChatGPT and no loopback clients. Neon picks a chat name that starts with `neon-`, so
-its inbox reads `@cloud-neon-…`.
+Choose automatic registration in Claude. The relay registers two callbacks (since
+2026-12-05): claude.ai's connector, `https://claude.ai/api/mcp/auth_callback`, and
+Alexander's custom app in Gemini web, `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb`
+(copied from its connect dialog; a new app there gets a new address). Neon in Gemini web
+picks a chat name that starts with `neon-`, so its inbox reads `@cloud-neon-…`. It accepts no
+ChatGPT, no Antigravity and no loopback clients.
+
+Antigravity's callback, `https://antigravity.google/oauth-callback`, was allowed from
+2026-12-04 and removed on 2026-12-05 (rollout step 5 of agent mail v2, spec Q6): the
+relay sees the program, not the model, so it can't tell Neon in agy from another model
+there. agy reaches the Mac through its local MCP server `local-agents`, where the Neon
+check runs. A token counts only while its client still has an allowed callback, so the
+removal also ended the tokens agy held, without rotating the signing key. That the relay
+can't see the model in Gemini web either is a known gap; its callback stays as Neon's
+only way there to the Mac.
 
 Registered clients and bearer tokens use the server signing key and survive a
 restart. Authorization codes are one-time and expire after two minutes. Access

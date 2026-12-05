@@ -23,10 +23,11 @@ use uuid::Uuid;
 use crate::broker::Broker;
 
 const SCOPE: &str = "agents";
-const CALLBACKS: [&str; 3] = [
+// Antigravity's callback (https://antigravity.google/oauth-callback) was removed on 2026-12-05,
+// rollout step 5 of agent mail v2: the relay sees the program, not the model, so agy reaches
+// the Mac only through local-agents, where the Neon check runs (spec Q6, A18).
+const CALLBACKS: [&str; 2] = [
     "https://claude.ai/api/mcp/auth_callback",
-    // Published in https://antigravity.google/oauth/client-metadata.json (read 2026-12-04).
-    "https://antigravity.google/oauth-callback",
     // Alexander's custom app in Gemini web, copied from its connect dialog (2026-12-04).
     "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
 ];
@@ -38,8 +39,7 @@ const REFRESH_SECONDS: i64 = 90 * 86400;
 pub enum Platform {
     #[serde(rename = "claude.ai")]
     ClaudeAi,
-    #[serde(rename = "antigravity")]
-    Antigravity,
+    // No `antigravity` since 2026-12-05: a token that names it no longer parses and is refused.
     #[serde(rename = "gemini-web")]
     GeminiWeb,
     #[serde(rename = "unknown")]
@@ -50,7 +50,6 @@ impl Platform {
     pub fn from_redirect_uri(uri: &str) -> Self {
         match uri {
             "https://claude.ai/api/mcp/auth_callback" => Self::ClaudeAi,
-            "https://antigravity.google/oauth-callback" => Self::Antigravity,
             "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb" => {
                 Self::GeminiWeb
             }
@@ -61,7 +60,6 @@ impl Platform {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeAi => "claude.ai",
-            Self::Antigravity => "antigravity",
             Self::GeminiWeb => "gemini-web",
             Self::Unknown => "unknown",
         }
@@ -213,6 +211,15 @@ impl Auth {
         token.iss == self.0.issuer
             && token.aud == self.0.resource
             && token.exp > Utc::now().timestamp()
+            && self.client_still_allowed(&token.client_id)
+    }
+
+    /// A token counts only while its client has a callback the relay still accepts, as authorize
+    /// requires. Removing a callback then ends that client's tokens too, a 90-day refresh token
+    /// included, without rotating the signing key (which would sign every connector out).
+    fn client_still_allowed(&self, client_id: &str) -> bool {
+        self.verify::<Client>("client", client_id)
+            .is_some_and(|client| client.redirects.iter().any(|r| self.valid_redirect(r)))
     }
 
     fn valid_redirect(&self, redirect: &str) -> bool {
@@ -228,7 +235,7 @@ impl Auth {
         {
             return false;
         }
-        // Three clients since 2026-12-04: claude.ai, Neon in Antigravity and Gemini web.
+        // Two clients since 2026-12-05: claude.ai and Gemini web.
         CALLBACKS.contains(&redirect)
     }
 
@@ -773,6 +780,96 @@ mod tests {
     }
 
     #[test]
+    fn a18_antigravity_callback_and_its_tokens_are_refused() {
+        let auth = Auth::new(
+            "https://agents.example",
+            "owner-passphrase",
+            "link-token-value",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let agy = "https://antigravity.google/oauth-callback".to_owned();
+        assert!(!auth.valid_redirect(&agy));
+        // A client that agy registered while its callback was allowed (2026-12-04).
+        let agy_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![agy.clone()],
+                auth: ClientAuth::None,
+            },
+        );
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest("v".repeat(43)));
+        let authorize = Authorization {
+            client_id: agy_client.clone(),
+            redirect_uri: agy,
+            response_type: Some("code".into()),
+            state: Some("s".into()),
+            scope: Some(SCOPE.into()),
+            resource: Some("https://agents.example/mcp".into()),
+            code_challenge: Some(challenge),
+            code_challenge_method: Some("S256".into()),
+        };
+        assert!(matches!(
+            validate_authorization(&auth, &authorize),
+            Err(AuthorizationError::InvalidRedirect)
+        ));
+
+        // Tokens it already holds end too: with via "antigravity" (since e11fa86) or without via.
+        let claude_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![CALLBACKS[0].to_owned()],
+                auth: ClientAuth::None,
+            },
+        );
+        let token = |purpose: &str, client_id: &str, via: Option<&str>| {
+            let mut claims = json!({
+                "iss": "https://agents.example",
+                "aud": "https://agents.example/mcp",
+                "exp": Utc::now().timestamp() + 300,
+                "client_id": client_id,
+                "nonce": Uuid::new_v4(),
+            });
+            if let Some(via) = via {
+                claims["via"] = json!(via);
+            }
+            auth.sign(purpose, &claims)
+        };
+        let bearer = |token: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+            headers
+        };
+        for via in [Some("antigravity"), None] {
+            assert_eq!(
+                auth.verify_access(&bearer(token("access", &agy_client, via))),
+                None
+            );
+            let refresh = auth
+                .verify::<Token>("refresh", &token("refresh", &agy_client, via))
+                .is_some_and(|refresh| auth.valid_token(&refresh));
+            assert!(!refresh, "refresh with via {via:?}");
+        }
+        assert_eq!(
+            auth.verify_access(&bearer(token("access", &claude_client, Some("claude.ai")))),
+            Some(VerifiedAccess {
+                via: Platform::ClaudeAi
+            })
+        );
+        assert_eq!(
+            auth.verify_access(&bearer(token("access", &claude_client, None))),
+            Some(VerifiedAccess {
+                via: Platform::ClaudeAi
+            })
+        );
+    }
+
+    #[test]
     fn legacy_token_inherits_unambiguous_client_platform_or_unknown() {
         let auth = Auth::new(
             "https://agents.example",
@@ -785,7 +882,7 @@ mod tests {
             "client",
             &Client {
                 id: Uuid::new_v4(),
-                redirects: vec![CALLBACKS[2].to_owned()],
+                redirects: vec![CALLBACKS[1].to_owned()],
                 auth: ClientAuth::None,
             },
         );
@@ -793,7 +890,7 @@ mod tests {
             "client",
             &Client {
                 id: Uuid::new_v4(),
-                redirects: vec![CALLBACKS[0].to_owned(), CALLBACKS[2].to_owned()],
+                redirects: vec![CALLBACKS[0].to_owned(), CALLBACKS[1].to_owned()],
                 auth: ClientAuth::None,
             },
         );

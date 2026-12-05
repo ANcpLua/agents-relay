@@ -334,11 +334,9 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
             "{callback}"
         );
     }
-    let neon = relay
-        .register("https://antigravity.google/oauth-callback", "none")
-        .await;
-    assert_eq!(neon.status(), StatusCode::CREATED);
+    // A18: Antigravity's callback went on 2026-12-05 (rollout step 5); agy uses local-agents.
     for lookalike in [
+        "https://antigravity.google/oauth-callback",
         "https://antigravity.google.attacker.invalid/oauth-callback",
         "https://antigravity.google/oauth-callback/extra",
         "https://antigravity.google:8443/oauth-callback",
@@ -998,27 +996,6 @@ async fn authorize_csp_and_mcp_and_link_origin_guards() {
             "form-action 'self' https://oauth-redirect.googleusercontent.com https://gemini.google.com https://accounts.google.com;"
         ),
         "{gemini_csp}"
-    );
-
-    // Antigravity callback keeps tight form-action on its own origin (callback stays registered).
-    let agy_cb = "https://antigravity.google/oauth-callback";
-    let agy_client: Value = relay.register(agy_cb, "none").await.json().await.unwrap();
-    let agy_page = relay
-        .client
-        .get(auth_url_for(
-            agy_client["client_id"].as_str().unwrap(),
-            agy_cb,
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(agy_page.status(), StatusCode::OK);
-    let agy_csp = agy_page.headers()["content-security-policy"]
-        .to_str()
-        .unwrap();
-    assert!(
-        agy_csp.contains("form-action 'self' https://antigravity.google;"),
-        "{agy_csp}"
     );
 
     // /mcp allows https://claude.ai origin and rejects untrusted browser Origin headers.
