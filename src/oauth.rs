@@ -214,12 +214,17 @@ impl Auth {
             && self.client_still_allowed(&token.client_id)
     }
 
-    /// A token counts only while its client has a callback the relay still accepts, as authorize
-    /// requires. Removing a callback then ends that client's tokens too, a 90-day refresh token
-    /// included, without rotating the signing key (which would sign every connector out).
+    /// A token counts only while every callback its client registered is still accepted.
+    /// Removing a callback then ends the tokens of every client that registered it, a 90-day
+    /// refresh token included, without rotating the signing key (which would sign every connector
+    /// out). Every callback, not any: a client registered with agy's callback next to claude.ai's
+    /// kept a token without `via` alive as `unknown` (review of bf5fd53, 2026-12-05).
     fn client_still_allowed(&self, client_id: &str) -> bool {
         self.verify::<Client>("client", client_id)
-            .is_some_and(|client| client.redirects.iter().any(|r| self.valid_redirect(r)))
+            .is_some_and(|client| {
+                !client.redirects.is_empty()
+                    && client.redirects.iter().all(|r| self.valid_redirect(r))
+            })
     }
 
     fn valid_redirect(&self, redirect: &str) -> bool {
@@ -854,6 +859,28 @@ mod tests {
                 .verify::<Token>("refresh", &token("refresh", &agy_client, via))
                 .is_some_and(|refresh| auth.valid_token(&refresh));
             assert!(!refresh, "refresh with via {via:?}");
+        }
+        // A client that registered agy's callback next to claude.ai's ends too.
+        let mixed_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![
+                    "https://antigravity.google/oauth-callback".to_owned(),
+                    CALLBACKS[0].to_owned(),
+                ],
+                auth: ClientAuth::None,
+            },
+        );
+        for via in [Some("claude.ai"), None] {
+            assert_eq!(
+                auth.verify_access(&bearer(token("access", &mixed_client, via))),
+                None
+            );
+            let refresh = auth
+                .verify::<Token>("refresh", &token("refresh", &mixed_client, via))
+                .is_some_and(|refresh| auth.valid_token(&refresh));
+            assert!(!refresh, "mixed client refresh with via {via:?}");
         }
         assert_eq!(
             auth.verify_access(&bearer(token("access", &claude_client, Some("claude.ai")))),

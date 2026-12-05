@@ -845,17 +845,6 @@ impl State {
             });
             if let Some(ref rid) = req_id {
                 record["reply_id"] = json!(rid);
-                self.store.record_request(
-                    rid,
-                    &chat,
-                    false,
-                    &format!("cloud-{dest_chat}"),
-                    false,
-                    &thread,
-                    hop,
-                    &text,
-                    now_ts,
-                );
             }
             if urgent {
                 record["urgent"] = json!("urgent");
@@ -874,6 +863,21 @@ impl State {
                     let _ = reply.send(Err(err));
                     return;
                 }
+            }
+            // Only a stored message opens a request; a refused one would expire as a false
+            // "request expired" a day later.
+            if let Some(ref rid) = req_id {
+                self.store.record_request(
+                    rid,
+                    &chat,
+                    false,
+                    &format!("cloud-{dest_chat}"),
+                    false,
+                    &thread,
+                    hop,
+                    &text,
+                    now_ts,
+                );
             }
             self.wake_chat(dest_chat);
             let mut receipt = json!({
@@ -1103,7 +1107,6 @@ impl State {
         if let (Some(info), Some(thread), Some(hop)) = (req_info, thread_opt.clone(), hop_opt)
             && !info.asker_local
         {
-            self.store.close_request(&reply_id);
             let record = json!({
                 "id": key.hyphenated().to_string(),
                 "from": format!("cloud-{chat}"),
@@ -1133,6 +1136,9 @@ impl State {
                     return;
                 }
             }
+            // Only a stored reply answers the request; a refused one leaves it open, so a retry
+            // with a new key still reaches the asker.
+            self.store.close_request(&reply_id);
             self.wake_chat(&info.asker_chat);
             let mut receipt = json!({
                 "id": key.hyphenated().to_string(),
@@ -1874,6 +1880,7 @@ mod tests {
                 )
                 .unwrap()
         );
+        assert_eq!(state.store.pop_messages("alpha", now).len(), 1);
         let (reply, mut answer) = oneshot::channel();
         state.handle_mail_send(
             Uuid::new_v4(),
@@ -1883,7 +1890,7 @@ mod tests {
             "@cloud-beta".into(),
             "reuses an id".into(),
             Some(taken),
-            false,
+            true,
             false,
             false,
             reply,
@@ -1891,6 +1898,70 @@ mod tests {
         );
         assert_eq!(answer.try_recv().unwrap().unwrap_err(), KEY_CONFLICT_ERROR);
         assert!(state.store.pop_messages("beta", now).is_empty());
+        // The refused send opened no request, so no false "request expired" follows.
+        let later = now + crate::protocol::REQUEST_TTL_SECS + 5;
+        assert!(!state.store.sweep(later).has_notices);
+        assert!(state.store.pop_messages("alpha", later).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hosted_reply_refused_for_its_key_leaves_the_request_open() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let now = Utc::now().timestamp();
+        let send = |state: &mut State, chat: &str, to: &str, key: Uuid, ask: bool| {
+            let (reply, mut answer) = oneshot::channel();
+            state.handle_mail_send(
+                Uuid::new_v4(),
+                Instant::now() + CALL_TIMEOUT,
+                Platform::ClaudeAi,
+                chat.into(),
+                to.into(),
+                "question".into(),
+                Some(key),
+                ask,
+                false,
+                false,
+                reply,
+                now,
+            );
+            answer.try_recv().unwrap()
+        };
+        let answer_with = |state: &mut State, request: &str, key: Uuid| {
+            let (reply, mut answer) = oneshot::channel();
+            state.handle_mail_reply(
+                Uuid::new_v4(),
+                Instant::now() + CALL_TIMEOUT,
+                Platform::ClaudeAi,
+                "replier".into(),
+                request.into(),
+                "answer".into(),
+                Some(key),
+                reply,
+                now,
+            );
+            answer.try_recv().unwrap()
+        };
+        state
+            .store
+            .touch_inbox("replier", Platform::ClaudeAi, now)
+            .unwrap();
+        let asked = Uuid::new_v4();
+        let receipt = send(&mut state, "asker", "@cloud-replier", asked, true).unwrap();
+        let request = receipt["requestID"].as_str().unwrap().to_owned();
+        // The replier reads the question and reuses its id as the reply's key.
+        state.store.pop_messages("replier", now);
+        assert_eq!(
+            answer_with(&mut state, &request, asked).unwrap_err(),
+            KEY_CONFLICT_ERROR
+        );
+        assert!(state.store.lookup_request(&request).is_some());
+        let retried = answer_with(&mut state, &request, Uuid::new_v4()).unwrap();
+        assert_eq!(retried["state"], "parked");
+        assert_eq!(retried["recipient"], "cloud-asker");
+        assert!(state.store.lookup_request(&request).is_none());
+        let inbox = state.store.pop_messages("asker", now);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["in_reply_to"], request);
     }
 
     #[tokio::test(start_paused = true)]

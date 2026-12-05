@@ -84,7 +84,7 @@ The relay has no live link from Vitals.
 claude.ai chats, cloud agents or Claude Code report that **Mac agents** needs sign-in.
 Cause: `SIGNING_KEY` was rotated, the connector went unused for 90 days, or the client's
 callback left `CALLBACKS` in `src/oauth.rs`: since `bf5fd53` (2026-12-05) a token counts only
-while its client still has an allowed callback, so removing or replacing an address signs
+while every callback its client registered is still allowed, so removing or replacing an address signs
 that client out with the deploy. Local agents are unaffected; they use agent-mail and Vitals
 directly.
 

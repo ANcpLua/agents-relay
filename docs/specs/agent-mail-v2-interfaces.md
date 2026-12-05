@@ -142,23 +142,24 @@ Sender-decision / dead-letter record (delivered to sender's inbox, **never** upd
 
 ### 1.4 `via` platform values and OAuth callback mapping
 
-Current callback constants in `agents-relay/src/oauth.rs:26-32`:
+Callback constants in `agents-relay/src/oauth.rs` (`CALLBACKS`; since 2026-12-05 two entries):
 
 | `redirect_uri` | `via` value | Known platform (steps 1-4) | Known platform (step 5 / A18) |
 | --- | --- | --- | --- |
 | `https://claude.ai/api/mcp/auth_callback` | `claude.ai` | Yes | Yes |
-| `https://antigravity.google/oauth-callback` | `antigravity` | Yes | **Removed** (OAuth callback refused; pre-existing tokens treated as unlisted -> `held`) |
+| `https://antigravity.google/oauth-callback` | `antigravity` | Yes | **Removed** 2026-12-05 (`bf5fd53`): registration and authorize refuse it; a token naming `antigravity` no longer parses, and a token of a client that registered this callback fails `client_still_allowed`, so both are refused, not `held` |
 | `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb` | `gemini-web` | Yes | Yes |
 | Legacy token with ambiguous multi-platform client or unmapped callback | `unknown` | No (`held`) | No (`held`) |
 
 Rules:
-- `Auth::verify_access` returns `Option<VerifiedAccess>` carrying `via: Platform` (`claude.ai | antigravity | gemini-web | unknown`) instead of `bool`.
+- `Auth::verify_access` returns `Option<VerifiedAccess>` carrying `via: Platform` (`claude.ai | gemini-web | unknown`; `antigravity` until 2026-12-05) instead of `bool`.
+- A token counts only while every callback its client registered is still in `CALLBACKS` (`client_still_allowed`, since 2026-12-05).
 - Pre-change tokens lacking a `via` claim inherit `via` from their signed `Client` registration's callback list when all callbacks map to the same platform; otherwise `unknown`.
 - No HMAC signature on top of `via` (Q1 settled; TLS + `LINK_TOKEN` protects the link).
 - Chat-name binding: the first non-`unknown` platform that uses hosted name `X` owns `X` for the 7-day lifetime of inbox `cloud-X` (refreshed on each call from that platform). A call for `X` from a different platform (including `unknown` calling an already-bound `X`) is rejected with HTTP/MCP error:
   `"chat name '<X>' is bound to platform '<owner_via>'; pick another chat name"`.
 - A call with `via: unknown` on an unbound `X` does **not** bind `X`.
-- Post-step-5 test note: once step 5 removes `antigravity`, tests A7 and A8 use `claude.ai` vs `gemini-web` (or an injected pre-issued `antigravity` token fixture whose mail is `held`).
+- Post-step-5 test note: A7 and A8 use `claude.ai` vs `gemini-web`; the unit test `a18_antigravity_callback_and_its_tokens_are_refused` covers pre-issued agy tokens, which are refused.
 
 ---
 

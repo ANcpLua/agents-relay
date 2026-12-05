@@ -66,8 +66,8 @@ Antigravity's callback, `https://antigravity.google/oauth-callback`, was allowed
 2026-12-04 and removed on 2026-12-05 (rollout step 5 of agent mail v2, spec Q6): the
 relay sees the program, not the model, so it can't tell Neon in agy from another model
 there. agy reaches the Mac through its local MCP server `local-agents`, where the Neon
-check runs. A token counts only while its client still has an allowed callback, so the
-removal also ended the tokens agy held, without rotating the signing key. The rule holds
+check runs. A token counts only while every callback its client registered is still allowed,
+so the removal also ended the tokens agy held, without rotating the signing key. The rule holds
 for every callback: removing or replacing one signs its clients out with that deploy. When
 Gemini web's app gets a new address, deploy the new address next to the old one, connect
 the new app, then remove the old address. That the relay
