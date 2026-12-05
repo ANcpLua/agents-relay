@@ -1006,9 +1006,9 @@ impl Store {
                 wake_chat: None,
             };
         };
-        let persist = (|| -> rusqlite::Result<()> {
+        let persist = (|| -> rusqlite::Result<Written> {
             let tx = self.conn.unchecked_transaction()?;
-            clear_stale_key(&tx, &key_s, now)?;
+            drop_expired_key(&tx, &key_s, now)?;
             if input.request_reply
                 && let Some(req_id) = input.request_id.as_deref()
             {
@@ -1032,31 +1032,30 @@ impl Store {
                     params![in_reply],
                 )?;
             }
-            tx.execute(
-                "INSERT INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, 'message', ?3, ?4, ?5, 0, ?6)",
                 params![&key_s, &input.to_chat, &raw, &input.thread, i64::from(input.hop), now],
             )?;
+            if inserted == 0 {
+                // Dropping `tx` rolls back the request rows above.
+                return written_before(&tx, &key_s, &input.to_chat, &digest, |record| {
+                    Self::digest(
+                        record
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                });
+            }
             tx.execute(
                 "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&key_s, &input.to_chat, &digest, now],
             )?;
-            tx.commit()
+            tx.commit()?;
+            Ok(Written::New)
         })();
-        if persist.is_err() {
-            return OutboundAckResult {
-                status: OutboundAckStatus::Retry,
-                error_code: Some("internal".into()),
-                reason: Some("failed to persist message".into()),
-                wake_chat: None,
-            };
-        }
-        OutboundAckResult {
-            status: OutboundAckStatus::Stored,
-            error_code: None,
-            reason: None,
-            wake_chat: Some(input.to_chat),
-        }
+        written_result(persist, input.to_chat, "failed to persist message")
     }
 
     pub fn accept_sender_record(
@@ -1105,38 +1104,35 @@ impl Store {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("dead_letter");
-        let persist = (|| -> rusqlite::Result<()> {
+        let persist = (|| -> rusqlite::Result<Written> {
             let tx = self.conn.unchecked_transaction()?;
-            clear_stale_key(&tx, &key_s, now)?;
-            tx.execute(
-                "INSERT INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+            drop_expired_key(&tx, &key_s, now)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, ?3, ?4, '', 0, 0, ?5)",
                 params![&key_s, to_chat, kind, &raw, now],
             )?;
+            if inserted == 0 {
+                return written_before(&tx, &key_s, to_chat, &digest, |record| {
+                    Self::digest(&serde_json::to_string(record).unwrap_or_default())
+                });
+            }
             tx.execute(
                 "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&key_s, to_chat, &digest, now],
             )?;
-            tx.commit()
+            tx.commit()?;
+            Ok(Written::New)
         })();
-        if persist.is_err() {
-            return OutboundAckResult {
-                status: OutboundAckStatus::Retry,
-                error_code: Some("internal".into()),
-                reason: Some("failed to persist sender record".into()),
-                wake_chat: None,
-            };
-        }
-        OutboundAckResult {
-            status: OutboundAckStatus::Stored,
-            error_code: None,
-            reason: None,
-            wake_chat: Some(to_chat.to_owned()),
-        }
+        written_result(
+            persist,
+            to_chat.to_owned(),
+            "failed to persist sender record",
+        )
     }
 
     /// The target and digest a key stored within the last 7 days. An expired key reads as unused;
-    /// the store that reuses it removes the expired row and its old message (`clear_stale_key`).
+    /// its message, if still there, keeps the id taken (`written_before`).
     fn lookup_outbound_key(&self, key_s: &str, now: i64) -> Option<(String, String)> {
         let (target, digest, created_at): (String, String, i64) = self
             .conn
@@ -1337,23 +1333,78 @@ fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Remove what an expired outbound key left behind, inside the transaction that stores the key's
-/// new message. The key's earlier message keeps the key as its `id` and can outlive the key
-/// (unread mail stays while its inbox lives, the sweep deletes the key first); left in place, it
-/// would make the new message's insert a no-op while the Mac is told "stored". A key still within
-/// its 7 days stays with its message, so a lookup that failed makes the insert fail (retry)
-/// instead of replacing a live message.
-fn clear_stale_key(tx: &rusqlite::Transaction<'_>, key_s: &str, now: i64) -> rusqlite::Result<()> {
+/// What storing a message under a key found.
+enum Written {
+    New,
+    /// The id holds this content already: a retry, answered as stored without a second copy.
+    Repeat,
+    /// The id holds other content: refused, so an id on the relay is written once.
+    Conflict,
+}
+
+/// Remove an outbound key past its 7 days, inside the transaction that stores the key's message.
+/// A live key stays, so a lookup that failed makes the key insert fail (retry). Messages are
+/// never deleted to make room: an id on the relay is written once (proposal of
+/// @ancplua-fprog-6f, 2026-12-05), and the message row keeps the id taken after its key expires.
+fn drop_expired_key(tx: &rusqlite::Transaction<'_>, key_s: &str, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM outbound_keys WHERE key_id = ?1 AND created_at < ?2",
         params![key_s, now - PENDING_TTL_SECS],
     )?;
-    tx.execute(
-        "DELETE FROM messages WHERE id = ?1
-         AND NOT EXISTS (SELECT 1 FROM outbound_keys WHERE key_id = ?1)",
-        params![key_s],
-    )?;
     Ok(())
+}
+
+/// Compare the message that already holds `key_s` with the one offered: same inbox and content
+/// is a repeat, anything else a conflict. Returns without committing.
+fn written_before(
+    tx: &rusqlite::Transaction<'_>,
+    key_s: &str,
+    to_chat: &str,
+    digest: &str,
+    content_digest: impl Fn(&Value) -> String,
+) -> rusqlite::Result<Written> {
+    let (held_by, raw): (String, String) = tx.query_row(
+        "SELECT to_chat, record_json FROM messages WHERE id = ?1",
+        params![key_s],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let same = held_by == to_chat
+        && serde_json::from_str::<Value>(&raw)
+            .is_ok_and(|record| content_digest(&record) == digest);
+    Ok(if same {
+        Written::Repeat
+    } else {
+        Written::Conflict
+    })
+}
+
+fn written_result(
+    persist: rusqlite::Result<Written>,
+    to_chat: String,
+    failure: &str,
+) -> OutboundAckResult {
+    let (status, error_code, reason, wake_chat) = match persist {
+        Ok(Written::New) => (OutboundAckStatus::Stored, None, None, Some(to_chat)),
+        Ok(Written::Repeat) => (OutboundAckStatus::Stored, None, None, None),
+        Ok(Written::Conflict) => (
+            OutboundAckStatus::Rejected,
+            Some("key_conflict".into()),
+            Some(KEY_CONFLICT_ERROR.into()),
+            None,
+        ),
+        Err(_) => (
+            OutboundAckStatus::Retry,
+            Some("internal".into()),
+            Some(failure.into()),
+            None,
+        ),
+    };
+    OutboundAckResult {
+        status,
+        error_code,
+        reason,
+        wake_chat,
+    }
 }
 
 #[cfg(test)]
@@ -1657,69 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn reusing_an_expired_outbound_key_stores_the_new_message() {
-        let store = Store::open_memory().unwrap();
-        let t0 = 1_700_000_000;
-        let make = |key: Uuid, text: &str| OutboundInput {
-            key,
-            sender: "local-1".into(),
-            to_chat: "peer".into(),
-            text: text.into(),
-            thread: Uuid::new_v4().hyphenated().to_string(),
-            hop: 0,
-            request_reply: false,
-            request_id: None,
-            urgent: false,
-            in_reply_to: None,
-            released: None,
-        };
-        // The chat keeps its inbox alive by calling, but never reads, so the first message stays.
-        let alive = t0 + PENDING_TTL_SECS - 60;
-        let after = t0 + PENDING_TTL_SECS + 10;
-
-        // Expired key, no sweep in between.
-        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
-        let key = Uuid::new_v4();
-        assert_eq!(
-            store.accept_outbound(make(key, "first"), t0).status,
-            OutboundAckStatus::Stored
-        );
-        store
-            .touch_inbox("peer", Platform::ClaudeAi, alive)
-            .unwrap();
-        assert_eq!(
-            store.accept_outbound(make(key, "second"), after).status,
-            OutboundAckStatus::Stored
-        );
-        assert_eq!(unread_texts(&store, "peer", after), ["second"]);
-
-        // The sweep deleted the expired key first; its unread message stayed.
-        let key = Uuid::new_v4();
-        assert_eq!(
-            store.accept_outbound(make(key, "third"), alive).status,
-            OutboundAckStatus::Stored
-        );
-        store
-            .touch_inbox("peer", Platform::ClaudeAi, after + PENDING_TTL_SECS - 120)
-            .unwrap();
-        let later = alive + PENDING_TTL_SECS + 10;
-        store.sweep(later);
-        assert_eq!(
-            message_count(&store, "peer"),
-            2,
-            "\"third\" is still unread"
-        );
-        let record = json!({"kind": "dead_letter", "text": "fourth"});
-        assert_eq!(
-            store
-                .accept_sender_record(key, "peer", &record, later)
-                .status,
-            OutboundAckStatus::Stored
-        );
-        assert_eq!(unread_texts(&store, "peer", later), ["fourth"]);
-    }
-
-    #[test]
     fn clearing_an_expired_inbox_is_one_transaction_and_a_failure_is_reported() {
         let store = Store::open_memory().unwrap();
         let t0 = 1_700_000_000;
@@ -1770,18 +1758,13 @@ mod tests {
         assert_eq!(message_count(&store, "alpha"), 0);
         assert!(!store.inbox_exists("alpha", after));
     }
-    #[test]
-    fn a_live_key_keeps_its_message_when_the_store_step_runs_anyway() {
-        // As after a failed lookup: the key is still within its 7 days.
-        let store = Store::open_memory().unwrap();
-        let t0 = 1_700_000_000;
-        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
-        let key = Uuid::new_v4();
-        let input = OutboundInput {
+
+    fn offer(key: Uuid, text: &str) -> OutboundInput {
+        OutboundInput {
             key,
             sender: "local-1".into(),
             to_chat: "peer".into(),
-            text: "kept".into(),
+            text: text.into(),
             thread: Uuid::new_v4().hyphenated().to_string(),
             hop: 0,
             request_reply: false,
@@ -1789,21 +1772,98 @@ mod tests {
             urgent: false,
             in_reply_to: None,
             released: None,
-        };
+        }
+    }
+
+    #[test]
+    fn an_id_is_written_once_on_the_relay() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let x = Uuid::new_v4();
+        let stored = store.accept_outbound(offer(x, "A"), t0);
+        assert_eq!(stored.status, OutboundAckStatus::Stored);
+        assert_eq!(stored.wake_chat.as_deref(), Some("peer"));
+
+        // Within the key's 7 days, after them, and after the sweep removed the key: B is refused,
+        // A stays, and A again answers as stored without a second copy.
+        let alive = t0 + PENDING_TTL_SECS - 60;
+        store
+            .touch_inbox("peer", Platform::ClaudeAi, alive)
+            .unwrap();
+        let after = t0 + PENDING_TTL_SECS + 10;
+        for (now, sweep) in [(t0 + 10, false), (after, false), (after, true)] {
+            if sweep {
+                store.sweep(after);
+            }
+            let refused = store.accept_outbound(offer(x, "B"), now);
+            assert_eq!(
+                refused.status,
+                OutboundAckStatus::Rejected,
+                "at {now}, sweep {sweep}"
+            );
+            assert_eq!(refused.error_code.as_deref(), Some("key_conflict"));
+            let again = store.accept_outbound(offer(x, "A"), now);
+            assert_eq!(
+                again.status,
+                OutboundAckStatus::Stored,
+                "at {now}, sweep {sweep}"
+            );
+            assert!(again.wake_chat.is_none(), "a repeat wakes nobody");
+            assert_eq!(message_count(&store, "peer"), 1);
+        }
+        assert_eq!(unread_texts(&store, "peer", after), ["A"]);
+
+        // A sender record under an id that a message holds is refused the same way.
+        let record = json!({"kind": "dead_letter", "text": "other"});
         assert_eq!(
-            store.accept_outbound(input, t0).status,
+            store.accept_sender_record(x, "peer", &record, after).status,
+            OutboundAckStatus::Rejected
+        );
+        let y = Uuid::new_v4();
+        assert_eq!(
+            store.accept_sender_record(y, "peer", &record, after).status,
+            OutboundAckStatus::Stored
+        );
+        store.sweep(after + PENDING_TTL_SECS - 120);
+        store
+            .touch_inbox("peer", Platform::ClaudeAi, after + PENDING_TTL_SECS - 60)
+            .unwrap();
+        assert_eq!(
+            store
+                .accept_sender_record(y, "peer", &record, after + PENDING_TTL_SECS + 5)
+                .status,
+            OutboundAckStatus::Stored,
+            "the same record again after its key expired is a repeat"
+        );
+        assert_eq!(
+            unread_texts(&store, "peer", after + PENDING_TTL_SECS + 6),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn only_an_expired_key_is_dropped_and_no_message_with_it() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let key = Uuid::new_v4();
+        assert_eq!(
+            store.accept_outbound(offer(key, "kept"), t0).status,
             OutboundAckStatus::Stored
         );
         let key_s = key.hyphenated().to_string();
-        let tx = store.conn.unchecked_transaction().unwrap();
-        clear_stale_key(&tx, &key_s, t0 + 60).unwrap();
-        tx.commit().unwrap();
-        assert_eq!(message_count(&store, "peer"), 1);
-        assert!(store.lookup_outbound_key(&key_s, t0 + 60).is_some());
-        // Past its 7 days both go.
-        let tx = store.conn.unchecked_transaction().unwrap();
-        clear_stale_key(&tx, &key_s, t0 + PENDING_TTL_SECS + 1).unwrap();
-        tx.commit().unwrap();
-        assert_eq!(message_count(&store, "peer"), 0);
+        for now in [t0 + 60, t0 + PENDING_TTL_SECS + 1] {
+            let tx = store.conn.unchecked_transaction().unwrap();
+            drop_expired_key(&tx, &key_s, now).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(message_count(&store, "peer"), 1);
+        }
+        assert!(store.lookup_outbound_key(&key_s, t0 + 60).is_none());
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbound_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
