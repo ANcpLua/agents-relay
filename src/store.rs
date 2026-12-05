@@ -460,16 +460,18 @@ impl Store {
         thread: &str,
         hop: u8,
         arrived_at: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
-        self.conn
+        let inserted = self
+            .conn
             .execute(
                 "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
                 params![id.hyphenated().to_string(), to_chat, kind, raw, thread, i64::from(hop), arrived_at],
             )
             .map_err(|e| format!("store error: {e}"))?;
-        Ok(())
+        // False when a message with this id exists already; the caller decides what that means.
+        Ok(inserted == 1)
     }
 
     /// Pop all unread records for `chat` in arrival order, updating `current_thread` and
@@ -1006,7 +1008,7 @@ impl Store {
         };
         let persist = (|| -> rusqlite::Result<()> {
             let tx = self.conn.unchecked_transaction()?;
-            clear_stale_key(&tx, &key_s)?;
+            clear_stale_key(&tx, &key_s, now)?;
             if input.request_reply
                 && let Some(req_id) = input.request_id.as_deref()
             {
@@ -1105,7 +1107,7 @@ impl Store {
             .unwrap_or("dead_letter");
         let persist = (|| -> rusqlite::Result<()> {
             let tx = self.conn.unchecked_transaction()?;
-            clear_stale_key(&tx, &key_s)?;
+            clear_stale_key(&tx, &key_s, now)?;
             tx.execute(
                 "INSERT INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, ?3, ?4, '', 0, 0, ?5)",
@@ -1335,16 +1337,22 @@ fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Remove what an unused or expired outbound key left behind, inside the transaction that stores
-/// the key's new message. The key's earlier message keeps the key as its `id` and can outlive the
-/// key (unread mail stays while its inbox lives, the sweep deletes the key first); left in place,
-/// it would make the new message's insert a no-op while the Mac is told "stored".
-fn clear_stale_key(tx: &rusqlite::Transaction<'_>, key_s: &str) -> rusqlite::Result<()> {
+/// Remove what an expired outbound key left behind, inside the transaction that stores the key's
+/// new message. The key's earlier message keeps the key as its `id` and can outlive the key
+/// (unread mail stays while its inbox lives, the sweep deletes the key first); left in place, it
+/// would make the new message's insert a no-op while the Mac is told "stored". A key still within
+/// its 7 days stays with its message, so a lookup that failed makes the insert fail (retry)
+/// instead of replacing a live message.
+fn clear_stale_key(tx: &rusqlite::Transaction<'_>, key_s: &str, now: i64) -> rusqlite::Result<()> {
     tx.execute(
-        "DELETE FROM outbound_keys WHERE key_id = ?1",
+        "DELETE FROM outbound_keys WHERE key_id = ?1 AND created_at < ?2",
+        params![key_s, now - PENDING_TTL_SECS],
+    )?;
+    tx.execute(
+        "DELETE FROM messages WHERE id = ?1
+         AND NOT EXISTS (SELECT 1 FROM outbound_keys WHERE key_id = ?1)",
         params![key_s],
     )?;
-    tx.execute("DELETE FROM messages WHERE id = ?1", params![key_s])?;
     Ok(())
 }
 
@@ -1761,5 +1769,41 @@ mod tests {
         assert!(swept.failures.is_empty());
         assert_eq!(message_count(&store, "alpha"), 0);
         assert!(!store.inbox_exists("alpha", after));
+    }
+    #[test]
+    fn a_live_key_keeps_its_message_when_the_store_step_runs_anyway() {
+        // As after a failed lookup: the key is still within its 7 days.
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let key = Uuid::new_v4();
+        let input = OutboundInput {
+            key,
+            sender: "local-1".into(),
+            to_chat: "peer".into(),
+            text: "kept".into(),
+            thread: Uuid::new_v4().hyphenated().to_string(),
+            hop: 0,
+            request_reply: false,
+            request_id: None,
+            urgent: false,
+            in_reply_to: None,
+            released: None,
+        };
+        assert_eq!(
+            store.accept_outbound(input, t0).status,
+            OutboundAckStatus::Stored
+        );
+        let key_s = key.hyphenated().to_string();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        clear_stale_key(&tx, &key_s, t0 + 60).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(message_count(&store, "peer"), 1);
+        assert!(store.lookup_outbound_key(&key_s, t0 + 60).is_some());
+        // Past its 7 days both go.
+        let tx = store.conn.unchecked_transaction().unwrap();
+        clear_stale_key(&tx, &key_s, t0 + PENDING_TTL_SECS + 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(message_count(&store, "peer"), 0);
     }
 }

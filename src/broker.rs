@@ -30,6 +30,9 @@ const CODE_LIFETIME: Duration = Duration::from_secs(120);
 /// How long an answer that arrived after its caller's deadline waits for that caller's Cancel.
 /// `call_as` sends Cancel within one second of giving up.
 const SETTLED_LIFETIME: Duration = Duration::from_secs(10);
+/// Answers given this close to the deadline are kept too: the caller's timer can fire between
+/// its last look at the answer and the answer's arrival.
+const SETTLE_MARGIN: Duration = Duration::from_secs(1);
 const MAX_CALLS: usize = 16;
 const MAX_CODES: usize = 32;
 
@@ -465,10 +468,10 @@ impl State {
         }
     }
 
-    /// Answer a direct call. A caller whose deadline has passed may have given up already: its
-    /// answer can be lost even when the send succeeds, because `call_as` drops the receiver
-    /// right after its timeout fires. Keep an Ok answer then, so the caller's Cancel returns
-    /// the stored receipt instead of a timeout.
+    /// Answer a call. A caller whose deadline has passed may have given up already: its answer
+    /// can be lost even when the send succeeds, because `call_as` drops the receiver right after
+    /// its timeout fires. Keep an Ok answer then, so the caller's Cancel returns the stored
+    /// receipt instead of a timeout. Every Ok answer to a call goes through here.
     fn settle(
         &mut self,
         id: Uuid,
@@ -480,7 +483,7 @@ impl State {
         let sent = reply.send(answer).is_ok();
         let now = Instant::now();
         if let Some(value) = kept
-            && (!sent || now >= deadline)
+            && (!sent || now + SETTLE_MARGIN >= deadline)
         {
             self.settled.insert(id, (now + SETTLED_LIFETIME, value));
         }
@@ -701,7 +704,7 @@ impl State {
                 }
                 let msgs = self.store.pop_messages(chat, now_ts);
                 if !msgs.is_empty() || !self.is_v1_connected() {
-                    let _ = reply.send(Ok(Value::Array(msgs)));
+                    self.settle(id, deadline, reply, Ok(Value::Array(msgs)));
                 } else {
                     self.forward_direct(id, deadline, operation, None, reply, now_ts);
                 }
@@ -789,7 +792,7 @@ impl State {
                 .lookup_delivery(&chat, key, &target, &digest, now_ts)
             {
                 IdempotencyLookup::Hit(receipt) => {
-                    let _ = reply.send(Ok(receipt));
+                    self.settle(call_id, deadline, reply, Ok(receipt));
                     return;
                 }
                 IdempotencyLookup::Conflict => {
@@ -857,12 +860,20 @@ impl State {
             if urgent {
                 record["urgent"] = json!("urgent");
             }
-            if let Err(err) = self
+            match self
                 .store
                 .insert_message(key, dest_chat, "message", &record, &thread, hop, now_ts)
             {
-                let _ = reply.send(Err(err));
-                return;
+                Ok(true) => {}
+                // Another message already carries this key as its id.
+                Ok(false) => {
+                    let _ = reply.send(Err(KEY_CONFLICT_ERROR.into()));
+                    return;
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
             }
             self.wake_chat(dest_chat);
             let mut receipt = json!({
@@ -878,7 +889,7 @@ impl State {
             }
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
-            let _ = reply.send(Ok(receipt));
+            self.settle(call_id, deadline, reply, Ok(receipt));
             return;
         }
 
@@ -899,7 +910,7 @@ impl State {
                 }
                 self.store
                     .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
-                let _ = reply.send(Ok(receipt));
+                self.settle(call_id, deadline, reply, Ok(receipt));
                 return;
             }
             let op = Operation::MailSend {
@@ -957,7 +968,7 @@ impl State {
             let receipt = queued_receipt(&pending_item, missing_key);
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
-            let _ = reply.send(Ok(receipt));
+            self.settle(call_id, deadline, reply, Ok(receipt));
             return;
         }
 
@@ -1025,7 +1036,7 @@ impl State {
                 .lookup_delivery(&chat, key, &reply_id, &digest, now_ts)
             {
                 IdempotencyLookup::Hit(receipt) => {
-                    let _ = reply.send(Ok(receipt));
+                    self.settle(call_id, deadline, reply, Ok(receipt));
                     return;
                 }
                 IdempotencyLookup::Conflict => {
@@ -1102,7 +1113,7 @@ impl State {
                 "hop": hop,
                 "in_reply_to": reply_id,
             });
-            if let Err(err) = self.store.insert_message(
+            match self.store.insert_message(
                 key,
                 &info.asker_chat,
                 "message",
@@ -1111,8 +1122,16 @@ impl State {
                 hop,
                 now_ts,
             ) {
-                let _ = reply.send(Err(err));
-                return;
+                Ok(true) => {}
+                // Another message already carries this key as its id.
+                Ok(false) => {
+                    let _ = reply.send(Err(KEY_CONFLICT_ERROR.into()));
+                    return;
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
             }
             self.wake_chat(&info.asker_chat);
             let mut receipt = json!({
@@ -1126,7 +1145,7 @@ impl State {
             }
             self.store
                 .save_delivery(&chat, key, &reply_id, &digest, &receipt, now_ts);
-            let _ = reply.send(Ok(receipt));
+            self.settle(call_id, deadline, reply, Ok(receipt));
             return;
         }
 
@@ -1157,7 +1176,7 @@ impl State {
             let receipt = queued_receipt(&pending_item, missing_key);
             self.store
                 .save_delivery(&chat, key, &reply_id, &digest, &receipt, now_ts);
-            let _ = reply.send(Ok(receipt));
+            self.settle(call_id, deadline, reply, Ok(receipt));
             return;
         }
 
@@ -1239,7 +1258,7 @@ impl State {
                         &receipt,
                         now_ts,
                     );
-                    let _ = reply.send(Ok(receipt));
+                    self.settle(id, deadline, reply, Ok(receipt));
                 } else {
                     let _ = reply.send(Err(OFFLINE.into()));
                 }
@@ -1776,6 +1795,102 @@ mod tests {
         assert_eq!(stored, receipt);
         // The kept answer is handed out once.
         assert!(cancel(&mut state, call).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_sent_after_the_deadline_is_kept_although_the_send_succeeded() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (call, _, mut answer) = in_flight_send(&mut state, deadline);
+        // The caller's timer has fired but its receiver is not dropped yet: the send succeeds,
+        // and the value would go down with the receiver.
+        tokio::time::advance(CALL_TIMEOUT).await;
+        state.prune_calls(Instant::now(), Utc::now().timestamp());
+        let sent = answer.try_recv().unwrap().unwrap();
+        assert_eq!(cancel(&mut state, call), Some(sent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_link_keeps_the_queued_receipt_for_a_late_cancel() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (call, key, answer) = in_flight_send(&mut state, deadline);
+        tokio::time::advance(CALL_TIMEOUT).await;
+        drop(answer);
+        state.drop_connection(Utc::now().timestamp());
+        let receipt = cancel(&mut state, call).expect("Cancel returns the queued receipt");
+        assert_eq!(receipt["state"], "queuedForMac");
+        assert_eq!(receipt["id"], key.hyphenated().to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_given_at_once_but_after_the_deadline_is_kept() {
+        // The call waited in the event queue until its deadline; the store work then answers it.
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let call = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let deadline = Instant::now();
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        state.handle_mail_send(
+            call,
+            deadline,
+            Platform::ClaudeAi,
+            "alpha".into(),
+            "@onboarding".into(),
+            "late in the queue".into(),
+            Some(key),
+            false,
+            false,
+            false,
+            reply,
+            Utc::now().timestamp(),
+        );
+        let receipt = cancel(&mut state, call).expect("Cancel returns the stored receipt");
+        assert_eq!(receipt["id"], key.hyphenated().to_string());
+    }
+
+    #[tokio::test]
+    async fn a_hosted_send_whose_key_is_another_messages_id_is_a_conflict_not_parked() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let now = Utc::now().timestamp();
+        let taken = Uuid::new_v4();
+        state
+            .store
+            .touch_inbox("alpha", Platform::ClaudeAi, now)
+            .unwrap();
+        // A record that alpha read and that the sweep has not removed yet keeps its id.
+        assert!(
+            state
+                .store
+                .insert_message(
+                    taken,
+                    "alpha",
+                    "message",
+                    &json!({"text": "read"}),
+                    "t",
+                    0,
+                    now
+                )
+                .unwrap()
+        );
+        let (reply, mut answer) = oneshot::channel();
+        state.handle_mail_send(
+            Uuid::new_v4(),
+            Instant::now() + CALL_TIMEOUT,
+            Platform::ClaudeAi,
+            "alpha".into(),
+            "@cloud-beta".into(),
+            "reuses an id".into(),
+            Some(taken),
+            false,
+            false,
+            false,
+            reply,
+            now,
+        );
+        assert_eq!(answer.try_recv().unwrap().unwrap_err(), KEY_CONFLICT_ERROR);
+        assert!(state.store.pop_messages("beta", now).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
