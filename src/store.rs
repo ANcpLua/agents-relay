@@ -36,6 +36,11 @@ pub struct PendingMacItem {
     pub wake_cold: bool,
     pub in_reply_to: Option<String>,
     pub released: Option<String>,
+    /// The signed-in client that queued it (UUID) and its apps (`claude.ai` or Gemini app IDs,
+    /// comma-separated); empty for mail queued before 2026-12-08 or released by Alexander. At
+    /// start the relay drops mail whose apps are no longer all listed (`end_unlisted`).
+    pub client: String,
+    pub apps: String,
 }
 
 #[derive(Debug, Clone)]
@@ -232,8 +237,23 @@ impl Store {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 mirrored_at TEXT NOT NULL,
                 peers_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sign_ins (
+                client TEXT PRIMARY KEY,
+                apps TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                signed_in_at INTEGER NOT NULL,
+                last_token_at INTEGER NOT NULL
             );",
         )?;
+        // Columns added on 2026-12-08: which client queued an item, which client used an inbox.
+        for (table, column) in [
+            ("pending_for_mac", "client"),
+            ("pending_for_mac", "apps"),
+            ("inboxes", "client"),
+        ] {
+            add_text_column(&conn, table, column)?;
+        }
         Ok(Self { conn })
     }
 
@@ -764,8 +784,10 @@ impl Store {
             .execute(
                 "INSERT OR IGNORE INTO pending_for_mac(
                     id, chat, via, op_kind, target, text, key_id, thread, hop,
-                    request_reply, request_id, urgent, wake_cold, in_reply_to, released, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    request_reply, request_id, urgent, wake_cold, in_reply_to, released, created_at,
+                    client, apps
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18)",
                 params![
                     item.id.hyphenated().to_string(),
                     item.chat,
@@ -782,17 +804,27 @@ impl Store {
                     i64::from(item.wake_cold),
                     item.in_reply_to,
                     item.released,
-                    now
+                    now,
+                    item.client,
+                    item.apps
                 ],
             )
             .map_err(|e| format!("store error: {e}"))?;
         Ok(())
     }
 
+    /// Deletes every item one platform queued for the Mac; returns how many went.
+    pub fn delete_pending_via(&self, via: &str) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM pending_for_mac WHERE via = ?1", params![via])
+            .map_err(|e| format!("store error: {e}"))
+    }
+
     pub fn list_pending(&self) -> Vec<PendingMacItem> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, chat, via, op_kind, target, text, key_id, thread, hop,
-                    request_reply, request_id, urgent, wake_cold, in_reply_to, released
+                    request_reply, request_id, urgent, wake_cold, in_reply_to, released,
+                    client, apps
              FROM pending_for_mac ORDER BY seq ASC",
         ) else {
             return Vec::new();
@@ -816,6 +848,8 @@ impl Store {
                 r.get::<_, i64>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<String>>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, String>(16)?,
             ))
         }) else {
             return Vec::new();
@@ -838,9 +872,123 @@ impl Store {
                     wake_cold: row.12 != 0,
                     in_reply_to: row.13,
                     released: row.14,
+                    client: row.15,
+                    apps: row.16,
                 })
             })
             .collect()
+    }
+
+    /// Records a token issued to a client: which apps it signed in with, for which platform,
+    /// when first and when last. The relay writes it on every token it issues, so a hosted
+    /// chat's mail can be traced from its inbox (`inboxes.client`) to an app.
+    pub fn record_sign_in(
+        &self,
+        client: &str,
+        apps: &str,
+        platform: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO sign_ins(client, apps, platform, signed_in_at, last_token_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(client) DO UPDATE SET
+                    apps = excluded.apps,
+                    platform = excluded.platform,
+                    last_token_at = excluded.last_token_at",
+                params![client, apps, platform, now],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("store error: {e}"))
+    }
+
+    /// Notes the client behind a call on the inbox it used, when that inbox belongs to the
+    /// caller's platform (a refused caller changes nothing).
+    pub fn note_inbox_client(&self, chat: &str, via: &str, client: &str) {
+        let _ = self.conn.execute(
+            "UPDATE inboxes SET client = ?3 WHERE name = ?1 AND via = ?2",
+            params![chat, via, client],
+        );
+    }
+
+    /// Ends what clients of apps no longer listed left behind: their sign-in records and the
+    /// mail they queued for the Mac, which would otherwise reach it unheld on the next link.
+    /// `listed` says whether one app label (`claude.ai` or a Gemini app ID) is still accepted;
+    /// a record counts only while every app it names is. Mail queued before 2026-12-08 names no
+    /// app and stays. Returns (queued items dropped, sign-in records dropped).
+    pub fn end_unlisted(&self, listed: &dyn Fn(&str) -> bool) -> Result<(usize, usize), String> {
+        let all_listed = |apps: &str| !apps.is_empty() && apps.split(',').all(listed);
+        let ended = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows
+                .flatten()
+                .filter(|(_, apps): &(String, String)| !all_listed(apps))
+                .collect())
+        };
+        let store_error = |e: rusqlite::Error| format!("store error: {e}");
+        let sign_ins = ended("SELECT client, apps FROM sign_ins").map_err(store_error)?;
+        let pending =
+            ended("SELECT id, apps FROM pending_for_mac WHERE apps != ''").map_err(store_error)?;
+        let tx = self.conn.unchecked_transaction().map_err(store_error)?;
+        for (client, _) in &sign_ins {
+            tx.execute("DELETE FROM sign_ins WHERE client = ?1", params![client])
+                .map_err(store_error)?;
+        }
+        for (id, _) in &pending {
+            tx.execute("DELETE FROM pending_for_mac WHERE id = ?1", params![id])
+                .map_err(store_error)?;
+        }
+        tx.commit().map_err(store_error)?;
+        Ok((pending.len(), sign_ins.len()))
+    }
+
+    /// The sign-in records and which client last used each hosted inbox, one line each, for
+    /// `agents-relay sign-ins` (RUNBOOK section 4).
+    pub fn sign_in_report(&self) -> Result<Vec<String>, String> {
+        let store_error = |e: rusqlite::Error| format!("store error: {e}");
+        let mut lines = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT client, apps, platform, signed_in_at, last_token_at
+                 FROM sign_ins ORDER BY last_token_at DESC",
+            )
+            .map_err(store_error)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "sign-in client={} apps={} platform={} first={} last={}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    Self::fmt_ts(r.get(3)?),
+                    Self::fmt_ts(r.get(4)?),
+                ))
+            })
+            .map_err(store_error)?;
+        lines.extend(rows.flatten());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT name, via, client, last_call_at FROM inboxes
+                 WHERE client != '' ORDER BY last_call_at DESC",
+            )
+            .map_err(store_error)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "inbox cloud-{} via={} client={} last={}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    Self::fmt_ts(r.get(3)?),
+                ))
+            })
+            .map_err(store_error)?;
+        lines.extend(rows.flatten());
+        Ok(lines)
     }
 
     pub fn remove_pending(&self, id: Uuid) {
@@ -940,6 +1088,8 @@ impl Store {
             wake_cold: false,
             in_reply_to: row.5,
             released: Some(RELEASED_NOTE.into()),
+            client: String::new(),
+            apps: String::new(),
         })
     }
 
@@ -1502,6 +1652,21 @@ impl Store {
 }
 
 /// Delete an inbox with its messages, read or not.
+/// Adds a text column (empty by default) to a table created before the column existed.
+fn add_text_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    if !present {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+        ))?;
+    }
+    Ok(())
+}
+
 fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM messages WHERE to_chat = ?1", params![name])?;
     tx.execute("DELETE FROM inboxes WHERE name = ?1", params![name])?;
@@ -1808,6 +1973,8 @@ mod tests {
                     wake_cold: false,
                     in_reply_to: Some("0123456789abcdef0123456789abcdef".into()),
                     released: None,
+                    client: String::new(),
+                    apps: String::new(),
                 },
                 t0,
             )
@@ -2040,5 +2207,125 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM outbound_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn sign_in_records_inbox_clients_and_end_unlisted_cleanup() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_796_700_000;
+        let t1 = t0 + 120;
+        let kept_app = "user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+        let dropped_app = "user_bound_custom-mcp-0123456789abcdef01234567";
+
+        store
+            .record_sign_in("c-kept", kept_app, "gemini-web", t0)
+            .unwrap();
+        store
+            .record_sign_in("c-kept", kept_app, "gemini-web", t1)
+            .unwrap();
+        store
+            .record_sign_in("c-dropped", dropped_app, "gemini-web", t0)
+            .unwrap();
+        store
+            .record_sign_in(
+                "c-mixed",
+                &format!("claude.ai,{dropped_app}"),
+                "unknown",
+                t0,
+            )
+            .unwrap();
+        store
+            .record_sign_in("c-claude", "claude.ai", "claude.ai", t0)
+            .unwrap();
+
+        store
+            .touch_inbox("neon-1", Platform::GeminiWeb, t0)
+            .unwrap();
+        store.note_inbox_client("neon-1", "claude.ai", "wrong-via");
+        store.note_inbox_client("neon-1", "gemini-web", "c-kept");
+
+        let report = store.sign_in_report().unwrap();
+        let kept_line = report
+            .iter()
+            .find(|line| line.contains("client=c-kept") && line.starts_with("sign-in "))
+            .expect("sign-in line for c-kept");
+        assert!(
+            kept_line.contains(&format!("first={}", Store::fmt_ts(t0)))
+                && kept_line.contains(&format!("last={}", Store::fmt_ts(t1))),
+            "refresh must keep signed_in_at and advance last_token_at: {kept_line}"
+        );
+        assert!(
+            report
+                .iter()
+                .any(|line| line.starts_with("inbox cloud-neon-1 via=gemini-web client=c-kept ")),
+            "inbox client must ignore mismatched via and record matching via: {report:?}"
+        );
+
+        for (chat, via, client, apps) in [
+            ("kept", "gemini-web", "c-kept", kept_app),
+            ("dropped", "gemini-web", "c-dropped", dropped_app),
+            (
+                "mixed",
+                "unknown",
+                "c-mixed",
+                &format!("claude.ai,{dropped_app}"),
+            ),
+            ("claude-q", "claude.ai", "c-claude", "claude.ai"),
+            ("legacy", "gemini-web", "", ""),
+        ] {
+            let id = Uuid::new_v4();
+            store
+                .enqueue_pending(
+                    &PendingMacItem {
+                        id,
+                        chat: chat.into(),
+                        via: via.into(),
+                        op_kind: "send".into(),
+                        target: "@onboarding".into(),
+                        text: format!("msg {chat}"),
+                        key: id,
+                        thread: Uuid::new_v4().hyphenated().to_string(),
+                        hop: 0,
+                        request_reply: false,
+                        request_id: None,
+                        urgent: false,
+                        wake_cold: false,
+                        in_reply_to: None,
+                        released: None,
+                        client: client.into(),
+                        apps: apps.into(),
+                    },
+                    t0,
+                )
+                .unwrap();
+        }
+
+        let (dropped_pending, dropped_sign_ins) = store
+            .end_unlisted(&|app| app == "claude.ai" || app == kept_app)
+            .unwrap();
+        assert_eq!((dropped_pending, dropped_sign_ins), (2, 2));
+
+        let remaining: Vec<String> = store
+            .list_pending()
+            .into_iter()
+            .map(|item| item.chat)
+            .collect();
+        assert_eq!(remaining, vec!["kept", "claude-q", "legacy"]);
+
+        let after_report = store.sign_in_report().unwrap();
+        assert!(
+            !after_report
+                .iter()
+                .any(|line| line.contains("c-dropped") || line.contains("c-mixed")),
+            "{after_report:?}"
+        );
+
+        assert_eq!(store.delete_pending_via("gemini-web").unwrap(), 2);
+        let remaining: Vec<String> = store
+            .list_pending()
+            .into_iter()
+            .map(|item| item.chat)
+            .collect();
+        assert_eq!(remaining, vec!["claude-q"]);
     }
 }

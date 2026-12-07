@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     broker::Broker,
-    oauth::{Platform, VerifiedAccess},
+    oauth::{ClientTag, Platform, VerifiedAccess},
     protocol::{Operation, Read},
 };
 
@@ -49,7 +49,11 @@ impl AgentTools {
         }
     }
 
-    async fn invoke(&self, request: CallToolRequestParams, via: Platform) -> Result<Value, String> {
+    async fn invoke(
+        &self,
+        request: CallToolRequestParams,
+        caller: VerifiedAccess,
+    ) -> Result<Value, String> {
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "checklist_show" => {
@@ -74,19 +78,26 @@ impl AgentTools {
                 // Never trust caller-supplied provenance or hop fields (section 2.5 / A7).
                 operation.clear_caller_provenance();
                 operation.validate()?;
-                self.broker.call_as(via, operation).await
+                self.broker
+                    .call_from(caller.via, caller.client, operation)
+                    .await
             }
             _ => Err("unknown tool".into()),
         }
     }
 }
 
-fn caller_platform(context: &RequestContext<RoleServer>) -> Platform {
+/// The caller `authorize_mcp` verified: its platform and signed-in client.
+fn caller(context: &RequestContext<RoleServer>) -> VerifiedAccess {
     context
         .extensions
         .get::<Parts>()
         .and_then(|parts| parts.extensions.get::<VerifiedAccess>())
-        .map_or(Platform::Unknown, |access| access.via)
+        .cloned()
+        .unwrap_or(VerifiedAccess {
+            via: Platform::Unknown,
+            client: ClientTag::default(),
+        })
 }
 
 /// What Gemini web shows for the app and matches a new chat's request against (2026-12-05).
@@ -165,8 +176,7 @@ impl ServerHandler for AgentTools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let via = caller_platform(&context);
-        Ok(match self.invoke(request, via).await {
+        Ok(match self.invoke(request, caller(&context)).await {
             Ok(data) => CallToolResult::success(vec![ContentBlock::text(data.to_string())]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
         }

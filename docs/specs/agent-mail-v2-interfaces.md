@@ -146,18 +146,18 @@ Sender-decision / dead-letter record (delivered to sender's inbox, **never** upd
 
 ### 1.4 `via` platform values and OAuth callback mapping
 
-Callback constants in `agents-relay/src/oauth.rs` (`CALLBACKS`; since 2026-12-05 two entries):
+Allow-lists in `agents-relay/src/oauth.rs` (`CALLBACKS` and `GEMINI_APP_IDS`, updated 2026-12-08):
 
-| `redirect_uri` | `via` value | Known platform (steps 1-4) | Known platform (step 5 / A18) |
+| `redirect_uri` | `via` value | Known platform (steps 1-4) | Known platform (step 5 / A18 + 2026-12-08 allow-list) |
 | --- | --- | --- | --- |
-| `https://claude.ai/api/mcp/auth_callback` | `claude.ai` | Yes | Yes |
-| `https://antigravity.google/oauth-callback` | `antigravity` | Yes | **Removed** 2026-12-05 (`bf5fd53`): registration and authorize refuse it; a token naming `antigravity` no longer parses, and a token of a client that registered this callback fails `client_still_allowed`, so both are refused, not `held` |
-| `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb` | `gemini-web` | Yes | Yes |
+| `https://claude.ai/api/mcp/auth_callback` | `claude.ai` | Yes | Yes (`CALLBACKS`) |
+| `https://antigravity.google/oauth-callback` | `antigravity` | Yes | **Removed** 2026-12-05 (`bf5fd53`): registration and authorize refuse it; a token naming `antigravity` no longer parses, and a token of a client that registered this callback fails `client_allowed`, so both are refused, not `held` |
+| `https://{oauth-redirect,oauth-redirect-sandbox,oauth-redirect-test}.googleusercontent.com/{r,a}/<id>` for `<id>` in `GEMINI_APP_IDS` (`user_bound_custom-mcp-e09b03435093e9b77f05e4cb`) | `gemini-web` | Yes | Yes: registration accepts all 6 addresses on Google's three hosts; `/authorize` issues codes only on `oauth-redirect.googleusercontent.com`; any unlisted Gemini app ID is refused |
 | Legacy token with ambiguous multi-platform client or unmapped callback | `unknown` | No (`held`) | No (`held`) |
 
 Rules:
-- `Auth::verify_access` returns `Option<VerifiedAccess>` carrying `via: Platform` (`claude.ai | gemini-web | unknown`; `antigravity` until 2026-12-05) instead of `bool`.
-- A token counts only while every callback its client registered is still in `CALLBACKS` (`client_still_allowed`, since 2026-12-05).
+- `Auth::verify_access` (invoked in the `authorize_mcp` layer, never in handlers) returns `Option<VerifiedAccess>` carrying `via: Platform` (`claude.ai | gemini-web | unknown`; `antigravity` until 2026-12-05) and `client: ClientTag` (client UUID and comma-separated app labels).
+- One rule (`client_allowed`) governs registration, `/authorize`, `/token` (authorization code and refresh grants) and `/mcp`: a client counts only while every redirect URI it registered is still accepted by `CALLBACKS` or `GEMINI_APP_IDS`. Removing an app or callback and deploying also drops its stored sign-in records (`sign_ins`) and queued mail (`pending_for_mac`) at start-up (`Store::end_unlisted`) before any Mac link connects.
 - Pre-change tokens lacking a `via` claim inherit `via` from their signed `Client` registration's callback list when all callbacks map to the same platform; otherwise `unknown`.
 - No HMAC signature on top of `via` (Q1 settled; TLS + `LINK_TOKEN` protects the link).
 - Chat-name binding: the first non-`unknown` platform that uses hosted name `X` owns `X` for the 7-day lifetime of inbox `cloud-X` (refreshed on each call from that platform). A call for `X` from a different platform (including `unknown` calling an already-bound `X`) is rejected with HTTP/MCP error:

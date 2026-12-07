@@ -12,7 +12,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    oauth::Platform,
+    oauth::{ClientTag, Platform},
     protocol::{
         Checklist, FromMac, HOP_LIMIT_ERROR, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
         Operation, Outcome, RETRY_INTERVAL_SECS, Read, StoppedAction, ToMac,
@@ -35,6 +35,9 @@ const SETTLED_LIFETIME: Duration = Duration::from_secs(10);
 const SETTLE_MARGIN: Duration = Duration::from_secs(1);
 const MAX_CALLS: usize = 16;
 const MAX_CODES: usize = 32;
+/// Passphrase attempts per rolling minute, from everyone together: the budget is global, so
+/// anyone can spend it (RUNBOOK section 3). The passphrase page says when it is spent.
+pub const LOGIN_ATTEMPTS_PER_MINUTE: usize = 12;
 
 type Reply<T> = oneshot::Sender<T>;
 type ToolResult = Result<Value, String>;
@@ -59,13 +62,21 @@ enum Event {
         id: Uuid,
         deadline: Instant,
         via: Platform,
-        operation: Operation,
+        client: ClientTag,
+        operation: Box<Operation>,
         reply: Reply<ToolResult>,
     },
     WaitStart {
         chat: String,
         via: Platform,
+        client: ClientTag,
         reply: Reply<WaitCheck>,
+    },
+    SignIn {
+        client: Uuid,
+        apps: String,
+        platform: Platform,
+        reply: Reply<bool>,
     },
     PopHosted {
         chat: String,
@@ -161,12 +172,25 @@ impl Broker {
         self.call_as(Platform::Unknown, operation).await
     }
 
+    #[cfg(test)]
     pub async fn call_as(&self, via: Platform, operation: Operation) -> ToolResult {
+        self.call_from(via, ClientTag::default(), operation).await
+    }
+
+    /// A hosted call from a signed-in client: `via` from its token, `client` for the record of
+    /// which client used which inbox and queued which mail.
+    pub async fn call_from(
+        &self,
+        via: Platform,
+        client: ClientTag,
+        operation: Operation,
+    ) -> ToolResult {
         if let Operation::MailWait { ref chat, seconds } = operation {
             let check = self
                 .ask(|reply| Event::WaitStart {
                     chat: chat.clone(),
                     via,
+                    client: client.clone(),
                     reply,
                 })
                 .await
@@ -204,7 +228,8 @@ impl Broker {
                 id,
                 deadline,
                 via,
-                operation,
+                client,
+                operation: Box::new(operation),
                 reply,
             }),
         )
@@ -224,6 +249,18 @@ impl Broker {
                 }
             }
         }
+    }
+
+    /// Stores the sign-in record of a token the relay issued (`Store::record_sign_in`).
+    pub async fn record_sign_in(&self, client: Uuid, apps: String, platform: Platform) -> bool {
+        self.ask(|reply| Event::SignIn {
+            client,
+            apps,
+            platform,
+            reply,
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn allow_login_attempt(&self) -> bool {
@@ -362,8 +399,29 @@ impl State {
             Event::Read(read, reply) => {
                 let _ = reply.send(self.read(read, now_ts));
             }
-            Event::WaitStart { chat, via, reply } => {
-                let _ = reply.send(self.handle_wait_start(&chat, via, now_ts));
+            Event::WaitStart {
+                chat,
+                via,
+                client,
+                reply,
+            } => {
+                let check = self.handle_wait_start(&chat, via, now_ts);
+                self.note_client(&chat, via, &client);
+                let _ = reply.send(check);
+            }
+            Event::SignIn {
+                client,
+                apps,
+                platform,
+                reply,
+            } => {
+                let recorded = self.store.record_sign_in(
+                    &client.to_string(),
+                    &apps,
+                    platform.as_str(),
+                    now_ts,
+                );
+                let _ = reply.send(recorded.is_ok());
             }
             Event::PopHosted { chat, reply } => {
                 let _ = reply.send(self.store.pop_messages(&chat, now_ts));
@@ -372,12 +430,15 @@ impl State {
                 id,
                 deadline,
                 via,
+                client,
                 operation,
                 reply,
             } => {
                 self.prune_calls(now_inst, now_ts);
                 if deadline > now_inst && !reply.is_closed() {
-                    self.handle_call(id, deadline, via, operation, reply, now_ts);
+                    let chat = operation.chat().to_owned();
+                    self.handle_call(id, deadline, via, &client, *operation, reply, now_ts);
+                    self.note_client(&chat, via, &client);
                 }
             }
             Event::Cancel(id, reply) => {
@@ -407,7 +468,7 @@ impl State {
             Event::LoginAttempt(reply) => {
                 self.login_attempts
                     .retain(|previous| now_inst - *previous < Duration::from_secs(60));
-                let allowed = self.login_attempts.len() < 12;
+                let allowed = self.login_attempts.len() < LOGIN_ATTEMPTS_PER_MINUTE;
                 if allowed {
                     self.login_attempts.push(now_inst);
                 }
@@ -688,11 +749,22 @@ impl State {
         WaitCheck::Wait(rx)
     }
 
+    /// Notes on a hosted inbox which signed-in client used it last, so a suspicious mail from
+    /// `@cloud-<chat>` can be traced to a client and its sign-in record.
+    fn note_client(&self, chat: &str, via: Platform, client: &ClientTag) {
+        if let (Some(id), true) = (client.id, via.is_known()) {
+            self.store
+                .note_inbox_client(chat, via.as_str(), &id.to_string());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_call(
         &mut self,
         id: Uuid,
         deadline: Instant,
         via: Platform,
+        client: &ClientTag,
         operation: Operation,
         reply: Reply<ToolResult>,
         now_ts: i64,
@@ -737,6 +809,7 @@ impl State {
                     id,
                     deadline,
                     via,
+                    client,
                     chat,
                     to,
                     text,
@@ -755,7 +828,9 @@ impl State {
                 key,
                 ..
             } => {
-                self.handle_mail_reply(id, deadline, via, chat, reply_id, text, key, reply, now_ts);
+                self.handle_mail_reply(
+                    id, deadline, via, client, chat, reply_id, text, key, reply, now_ts,
+                );
             }
         }
     }
@@ -766,6 +841,7 @@ impl State {
         call_id: Uuid,
         deadline: Instant,
         via: Platform,
+        client: &ClientTag,
         chat: String,
         to: String,
         text: String,
@@ -993,6 +1069,8 @@ impl State {
             wake_cold,
             in_reply_to: None,
             released: None,
+            client: client.label(),
+            apps: client.apps.clone(),
         };
 
         if self.connection.is_none() {
@@ -1042,6 +1120,7 @@ impl State {
         call_id: Uuid,
         deadline: Instant,
         via: Platform,
+        client: &ClientTag,
         chat: String,
         reply_id: String,
         text: String,
@@ -1223,6 +1302,8 @@ impl State {
             wake_cold: false,
             in_reply_to: Some(reply_id.clone()),
             released: None,
+            client: client.label(),
+            apps: client.apps.clone(),
         };
 
         if self.connection.is_none() {
@@ -1873,6 +1954,8 @@ mod tests {
             wake_cold: false,
             in_reply_to: None,
             released: None,
+            client: String::new(),
+            apps: String::new(),
         };
         let (reply, answer) = oneshot::channel();
         state.calls.insert(
@@ -1971,6 +2054,7 @@ mod tests {
             call,
             deadline,
             Platform::ClaudeAi,
+            &ClientTag::default(),
             "alpha".into(),
             "@onboarding".into(),
             "late in the queue".into(),
@@ -2015,6 +2099,7 @@ mod tests {
             Uuid::new_v4(),
             Instant::now() + CALL_TIMEOUT,
             Platform::ClaudeAi,
+            &ClientTag::default(),
             "alpha".into(),
             "@cloud-beta".into(),
             "reuses an id".into(),
@@ -2043,6 +2128,7 @@ mod tests {
                 Uuid::new_v4(),
                 Instant::now() + CALL_TIMEOUT,
                 Platform::ClaudeAi,
+                &ClientTag::default(),
                 chat.into(),
                 to.into(),
                 "question".into(),
@@ -2061,6 +2147,7 @@ mod tests {
                 Uuid::new_v4(),
                 Instant::now() + CALL_TIMEOUT,
                 Platform::ClaudeAi,
+                &ClientTag::default(),
                 "replier".into(),
                 request.into(),
                 "answer".into(),
@@ -2358,6 +2445,8 @@ mod tests {
             wake_cold: false,
             in_reply_to: None,
             released: None,
+            client: String::new(),
+            apps: String::new(),
         };
         let Operation::MailSend { request_id, .. } = pending_to_operation(&item) else {
             panic!("a send");

@@ -3,7 +3,11 @@ WORKDIR /relay
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY schema ./schema
-RUN cargo build --locked --release --bin agents-relay
+# deployment/build holds the commit the upload was made from, written by the deploy command
+# (RUNBOOK section 2, step 4); /health answers it, or "unknown" when the file is missing.
+COPY deployment ./deployment
+RUN RELAY_BUILD="$(cat deployment/build 2>/dev/null || echo unknown)" \
+    cargo build --locked --release --bin agents-relay
 
 FROM debian:bookworm-slim
 COPY --from=build /relay/target/release/agents-relay /usr/local/bin/agents-relay

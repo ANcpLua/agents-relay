@@ -30,7 +30,7 @@ change requested by a hosted chat follows the hosted-chat rule below, like any o
 ## Quick checks
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' https://agents.otel.cc/health    # 200 = relay up
+curl -sS -w '\n%{http_code}\n' https://agents.otel.cc/health   # build sha + 200 = relay up
 cd ~/RiderProjects/agents-relay
 railway deployment list | head -4                      # SUCCESS, REMOVING, FAILED
 railway logs --lines 50                                # process output, "agents-relay stopping"
@@ -89,7 +89,14 @@ The relay has no live link from Vitals.
    ```
 4. Fix forward when the cause is clear: change, `cargo test --locked`,
    `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push,
-   `railway up --ci`, then the quick checks, then the deployed commit into step 3.
+   then stamp `deployment/build` and deploy from the clean checkout:
+   ```sh
+   git describe --always --dirty --abbrev=7 --exclude='*' > deployment/build
+   railway up --ci -m "$(cat deployment/build)"
+   rm -f deployment/build
+   ```
+   Then run the quick checks (verify `/health` returns the new build), and write the deployed
+   commit into step 3.
 5. Railway itself down or the account stopped (plan, limit, billing): waits for Alexander.
    Money stays with Alexander.
 
@@ -97,16 +104,25 @@ The relay has no live link from Vitals.
 
 claude.ai chats, cloud agents or Claude Code report that **Mac agents** needs sign-in.
 Cause: `SIGNING_KEY` was rotated, the connector went unused for 90 days, the client's
-callback left `CALLBACKS` in `src/oauth.rs`, or its Gemini app ID was added to
-`REFUSED_GEMINI_APP_IDS`: since `bf5fd53` (2026-12-05) a token counts only
-while every callback its client registered is still allowed, so removing a callback or refusing
-one Gemini app ID signs that client out with the deploy without affecting other connectors. Local
-agents are unaffected; they use agent-mail and Vitals directly.
+callback left `CALLBACKS` in `src/oauth.rs`, or its Gemini app ID left `GEMINI_APP_IDS`:
+since `bf5fd53` (2026-12-05) a token counts only while every redirect URI its client
+registered is still accepted (`client_allowed`), so removing a callback from `CALLBACKS`
+or an app ID from `GEMINI_APP_IDS` ends that client's tokens, pending codes, stored sign-in
+records and queued mail for the Mac on the next deploy without affecting other connectors.
+Local agents are unaffected; they use agent-mail and Vitals directly.
 
-Only Alexander signs in: Settings → Connectors → **Mac agents** → Connect. The page must
-name `https://claude.ai`. The passphrase comes from Vitals: **Hosted agents → Copy relay
+Only Alexander signs in: Settings → Connectors → **Mac agents** → Connect. The passphrase
+page names the connecting app (either `claude.ai's connector` or `Gemini custom app <id>`)
+and the exact return address, and warns to type the passphrase only if you started the
+connection yourself. The passphrase comes from Vitals: **Hosted agents → Copy relay
 passphrase**. In Claude Code's `/mcp`, press Enter after the browser says the connector was
 connected. No agent enters the passphrase anywhere.
+
+**Passphrase attempt budget (12 per minute, global):** the relay allows 12 `POST /authorize`
+passphrase checks per rolling minute across all sources together (not per-source; an outside
+caller can spend the budget). Once spent, the relay answers `429` with `Retry-After: 60` and
+its own "Too many passphrase attempts" page without checking the passphrase, so wait a minute
+and retry rather than assuming the passphrase is wrong.
 
 ## 4. Suspected compromise
 
@@ -117,13 +133,20 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `defaults write dev.ancplua.vitals HostedAgentsEnabled -bool false`, then
    `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops its mirrors,
    and every tool answers "the Mac is offline". Turning it on again waits for Alexander.
-2. **End every connector sign-in:** rotate `SIGNING_KEY`:
-   `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | railway variable set SIGNING_KEY --stdin`.
-   Railway redeploys; clients and tokens from before now get `invalid_client`.
-   To end one Gemini web custom app's sign-ins without touching `claude.ai` or other Gemini apps,
-   add its `user_bound_custom-mcp-…` ID to `REFUSED_GEMINI_APP_IDS` in `src/oauth.rs` and deploy
-   (section 2, step 4); to end `claude.ai`, remove its address from `CALLBACKS` and deploy. The
-   other connectors stay signed in.
+2. **Inspect sign-ins and end the compromised connector:**
+   To see which apps signed in and which client last used each hosted inbox:
+   `railway ssh -- /usr/local/bin/agents-relay sign-ins`.
+   - To end **every** connector sign-in, rotate `SIGNING_KEY`:
+     `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | railway variable set SIGNING_KEY --stdin`.
+     Railway redeploys; clients and tokens from before now get `invalid_client`.
+   - To end **one** Gemini web custom app without touching `claude.ai` or other listed Gemini
+     apps, remove its `user_bound_custom-mcp-…` ID from `GEMINI_APP_IDS` in `src/oauth.rs` and
+     deploy (section 2, step 4); to end `claude.ai`, remove its address from `CALLBACKS` and
+     deploy. At start-up, before accepting a link, the relay drops the removed app's stored
+     sign-in records and any mail its clients queued for the Mac (`end_unlisted`).
+   - To clear queued mail for a whole platform immediately while the Mac link is off (including
+     legacy items queued before 2026-12-08 that carry no app label):
+     `railway ssh -- /usr/local/bin/agents-relay drop-pending <claude.ai|gemini-web|unknown>`.
 3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
    variable from stdin and its file in the key registry, then restart Vitals for the link
    token. Alexander reads a new passphrase with Copy relay passphrase.

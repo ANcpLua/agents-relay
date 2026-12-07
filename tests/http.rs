@@ -43,6 +43,36 @@ impl Relay {
         Self::listen(TcpListener::bind("127.0.0.1:0").await.unwrap())
     }
 
+    async fn start_with_db(db_path: &std::path::Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopping) = watch::channel(false);
+        let app = agents_relay::app_with_options(
+            &base,
+            OWNER,
+            LINK,
+            KEY,
+            stopping,
+            agents_relay::RelayOptions {
+                db_path: Some(db_path),
+                require_key: false,
+            },
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Self {
+            base,
+            client,
+            server,
+            stop,
+        }
+    }
+
     fn listen(listener: TcpListener) -> Self {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopping) = watch::channel(false);
@@ -354,6 +384,8 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
         StatusCode::CREATED
     );
     for other in [
+        // A stranger's Gemini app: same host and path, an ID that isn't on the allow-list.
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567",
         "https://oauth-redirect.googleusercontent.com/r/",
         "https://oauth-redirect.googleusercontent.com/r/not-user-bound-0000",
         "https://oauth-redirect.googleusercontent.com.example/r/user_bound_custom-mcp-abc123",
@@ -1102,114 +1134,136 @@ async fn authorize_csp_and_mcp_and_link_origin_guards() {
     assert_eq!(link_resp.status(), StatusCode::FORBIDDEN);
 }
 
-#[tokio::test]
-async fn gemini_web_dcr_six_redirects_csp_via_and_nine_uri_cap() {
-    let relay = Relay::start().await;
-    let six_redirects = [
-        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-        "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-        "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-        "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-        "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-        "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
-    ];
-    let reg = relay
+const GEMINI_APP: &str = "user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+const STRANGER_APP: &str = "user_bound_custom-mcp-0123456789abcdef01234567";
+
+/// The six addresses in the order Gemini sent them on 2026-12-08 (relay log, 00:08 CET).
+fn gemini_six(app: &str) -> Vec<String> {
+    [
+        ("oauth-redirect-sandbox", "r"),
+        ("oauth-redirect-test", "r"),
+        ("oauth-redirect", "r"),
+        ("oauth-redirect-sandbox", "a"),
+        ("oauth-redirect-test", "a"),
+        ("oauth-redirect", "a"),
+    ]
+    .iter()
+    .map(|(host, path)| format!("https://{host}.googleusercontent.com/{path}/{app}"))
+    .collect()
+}
+
+async fn register_all(relay: &Relay, uris: &[String], method: &str) -> Response {
+    relay
         .client
         .post(format!("{}/register", relay.base))
         .json(&json!({
-            "redirect_uris": six_redirects,
-            "token_endpoint_auth_method": "client_secret_basic",
+            "redirect_uris": uris,
+            "token_endpoint_auth_method": method,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "client_name": "Gemini Web Custom App",
         }))
         .send()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+fn authorize_at(relay: &Relay, client_id: &str, redirect_uri: &str) -> Url {
+    let mut url = Url::parse(&format!("{}/authorize", relay.base)).unwrap();
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("state", "<b>dcr-state</b>")
+        .append_pair("resource", &relay.resource())
+        .append_pair("code_challenge_method", "S256")
+        .append_pair(
+            "code_challenge",
+            &URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER)),
+        );
+    url
+}
+
+#[tokio::test]
+async fn gemini_web_registers_six_addresses_and_gets_codes_on_the_production_host_only() {
+    let relay = Relay::start().await;
+    let six = gemini_six(GEMINI_APP);
+    let reg = register_all(&relay, &six, "client_secret_post").await;
     assert_eq!(reg.status(), StatusCode::CREATED);
     let client: Value = reg.json().await.unwrap();
     let client_id = client["client_id"].as_str().unwrap();
     let client_secret = client["client_secret"].as_str().unwrap();
 
-    // Nine valid Google addresses exceed the 8-URI registration limit.
-    let nine_redirects: Vec<String> = (0..9)
-        .map(|i| {
-            format!("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-id{i:02}")
-        })
-        .collect();
-    let too_many = relay
-        .client
-        .post(format!("{}/register", relay.base))
-        .json(&json!({
-            "redirect_uris": nine_redirects,
-            "token_endpoint_auth_method": "client_secret_basic",
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-        }))
-        .send()
-        .await
-        .unwrap();
+    // Nine valid addresses exceed the 8-address registration limit.
+    let nine: Vec<String> = six.iter().chain(six.iter().take(3)).cloned().collect();
+    let too_many = register_all(&relay, &nine, "client_secret_basic").await;
     assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         too_many.json::<Value>().await.unwrap()["error"],
         "invalid_redirect_uri"
     );
 
-    // Authorize page for production, sandbox and test hosts returns 200 and includes Google onward CSP.
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
-    let auth_url_for = |redirect_uri: &str| {
-        let mut url = Url::parse(&format!("{}/authorize", relay.base)).unwrap();
-        url.query_pairs_mut()
-            .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("response_type", "code")
-            .append_pair("state", "dcr-state")
-            .append_pair("resource", &relay.resource())
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("code_challenge", &challenge);
-        url
-    };
-    for (redirect_uri, expected_origin) in [
-        (
-            six_redirects[0],
-            "https://oauth-redirect.googleusercontent.com",
-        ),
-        (
-            six_redirects[2],
-            "https://oauth-redirect-sandbox.googleusercontent.com",
-        ),
-        (
-            six_redirects[4],
-            "https://oauth-redirect-test.googleusercontent.com",
-        ),
-    ] {
+    // Production /r/ and /a/ get the passphrase page; the sandbox and test hosts get no code and
+    // no redirect at all (review of 26b7b2a, finding 4).
+    for redirect_uri in &six {
         let page = relay
             .client
-            .get(auth_url_for(redirect_uri))
+            .get(authorize_at(&relay, client_id, redirect_uri))
             .send()
             .await
             .unwrap();
-        assert_eq!(page.status(), StatusCode::OK, "{redirect_uri}");
-        let csp = page.headers()["content-security-policy"].to_str().unwrap();
-        assert!(
-            csp.contains(&format!(
-                "form-action 'self' {expected_origin} https://gemini.google.com https://accounts.google.com;"
-            )),
-            "{csp}"
-        );
+        if redirect_uri.starts_with("https://oauth-redirect.googleusercontent.com/") {
+            assert_eq!(page.status(), StatusCode::OK, "{redirect_uri}");
+            let csp = page.headers()["content-security-policy"].to_str().unwrap();
+            assert!(
+                csp.contains("form-action 'self' https://oauth-redirect.googleusercontent.com https://gemini.google.com https://accounts.google.com;"),
+                "{csp}"
+            );
+            let body = page.text().await.unwrap();
+            assert!(
+                body.contains(&format!("Gemini custom app <code>{GEMINI_APP}</code>")),
+                "{body}"
+            );
+            assert!(
+                body.contains(&format!("<code>{redirect_uri}</code>")),
+                "{body}"
+            );
+            assert!(body.contains("Type the passphrase only if you started this connection yourself, just now, in Gemini."), "{body}");
+            assert!(!body.contains("dcr-state"), "{body}");
+        } else {
+            assert_eq!(page.status(), StatusCode::BAD_REQUEST, "{redirect_uri}");
+            assert!(page.headers().get("location").is_none(), "{redirect_uri}");
+            assert_eq!(
+                page.json::<Value>().await.unwrap()["error"],
+                "invalid_redirect_uri"
+            );
+            let approve = relay
+                .approve(&authorize_at(&relay, client_id, redirect_uri), OWNER)
+                .await;
+            assert_eq!(approve.status(), StatusCode::BAD_REQUEST, "{redirect_uri}");
+            assert!(
+                approve.headers().get("location").is_none(),
+                "{redirect_uri}"
+            );
+        }
     }
 
-    // Complete authorization_code exchange on production /r/ and prove token carries via=gemini-web.
-    let prod_auth_url = auth_url_for(six_redirects[0]);
-    let code = query(&relay.approve(&prod_auth_url, OWNER).await, "code");
+    // A code on production /r/, exchanged with the secret in the body as Gemini registered.
+    let code = query(
+        &relay
+            .approve(&authorize_at(&relay, client_id, &six[2]), OWNER)
+            .await,
+        "code",
+    );
     let token_resp = relay
         .client
         .post(format!("{}/token", relay.base))
-        .basic_auth(client_id, Some(client_secret))
         .form(&[
             ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
             ("code", code.as_str()),
-            ("redirect_uri", six_redirects[0]),
+            ("redirect_uri", six[2].as_str()),
             ("code_verifier", VERIFIER),
             ("resource", relay.resource().as_str()),
         ])
@@ -1220,7 +1274,7 @@ async fn gemini_web_dcr_six_redirects_csp_via_and_nine_uri_cap() {
     let tokens: Value = token_resp.json().await.unwrap();
     let access = tokens["access_token"].as_str().unwrap();
 
-    // Send a hosted-to-hosted message using the minted token and confirm mail_roster reports via=gemini-web.
+    // The token's mail carries via=gemini-web.
     let send_res = payload(
         relay
             .tool(
@@ -1242,4 +1296,270 @@ async fn gemini_web_dcr_six_redirects_csp_via_and_nine_uri_cap() {
             .await,
     );
     assert_eq!(inbox[0]["via"], "gemini-web");
+}
+
+/// A stranger's Gemini app (another ID, any Google account) is refused before the passphrase
+/// page: at registration, and at /authorize with an address its client didn't register.
+#[tokio::test]
+async fn a_strangers_gemini_app_never_reaches_the_passphrase_page() {
+    let relay = Relay::start().await;
+    for uris in [
+        gemini_six(STRANGER_APP),
+        vec![format!(
+            "https://oauth-redirect.googleusercontent.com/r/{STRANGER_APP}"
+        )],
+        // One foreign address next to Alexander's refuses the whole registration.
+        [
+            gemini_six(GEMINI_APP),
+            vec![format!(
+                "https://oauth-redirect.googleusercontent.com/a/{STRANGER_APP}"
+            )],
+        ]
+        .concat(),
+    ] {
+        let refused = register_all(&relay, &uris, "none").await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{uris:?}");
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"],
+            "invalid_redirect_uri"
+        );
+    }
+    let own: Value = register_all(&relay, &gemini_six(GEMINI_APP), "none")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let foreign = format!("https://oauth-redirect.googleusercontent.com/r/{STRANGER_APP}");
+    let page = relay
+        .client
+        .get(authorize_at(
+            &relay,
+            own["client_id"].as_str().unwrap(),
+            &foreign,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+    assert!(page.headers().get("location").is_none());
+}
+
+/// Twelve wrong passphrases a minute from anyone spend the budget; the owner then gets a page
+/// that says so, with the form, instead of access_denied (review of 26b7b2a, finding 3).
+#[tokio::test]
+async fn a_spent_attempt_budget_has_its_own_page() {
+    let relay = Relay::start().await;
+    let stranger: Value = relay.register(CALLBACK, "none").await.json().await.unwrap();
+    let stranger_url = relay.authorize_url(stranger["client_id"].as_str().unwrap(), "S256");
+    for attempt in 1..=12 {
+        let response = relay.approve(&stranger_url, "guess").await;
+        assert_eq!(
+            query(&response, "error"),
+            "access_denied",
+            "attempt {attempt}"
+        );
+    }
+    let own: Value = register_all(&relay, &gemini_six(GEMINI_APP), "none")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let own_url = authorize_at(
+        &relay,
+        own["client_id"].as_str().unwrap(),
+        &format!("https://oauth-redirect.googleusercontent.com/r/{GEMINI_APP}"),
+    );
+    let spent = relay.approve(&own_url, OWNER).await;
+    assert_eq!(spent.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(spent.headers()["retry-after"], "60");
+    assert!(spent.headers().get("location").is_none());
+    assert!(
+        spent.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("form-action 'self' https://oauth-redirect.googleusercontent.com")
+    );
+    let body = spent.text().await.unwrap();
+    assert!(
+        body.contains("Too many passphrase attempts: the relay takes 12 a minute"),
+        "{body}"
+    );
+    assert!(body.contains("Owner passphrase"), "{body}");
+}
+
+#[tokio::test]
+async fn health_returns_plain_text_build_and_no_store() {
+    let relay = Relay::start().await;
+    let response = relay
+        .client
+        .get(format!("{}/health", relay.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[reqwest::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()[reqwest::header::CACHE_CONTROL],
+        "no-store"
+    );
+    let body = response.text().await.unwrap();
+    assert!(!body.is_empty());
+    assert!(
+        body.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+        "unexpected /health build body: {body:?}"
+    );
+}
+
+#[tokio::test]
+async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
+    let dir = std::env::temp_dir().join(format!("relay-cli-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("relay.sqlite");
+    let relay = Relay::start_with_db(&db_path).await;
+
+    // Sign in as Gemini Web (6 addresses registered, production /r/ authorized).
+    let six = gemini_six(GEMINI_APP);
+    let client: Value = register_all(&relay, &six, "client_secret_post")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = client["client_id"].as_str().unwrap();
+    let client_secret = client["client_secret"].as_str().unwrap();
+    let code = query(
+        &relay
+            .approve(&authorize_at(&relay, client_id, &six[2]), OWNER)
+            .await,
+        "code",
+    );
+    let tokens: Value = relay
+        .client
+        .post(format!("{}/token", relay.base))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("code", code.as_str()),
+            ("redirect_uri", six[2].as_str()),
+            ("code_verifier", VERIFIER),
+            ("resource", relay.resource().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gemini_access = tokens["access_token"].as_str().unwrap();
+
+    // Queue one offline send from Gemini and one from claude.ai.
+    let queued = payload(
+        relay
+            .tool(
+                gemini_access,
+                "mail_send",
+                json!({
+                    "chat": "neon-audit",
+                    "to": "@onboarding",
+                    "text": "offline gemini mail",
+                    "key": "33333333-3333-4333-8333-333333333333",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(queued["state"], "queuedForMac");
+
+    let (_, claude_tokens) = relay.tokens().await;
+    let claude_access = claude_tokens["access_token"].as_str().unwrap();
+    let queued_claude = payload(
+        relay
+            .tool(
+                claude_access,
+                "mail_send",
+                json!({
+                    "chat": "fable-audit",
+                    "to": "@onboarding",
+                    "text": "offline claude mail",
+                    "key": "44444444-4444-4444-8444-444444444444",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(queued_claude["state"], "queuedForMac");
+
+    let bin = env!("CARGO_BIN_EXE_agents-relay");
+
+    let sign_ins_out = std::process::Command::new(bin)
+        .arg("sign-ins")
+        .env("RELAY_DB", &db_path)
+        .output()
+        .unwrap();
+    assert!(
+        sign_ins_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign_ins_out.stderr)
+    );
+    let report = String::from_utf8(sign_ins_out.stdout).unwrap();
+    assert!(
+        report.contains(&format!("apps={GEMINI_APP} platform=gemini-web")),
+        "{report}"
+    );
+    assert!(
+        report.contains("apps=claude.ai platform=claude.ai"),
+        "{report}"
+    );
+    assert!(
+        report.contains("inbox cloud-neon-audit via=gemini-web client="),
+        "{report}"
+    );
+    assert!(
+        report.contains("inbox cloud-fable-audit via=claude.ai client="),
+        "{report}"
+    );
+
+    let drop_out = std::process::Command::new(bin)
+        .args(["drop-pending", "gemini-web"])
+        .env("RELAY_DB", &db_path)
+        .output()
+        .unwrap();
+    assert!(
+        drop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drop_out.stderr)
+    );
+    let drop_stdout = String::from_utf8(drop_out.stdout).unwrap();
+    assert!(
+        drop_stdout.contains("dropped 1 item(s) that gemini-web queued for the Mac"),
+        "{drop_stdout}"
+    );
+    // Dropping gemini-web leaves claude.ai's queued item intact.
+    let drop_claude = std::process::Command::new(bin)
+        .args(["drop-pending", "claude.ai"])
+        .env("RELAY_DB", &db_path)
+        .output()
+        .unwrap();
+    assert!(drop_claude.status.success());
+    assert!(
+        String::from_utf8(drop_claude.stdout)
+            .unwrap()
+            .contains("dropped 1 item(s) that claude.ai queued for the Mac")
+    );
+
+    let bad_args = std::process::Command::new(bin)
+        .arg("unknown-subcommand")
+        .env("RELAY_DB", &db_path)
+        .output()
+        .unwrap();
+    assert!(!bad_args.status.success());
+
+    drop(relay);
+    let _ = std::fs::remove_dir_all(&dir);
 }

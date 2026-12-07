@@ -73,6 +73,19 @@ pub fn app_with_options(
         Some(path) => Store::open_path(path).map_err(|_| "failed to open relay SQLite database")?,
         None => Store::open_memory().map_err(|_| "failed to open in-memory SQLite database")?,
     };
+    // Taking an app off the allow-lists (`GEMINI_APP_IDS`, `CALLBACKS`) takes effect with this
+    // start: its clients' tokens no longer count (`client_allowed`), and here go their sign-in
+    // records and the mail they queued for the Mac, which would otherwise reach it unheld on
+    // the next link. Before any link connects; a store that can't drop them doesn't start.
+    match store.end_unlisted(&oauth::app_listed) {
+        Ok((0, 0)) => {}
+        Ok((queued, sign_ins)) => oauth::log(&format!(
+            "relay start: dropped {queued} item(s) queued for the Mac and {sign_ins} sign-in record(s) of apps no longer listed"
+        )),
+        Err(_) => {
+            return Err("failed to drop what apps no longer listed left in the relay database");
+        }
+    }
     let broker = Broker::start_with_store(store, options.require_key);
     let tools = AgentTools::new(broker.clone(), auth.issuer());
     let transport = StreamableHttpService::new(
@@ -92,7 +105,7 @@ pub fn app_with_options(
     Ok(Router::new()
         .route_service("/mcp", transport)
         .route_layer(middleware::from_fn_with_state(auth, authorize_mcp))
-        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/health", get(health))
         .route("/icon.png", get(icon_png))
         .route("/icon.svg", get(icon_svg))
         .route("/favicon.ico", get(favicon_ico))
@@ -104,6 +117,71 @@ pub fn app_with_options(
             }),
         )
         .merge(oauth::routes(state).layer(DefaultBodyLimit::max(32 * 1024))))
+}
+
+/// The commit this binary was built from: `deployment/build`, which the deploy command writes
+/// before `railway up` (RUNBOOK section 2, step 4) and the Docker build passes as `RELAY_BUILD`;
+/// `unknown` for any other build, and for anything but a short plain name.
+fn build() -> &'static str {
+    sanitize_build(option_env!("RELAY_BUILD"))
+}
+
+fn sanitize_build(raw: Option<&'static str>) -> &'static str {
+    match raw {
+        Some(build)
+            if (1..=64).contains(&build.len())
+                && build
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) =>
+        {
+            build
+        }
+        _ => "unknown",
+    }
+}
+
+/// Readiness, as before (200 while the relay serves), now with the build as its body, because
+/// Railway records no commit for `railway up`.
+async fn health() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        build(),
+    )
+        .into_response()
+}
+
+/// The stored sign-in records (which app signed in, when, as which client and platform) and
+/// which client last used each hosted inbox, from the relay database at `db_path`, one line
+/// each: `agents-relay sign-ins` (RUNBOOK section 4) traces a hosted chat's mail to an app.
+pub fn sign_in_report(db_path: &Path) -> Result<Vec<String>, &'static str> {
+    if !db_path.is_file() {
+        return Err("no relay database at that path (RELAY_DB)");
+    }
+    let store = Store::open_path(db_path).map_err(|_| "failed to open relay SQLite database")?;
+    store
+        .sign_in_report()
+        .map_err(|_| "failed to read the sign-in records")
+}
+
+/// Deletes the mail one platform (`claude.ai`, `gemini-web` or `unknown`) queued for the Mac
+/// while it was away, from the relay database at `db_path`; returns how many items went.
+/// RUNBOOK section 4: once an app ID leaves `GEMINI_APP_IDS` or claude.ai's callback leaves
+/// `CALLBACKS`, its tokens end, but mail its chats queued keeps its `via` and would reach the
+/// Mac unheld on the next link. Run it while the Mac link is off.
+pub fn drop_pending_mail(db_path: &Path, via: &str) -> Result<usize, &'static str> {
+    if !matches!(via, "claude.ai" | "gemini-web" | "unknown") {
+        return Err("name the platform: claude.ai, gemini-web or unknown");
+    }
+    if !db_path.is_file() {
+        return Err("no relay database at that path (RELAY_DB)");
+    }
+    let store = Store::open_path(db_path).map_err(|_| "failed to open relay SQLite database")?;
+    store
+        .delete_pending_via(via)
+        .map_err(|_| "failed to delete the queued mail")
 }
 
 async fn icon_png() -> Response {
@@ -281,4 +359,112 @@ async fn send(socket: &mut WebSocket, frame: Message) -> bool {
         timeout(SOCKET_WRITE_TIMEOUT, socket.send(frame)).await,
         Ok(Ok(()))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use store::PendingMacItem;
+
+    #[test]
+    fn sanitize_build_accepts_short_plain_names_only() {
+        assert_eq!(sanitize_build(Some("1fc8715")), "1fc8715");
+        assert_eq!(sanitize_build(Some("e7ddd91-dirty")), "e7ddd91-dirty");
+        assert_eq!(sanitize_build(Some("v1.2_3")), "v1.2_3");
+        assert_eq!(sanitize_build(None), "unknown");
+        assert_eq!(sanitize_build(Some("")), "unknown");
+        assert_eq!(sanitize_build(Some("bad build")), "unknown");
+        assert_eq!(sanitize_build(Some("bad\nbuild")), "unknown");
+        assert_eq!(sanitize_build(Some("bad/build")), "unknown");
+        assert_eq!(
+            sanitize_build(Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+            )),
+            "unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_startup_drops_unlisted_sign_ins_and_pending_mail() {
+        let dir = std::env::temp_dir().join(format!("relay-startup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("relay.sqlite");
+
+        let listed_app = "user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+        let unlisted_app = "user_bound_custom-mcp-0123456789abcdef01234567";
+        let now = 1_796_700_000;
+        {
+            let store = Store::open_path(&db).unwrap();
+            store
+                .record_sign_in("client-listed", listed_app, "gemini-web", now)
+                .unwrap();
+            store
+                .record_sign_in("client-unlisted", unlisted_app, "gemini-web", now)
+                .unwrap();
+            for (chat, client, apps) in [
+                ("listed-chat", "client-listed", listed_app),
+                ("unlisted-chat", "client-unlisted", unlisted_app),
+                ("legacy-chat", "", ""),
+            ] {
+                let id = Uuid::new_v4();
+                store
+                    .enqueue_pending(
+                        &PendingMacItem {
+                            id,
+                            chat: chat.into(),
+                            via: "gemini-web".into(),
+                            op_kind: "send".into(),
+                            target: "@onboarding".into(),
+                            text: format!("from {chat}"),
+                            key: id,
+                            thread: Uuid::new_v4().hyphenated().to_string(),
+                            hop: 0,
+                            request_reply: false,
+                            request_id: None,
+                            urgent: false,
+                            wake_cold: false,
+                            in_reply_to: None,
+                            released: None,
+                            client: client.into(),
+                            apps: apps.into(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (_stop, stopping) = watch::channel(false);
+        let _router = app_with_options(
+            "http://127.0.0.1:8080",
+            "owner-passphrase",
+            "link-token-value",
+            "0123456789abcdef0123456789abcdef",
+            stopping,
+            RelayOptions {
+                db_path: Some(db.as_path()),
+                require_key: false,
+            },
+        )
+        .unwrap();
+
+        let store = Store::open_path(&db).unwrap();
+        let remaining_chats: Vec<String> = store
+            .list_pending()
+            .into_iter()
+            .map(|item| item.chat)
+            .collect();
+        assert_eq!(remaining_chats, vec!["listed-chat", "legacy-chat"]);
+        let report = sign_in_report(&db).unwrap();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(report[0].contains("client=client-listed"), "{report:?}");
+
+        assert!(drop_pending_mail(&db, "bogus").is_err());
+        assert!(drop_pending_mail(&dir.join("missing.sqlite"), "gemini-web").is_err());
+        assert!(sign_in_report(&dir.join("missing.sqlite")).is_err());
+        assert_eq!(drop_pending_mail(&db, "gemini-web").unwrap(), 2);
+        assert!(store.list_pending().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

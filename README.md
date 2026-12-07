@@ -24,10 +24,11 @@ Alexander, and what waits for them.
   eight seconds beyond the requested wait for transport and process overhead. If a link
   drops during a call or the call times out, check the checklist or inbox before
   retrying because work already started on the Mac can still complete.
-- `/health` reports process readiness, including while the Mac is offline. Use
-  one replica. The process holds the mirror and in-flight requests in memory.
-  Checklist contents and the peer roster are available to any connected client
-  Alexander has authorized.
+- `/health` reports process readiness (`200`, `text/plain`, `no-store`) and returns the
+  deployed build name (`deployment/build`, compiled in as `RELAY_BUILD`, or `unknown` for
+  local builds), including while the Mac is offline. Use one replica. The process holds
+  the mirror and in-flight requests in memory. Checklist contents and the peer roster are
+  available to any connected client Alexander has authorized.
 
 ## Waiting for a reply
 
@@ -62,22 +63,34 @@ in Gemini web. The relay accepts two platforms (since 2026-12-08):
 - Gemini web custom apps: HTTPS redirect URIs on Google's three documented redirect hosts
   (`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`,
   `oauth-redirect-test.googleusercontent.com`) with path `/r/<id>` or `/a/<id>` where `<id>`
-  begins with `user_bound_custom-mcp-` followed by 1 to 64 `[A-Za-z0-9_-]` characters, up to 8
-  redirect URIs per registration. Existing hand-registered clients such as the 2026-12-04 app
-  (`user_bound_custom-mcp-e09b03435093e9b77f05e4cb`) match this pattern and stay valid. Neon in
-  Gemini web picks a chat name that starts with `neon-`, so its inbox reads `@cloud-neon-…`.
+  is in `GEMINI_APP_IDS` in `src/oauth.rs` (currently Alexander's
+  `user_bound_custom-mcp-e09b03435093e9b77f05e4cb`), up to 8 redirect URIs per registration.
+  Registration accepts all three hosts (Gemini registers all six addresses in one request),
+  while `/authorize` sends authorization codes only to Google's production host
+  (`oauth-redirect.googleusercontent.com`). Any other Gemini app ID is refused at registration
+  and `/authorize` before the passphrase page. Neon in Gemini web picks a chat name that starts
+  with `neon-`, so its inbox reads `@cloud-neon-…`.
 
-It accepts no ChatGPT, no Antigravity and no loopback clients.
+It accepts no ChatGPT, no Antigravity and no loopback clients. The passphrase page names the
+connecting app (including the Gemini app ID) and the exact return address, and warns to enter the
+passphrase only if you started the connection yourself. The relay allows 12 passphrase attempts
+per minute globally across all callers; once spent, `/authorize` answers `429` with `Retry-After: 60`
+and its own notice page without checking the passphrase. OAuth log lines (registration, authorize
+page, approval, token issue/refusal) are sanitized to printable ASCII and capped at 4 KiB.
 
 Antigravity's callback, `https://antigravity.google/oauth-callback`, was allowed from
 2026-12-04 and removed on 2026-12-05 (rollout step 5 of agent mail v2, spec Q6): the
 relay sees the program, not the model, so it can't tell Neon in agy from another model
 there. agy reaches the Mac through its local MCP server `local-agents`, where the Neon
-check runs. A token counts only while every callback its client registered is still allowed,
-so removing an address from `CALLBACKS` or adding a Gemini app ID to `REFUSED_GEMINI_APP_IDS`
-in `src/oauth.rs` ends that client's tokens (refresh tokens included) with that deploy,
-without rotating the signing key or signing out the other platform. That the relay
-can't see the model in Gemini web either is a known gap; its redirect pattern stays as Neon's
+check runs. One rule (`client_allowed`) governs registration, `/authorize`, `/token` (including
+refresh tokens) and `/mcp` (`verify_access`): a client counts only while every redirect URI it
+registered is still accepted. Removing an address from `CALLBACKS` or an app ID from
+`GEMINI_APP_IDS` and deploying ends that client's tokens and pending codes, and at start-up the
+relay drops its stored sign-in records (`sign_ins`) and any mail it queued for the Mac
+(`pending_for_mac`) before accepting a link, without rotating the signing key or signing out the
+other platform. The relay records each token issue in `sign_ins` and tags inboxes and queued mail
+with the client UUID so `agents-relay sign-ins` traces hosted activity to an app. That the relay
+can't see the model in Gemini web either is a known gap; its allow-listed app ID stays as Neon's
 only way there to the Mac.
 
 Registered clients and bearer tokens use the server signing key and survive a
@@ -104,7 +117,8 @@ Railway supplies `PORT`. [.railway/railway.ts](.railway/railway.ts) declares the
 service, its health check, replica and the `agents.otel.cc` domain as Railway
 Infrastructure as Code; it leaves variables unmanaged, so the secrets below live only
 on Railway. `bun install` adds the SDK that `railway config plan` and
-`railway config apply` need. Deploy the checked-out source with `railway up --ci`.
+`railway config apply` need. Deploy the checked-out source by stamping `deployment/build`
+and running `railway up --ci` (see [RUNBOOK.md](RUNBOOK.md), section 2, step 4).
 When its quick checks pass, write the deployed commit into [RUNBOOK.md](RUNBOOK.md),
 section 2, step 3: that line is the rollback target when a later deploy fails.
 The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dockerfiles](https://docs.railway.com/builds/dockerfiles), [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference)

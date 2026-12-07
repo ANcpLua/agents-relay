@@ -6,14 +6,39 @@ use tokio::{
     time::sleep,
 };
 
+const USAGE: &str = "usage: agents-relay [drop-pending <claude.ai|gemini-web|unknown> | sign-ins]";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let origin = env::var("PUBLIC_URL").unwrap_or_else(|_| "https://agents.otel.cc".into());
-    let bind = env::var("BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0".into());
-    let port: u16 = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
     let db_path = env::var("RELAY_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/data/relay.sqlite"));
+    // RUNBOOK section 4 runs these with `railway ssh` as the relay's user; no argument starts
+    // the relay.
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => {}
+        ["drop-pending", via] => {
+            let dropped = agents_relay::drop_pending_mail(&db_path, via)?;
+            println!("dropped {dropped} item(s) that {via} queued for the Mac");
+            return Ok(());
+        }
+        ["sign-ins"] => {
+            for line in agents_relay::sign_in_report(&db_path)? {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        _ => return Err(USAGE.into()),
+    }
+    let origin = env::var("PUBLIC_URL").unwrap_or_else(|_| "https://agents.otel.cc".into());
+    let bind = env::var("BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0".into());
+    let port: u16 = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
     let require_key = matches!(
         env::var("RELAY_REQUIRE_KEY").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes")
