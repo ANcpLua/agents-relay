@@ -63,11 +63,12 @@ The relay has no live link from Vitals.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `6617f1e` on 2026-12-05 (deployment `84d24a62`,
-   05:19 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `ddd2d62` on 2026-12-07 (deployment `578fd627`,
+   20:31 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `e11fa86` stood here until 2026-12-05, with `69b7983` beside it.
+   carry that deploy's time. `6617f1e` (deployment `84d24a62`, 2026-12-05 05:19 CET) ran
+   before it, and `e11fa86` stood here until 2026-12-05, with `69b7983` beside it.
    Both predate `bf5fd53`, so their `CALLBACKS` in `src/oauth.rs` list the Antigravity address
    again, and agy's sign-in and the tokens it holds count again. They also lack the fixes from
    `2591648` to `6617f1e`.
