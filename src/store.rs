@@ -75,6 +75,29 @@ pub enum IdempotencyLookup {
     Miss,
     Hit(Value),
     Conflict,
+    /// The delivery key was already used by another inbox on the same platform.
+    OtherChat(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchOutcome {
+    pub roster_changed: bool,
+    pub created_new: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePlatformInbox {
+    pub name: String,
+    pub age_secs: i64,
+    pub unread: i64,
+    pub open_requests: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostedRosterRow {
+    pub entry: HostedInboxEntry,
+    pub unread_count: i64,
+    pub open_requests: i64,
 }
 
 #[derive(Debug, Default)]
@@ -180,6 +203,7 @@ impl Store {
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY (chat, key_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_deliveries_key ON deliveries(key_id);
             CREATE TABLE IF NOT EXISTS outbound_keys (
                 key_id TEXT PRIMARY KEY,
                 target TEXT NOT NULL,
@@ -229,10 +253,48 @@ impl Store {
             .to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 
+    /// Verify whether `via` may use `chat` without creating or mutating any inbox row.
+    pub fn check_inbox_access(&self, chat: &str, via: Platform, now: i64) -> Result<(), String> {
+        let existing: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT via, last_call_at FROM inboxes WHERE name = ?1",
+                params![chat],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("store error: {e}"))?;
+
+        let Some((owner, last)) = existing else {
+            return Ok(());
+        };
+        if now - last > PENDING_TTL_SECS || owner.is_empty() {
+            return Ok(());
+        }
+        if via.is_known() && owner == via.as_str() {
+            return Ok(());
+        }
+        Err(format!(
+            "chat name '{chat}' is bound to platform '{owner}'; pick another chat name"
+        ))
+    }
+
     /// Touch or bind a hosted chat inbox. Returns whether `hosted_roster` changed.
     /// Implements section 1.4 (A8): first non-`unknown` platform owns `chat` for 7 days.
     /// Calling with `unknown` on an unbound name leaves it unbound (`via = ''`).
     pub fn touch_inbox(&self, chat: &str, via: Platform, now: i64) -> Result<bool, String> {
+        self.touch_inbox_status(chat, via, now)
+            .map(|outcome| outcome.roster_changed)
+    }
+
+    /// Touch or bind a hosted chat inbox and report both roster change and whether a new inbox row
+    /// was created (or reclaimed after expiry).
+    pub fn touch_inbox_status(
+        &self,
+        chat: &str,
+        via: Platform,
+        now: i64,
+    ) -> Result<TouchOutcome, String> {
         let existing: Option<(String, i64)> = self
             .conn
             .query_row(
@@ -253,7 +315,10 @@ impl Store {
                 let bound = if via.is_known() { via.as_str() } else { "" };
                 self.create_inbox(chat, bound, now, expired)
                     .map_err(|e| format!("store error: {e}"))?;
-                Ok(true)
+                Ok(TouchOutcome {
+                    roster_changed: true,
+                    created_new: true,
+                })
             }
             Some((owner, _)) if owner.is_empty() => {
                 let bound = if via.is_known() { via.as_str() } else { "" };
@@ -263,7 +328,10 @@ impl Store {
                         params![chat, bound, now],
                     )
                     .map_err(|e| format!("store error: {e}"))?;
-                Ok(!bound.is_empty())
+                Ok(TouchOutcome {
+                    roster_changed: !bound.is_empty(),
+                    created_new: false,
+                })
             }
             Some((owner, _)) if via.is_known() && owner == via.as_str() => {
                 self.conn
@@ -272,12 +340,66 @@ impl Store {
                         params![chat, now],
                     )
                     .map_err(|e| format!("store error: {e}"))?;
-                Ok(false)
+                Ok(TouchOutcome {
+                    roster_changed: false,
+                    created_new: false,
+                })
             }
             Some((owner, _)) => Err(format!(
                 "chat name '{chat}' is bound to platform '{owner}'; pick another chat name"
             )),
         }
+    }
+
+    /// Other active inboxes on the same known platform that were used recently (within
+    /// `THREAD_IDLE_TTL_SECS`) or currently hold unread messages or open requests.
+    pub fn recent_platform_inboxes(
+        &self,
+        via: Platform,
+        exclude_chat: &str,
+        now: i64,
+    ) -> Vec<ActivePlatformInbox> {
+        if !via.is_known() {
+            return Vec::new();
+        }
+        let ttl_cutoff = now - PENDING_TTL_SECS;
+        let recent_cutoff = now - THREAD_IDLE_TTL_SECS;
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT i.name,
+                    i.last_call_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.to_chat = i.name AND m.seen = 0) AS unread,
+                    (SELECT COUNT(*) FROM requests r WHERE r.asker_chat = i.name AND r.asker_local = 0) AS open_req
+             FROM inboxes i
+             WHERE i.name != ?1
+               AND i.via = ?2
+               AND i.last_call_at >= ?3
+             ORDER BY i.last_call_at DESC, i.name ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![exclude_chat, via.as_str(), ttl_cutoff], |row| {
+            let name: String = row.get(0)?;
+            let last_call_at: i64 = row.get(1)?;
+            let unread: i64 = row.get(2)?;
+            let open_requests: i64 = row.get(3)?;
+            Ok((name, last_call_at, unread, open_requests))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter(|(_, last_call_at, unread, open_requests)| {
+                *last_call_at >= recent_cutoff || *unread > 0 || *open_requests > 0
+            })
+            .take(5)
+            .map(
+                |(name, last_call_at, unread, open_requests)| ActivePlatformInbox {
+                    name,
+                    age_secs: (now - last_call_at).max(0),
+                    unread,
+                    open_requests,
+                },
+            )
+            .collect()
     }
 
     pub fn ensure_recipient_inbox(&self, to_chat: &str, now: i64) -> Result<bool, String> {
@@ -326,9 +448,23 @@ impl Store {
     }
 
     pub fn hosted_roster(&self, now: i64) -> Vec<HostedInboxEntry> {
+        self.hosted_roster_detailed(now)
+            .into_iter()
+            .map(|row| row.entry)
+            .collect()
+    }
+
+    pub fn hosted_roster_detailed(&self, now: i64) -> Vec<HostedRosterRow> {
         let cutoff = now - PENDING_TTL_SECS;
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT name, via, last_call_at FROM inboxes WHERE last_call_at >= ?1 ORDER BY name",
+            "SELECT i.name,
+                    i.via,
+                    i.last_call_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.to_chat = i.name AND m.seen = 0),
+                    (SELECT COUNT(*) FROM requests r WHERE r.asker_chat = i.name AND r.asker_local = 0)
+             FROM inboxes i
+             WHERE i.last_call_at >= ?1
+             ORDER BY i.name",
         ) else {
             return Vec::new();
         };
@@ -336,15 +472,21 @@ impl Store {
             let name: String = row.get(0)?;
             let via: String = row.get(1)?;
             let ts: i64 = row.get(2)?;
-            Ok(HostedInboxEntry {
-                address: format!("cloud-{name}"),
-                name,
-                via: if via.is_empty() {
-                    "unknown".into()
-                } else {
-                    via
+            let unread_count: i64 = row.get(3)?;
+            let open_requests: i64 = row.get(4)?;
+            Ok(HostedRosterRow {
+                entry: HostedInboxEntry {
+                    address: format!("cloud-{name}"),
+                    name,
+                    via: if via.is_empty() {
+                        "unknown".into()
+                    } else {
+                        via
+                    },
+                    last_call_at: Self::fmt_ts(ts),
                 },
-                last_call_at: Self::fmt_ts(ts),
+                unread_count,
+                open_requests,
             })
         }) else {
             return Vec::new();
@@ -397,6 +539,7 @@ impl Store {
     pub fn lookup_delivery(
         &self,
         chat: &str,
+        via: Platform,
         key: Uuid,
         target: &str,
         digest: &str,
@@ -413,23 +556,55 @@ impl Store {
             .optional()
             .ok()
             .flatten();
-        let Some((saved_target, saved_digest, receipt_raw, created_at)) = row else {
-            return IdempotencyLookup::Miss;
-        };
-        if now - created_at > PENDING_TTL_SECS {
-            let _ = self.conn.execute(
-                "DELETE FROM deliveries WHERE chat = ?1 AND key_id = ?2",
-                params![chat, key_s],
-            );
-            return IdempotencyLookup::Miss;
+        if let Some((saved_target, saved_digest, receipt_raw, created_at)) = row {
+            if now - created_at > PENDING_TTL_SECS {
+                let _ = self.conn.execute(
+                    "DELETE FROM deliveries WHERE chat = ?1 AND key_id = ?2",
+                    params![chat, key_s],
+                );
+                return IdempotencyLookup::Miss;
+            }
+            if saved_target != target || saved_digest != digest {
+                return IdempotencyLookup::Conflict;
+            }
+            return match serde_json::from_str(&receipt_raw) {
+                Ok(v) => IdempotencyLookup::Hit(v),
+                Err(_) => IdempotencyLookup::Miss,
+            };
         }
-        if saved_target != target || saved_digest != digest {
-            return IdempotencyLookup::Conflict;
+
+        // Catch a retry that kept the same key, target and text but drifted to a different chat name.
+        let other: Option<(String, String, String, i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT d.chat, d.target, d.digest, d.created_at, i.via
+                 FROM deliveries d
+                 LEFT JOIN inboxes i ON i.name = d.chat
+                 WHERE d.key_id = ?1 AND d.chat != ?2
+                 LIMIT 1",
+                params![key_s, chat],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((other_chat, saved_target, saved_digest, created_at, other_via)) = other {
+            if now - created_at > PENDING_TTL_SECS {
+                let _ = self.conn.execute(
+                    "DELETE FROM deliveries WHERE chat = ?1 AND key_id = ?2",
+                    params![other_chat, key_s],
+                );
+            } else if saved_target == target
+                && saved_digest == digest
+                && via.is_known()
+                && other_via.as_deref() == Some(via.as_str())
+            {
+                return IdempotencyLookup::OtherChat(other_chat);
+            } else {
+                return IdempotencyLookup::Conflict;
+            }
         }
-        match serde_json::from_str(&receipt_raw) {
-            Ok(v) => IdempotencyLookup::Hit(v),
-            Err(_) => IdempotencyLookup::Miss,
-        }
+        IdempotencyLookup::Miss
     }
 
     pub fn save_delivery(

@@ -1,4 +1,5 @@
 mod broker;
+mod icon;
 mod oauth;
 pub mod protocol;
 mod store;
@@ -73,7 +74,7 @@ pub fn app_with_options(
         None => Store::open_memory().map_err(|_| "failed to open in-memory SQLite database")?,
     };
     let broker = Broker::start_with_store(store, options.require_key);
-    let tools = AgentTools::new(broker.clone());
+    let tools = AgentTools::new(broker.clone(), auth.issuer());
     let transport = StreamableHttpService::new(
         move || Ok(tools.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -81,7 +82,7 @@ pub fn app_with_options(
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .with_allowed_hosts([auth.authority()])
-            .with_allowed_origins(["https://claude.ai:443"])
+            .with_allowed_origins(["https://claude.ai:443", "https://gemini.google.com:443"])
             .with_max_request_body_bytes(128 * 1024),
     );
     let state = OAuth {
@@ -92,6 +93,9 @@ pub fn app_with_options(
         .route_service("/mcp", transport)
         .route_layer(middleware::from_fn_with_state(auth, authorize_mcp))
         .route("/health", get(|| async { StatusCode::OK }))
+        .route("/icon.png", get(icon_png))
+        .route("/icon.svg", get(icon_svg))
+        .route("/favicon.ico", get(favicon_ico))
         .route(
             "/link",
             get(link).with_state(LinkState {
@@ -100,6 +104,39 @@ pub fn app_with_options(
             }),
         )
         .merge(oauth::routes(state).layer(DefaultBodyLimit::max(32 * 1024))))
+}
+
+async fn icon_png() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        icon::ICON_PNG,
+    )
+        .into_response()
+}
+
+async fn icon_svg() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        icon::ICON_SVG,
+    )
+        .into_response()
+}
+
+async fn favicon_ico() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/x-icon"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        icon::FAVICON_ICO,
+    )
+        .into_response()
 }
 
 async fn authorize_mcp(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {

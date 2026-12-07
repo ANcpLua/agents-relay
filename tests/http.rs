@@ -501,7 +501,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         )
         .await;
     assert_eq!(init["serverInfo"]["name"], "agents-relay");
-    // Gemini web shows and routes a custom app by its title and description (2026-12-05).
+    // Gemini web shows and routes a custom app by its title, description and icons (2026-12-05/07).
     assert_eq!(init["serverInfo"]["title"], "Agents Relay");
     let description = init["serverInfo"]["description"].as_str().unwrap();
     assert!(
@@ -509,12 +509,49 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             .iter()
             .all(|term| description.contains(term))
     );
+    let icons = init["serverInfo"]["icons"].as_array().unwrap();
+    assert_eq!(icons.len(), 2);
+    assert_eq!(icons[0]["src"], format!("{}/icon.png", relay.base));
+    assert_eq!(icons[0]["mimeType"], "image/png");
+    assert_eq!(icons[0]["sizes"], json!(["64x64"]));
+    assert_eq!(icons[1]["src"], format!("{}/icon.svg", relay.base));
+    assert_eq!(icons[1]["mimeType"], "image/svg+xml");
+    assert_eq!(icons[1]["sizes"], json!(["any"]));
+    for (path, mime, prefix) in [
+        ("/icon.png", "image/png", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("/icon.svg", "image/svg+xml", b"<svg".as_slice()),
+        (
+            "/favicon.ico",
+            "image/x-icon",
+            b"\x00\x00\x01\x00\x01\x00".as_slice(),
+        ),
+    ] {
+        let resp = relay
+            .client
+            .get(format!("{}{path}", relay.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert!(
+            resp.headers()[reqwest::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with(mime),
+            "{path}"
+        );
+        let body = resp.bytes().await.unwrap();
+        assert!(body.starts_with(prefix), "{path}");
+    }
     assert!(init["capabilities"]["tools"].is_object());
     let instructions = init["instructions"].as_str().unwrap();
     assert!(
         [
             "no other conversation uses",
             "share one inbox",
+            "inventing a second chat name",
+            "receipt's chat field",
+            "unreadCount",
             "mail_roster",
             "mail_send",
             "request_reply",
@@ -1006,7 +1043,7 @@ async fn authorize_csp_and_mcp_and_link_origin_guards() {
         "{gemini_csp}"
     );
 
-    // /mcp allows https://claude.ai origin and rejects untrusted browser Origin headers.
+    // /mcp allows https://claude.ai and https://gemini.google.com origins and rejects untrusted ones.
     let (_, tokens) = relay.tokens().await;
     let access = tokens["access_token"].as_str().unwrap();
     let init_payload = json!({
@@ -1015,18 +1052,20 @@ async fn authorize_csp_and_mcp_and_link_origin_guards() {
         "method": "tools/list",
         "params": {}
     });
-    let allowed = relay
-        .client
-        .post(relay.resource())
-        .bearer_auth(access)
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", "2025-11-25")
-        .header("Origin", "https://claude.ai")
-        .json(&init_payload)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
+    for allowed_origin in ["https://claude.ai", "https://gemini.google.com"] {
+        let allowed = relay
+            .client
+            .post(relay.resource())
+            .bearer_auth(access)
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Origin", allowed_origin)
+            .json(&init_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK, "{allowed_origin}");
+    }
 
     for denied_origin in ["https://attacker.invalid", "http://claude.ai"] {
         let denied = relay

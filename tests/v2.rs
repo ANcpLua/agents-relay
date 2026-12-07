@@ -944,3 +944,200 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn chat_drift_guards_echo_chat_refuse_phantom_wait_catch_key_retry_and_report_counts() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+
+    // First Gemini Web inbox sends a request to another hosted inbox: echoes chat, no drift note.
+    let k1 = Uuid::new_v4().hyphenated().to_string();
+    let r1 = payload(
+        &relay
+            .tool(
+                &gemini,
+                "mail_send",
+                json!({
+                    "chat": "neon-debugtrace-9r4m",
+                    "to": "@cloud-opus-peer-1111",
+                    "text": "check debug-trace",
+                    "key": k1,
+                    "request_reply": true
+                }),
+            )
+            .await,
+    );
+    assert_eq!(r1["chat"], "neon-debugtrace-9r4m");
+    assert!(r1.get("note").is_none());
+    let req_id = r1["requestID"].as_str().unwrap().to_owned();
+
+    // mail_roster exposes unreadCount and openRequests on hosted entries.
+    let roster = payload(&relay.tool(&gemini, "mail_roster", json!({})).await);
+    let hosted = roster["hosted"].as_array().unwrap();
+    let asker_row = hosted
+        .iter()
+        .find(|row| row["name"] == "neon-debugtrace-9r4m")
+        .unwrap();
+    assert_eq!(asker_row["openRequests"], 1);
+    assert_eq!(asker_row["unreadCount"], 0);
+    let target_row = hosted
+        .iter()
+        .find(|row| row["name"] == "opus-peer-1111")
+        .unwrap();
+    assert_eq!(target_row["unreadCount"], 1);
+
+    // Calling mail_wait on a drifted unknown name on the same platform fails immediately
+    // without sleeping or creating a phantom inbox.
+    let drifted_wait = timeout(
+        Duration::from_secs(2),
+        relay.tool(
+            &gemini,
+            "mail_wait",
+            json!({"chat": "neon-skillcheck-8r3q", "seconds": 25}),
+        ),
+    )
+    .await
+    .expect("drifted mail_wait must reject immediately");
+    assert_eq!(drifted_wait["isError"], true);
+    let wait_err = text(&drifted_wait);
+    assert!(
+        wait_err.contains("unknown chat 'neon-skillcheck-8r3q'"),
+        "{wait_err}"
+    );
+    assert!(wait_err.contains("neon-debugtrace-9r4m"), "{wait_err}");
+    assert!(wait_err.contains("1 open request"), "{wait_err}");
+
+    // Retrying the same key/target/text under a drifted name on the same platform names the
+    // original chat and creates no phantom inbox.
+    let drifted_retry = relay
+        .tool(
+            &gemini,
+            "mail_send",
+            json!({
+                "chat": "neon-skillcheck-8r3q",
+                "to": "@cloud-opus-peer-1111",
+                "text": "check debug-trace",
+                "key": k1,
+                "request_reply": true
+            }),
+        )
+        .await;
+    assert_eq!(drifted_retry["isError"], true);
+    assert!(
+        text(&drifted_retry).contains("delivery key already used by chat 'neon-debugtrace-9r4m'"),
+        "{}",
+        text(&drifted_retry)
+    );
+
+    // A different platform probing the same key gets generic conflict, leaking no chat name.
+    let cross_platform_retry = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({
+                "chat": "opus-probe-9999",
+                "to": "@cloud-opus-peer-1111",
+                "text": "check debug-trace",
+                "key": k1
+            }),
+        )
+        .await;
+    assert_eq!(cross_platform_retry["isError"], true);
+    assert_eq!(
+        text(&cross_platform_retry),
+        "delivery key already used for a different target or message"
+    );
+
+    // Confirm neither rejected call created a phantom inbox.
+    let roster_after = payload(&relay.tool(&gemini, "mail_roster", json!({})).await);
+    assert!(
+        !roster_after["hosted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "neon-skillcheck-8r3q" || row["name"] == "opus-probe-9999")
+    );
+
+    // A genuinely new second chat on the same platform succeeds (non-blocking) and carries a note.
+    let k2 = Uuid::new_v4().hyphenated().to_string();
+    let r2 = payload(
+        &relay
+            .tool(
+                &gemini,
+                "mail_send",
+                json!({
+                    "chat": "neon-second-2222",
+                    "to": "@cloud-opus-peer-1111",
+                    "text": "separate tab",
+                    "key": k2
+                }),
+            )
+            .await,
+    );
+    assert_eq!(r2["chat"], "neon-second-2222");
+    let note = r2["note"].as_str().expect("drift note on second new inbox");
+    assert!(note.contains("neon-debugtrace-9r4m"), "{note}");
+
+    // Follow-up send from that now-existing inbox does not repeat the creation note.
+    let k3 = Uuid::new_v4().hyphenated().to_string();
+    let r3 = payload(
+        &relay
+            .tool(
+                &gemini,
+                "mail_send",
+                json!({
+                    "chat": "neon-second-2222",
+                    "to": "@cloud-opus-peer-1111",
+                    "text": "follow-up",
+                    "key": k3
+                }),
+            )
+            .await,
+    );
+    assert_eq!(r3["chat"], "neon-second-2222");
+    assert!(r3.get("note").is_none());
+
+    // Another platform's fresh mail_wait is unaffected by gemini-web's active inboxes.
+    let fresh_claude_wait = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_wait",
+                json!({"chat": "opus-fresh-1234", "seconds": 1}),
+            )
+            .await,
+    );
+    assert_eq!(fresh_claude_wait, json!([]));
+
+    // Replying closes the open request and increments unreadCount on the asker.
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "opus-peer-1111"}))
+            .await,
+    );
+    let reply_receipt = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_reply",
+                json!({
+                    "chat": "opus-peer-1111",
+                    "reply_id": req_id,
+                    "text": "confirmed",
+                    "key": Uuid::new_v4().hyphenated().to_string()
+                }),
+            )
+            .await,
+    );
+    assert_eq!(reply_receipt["chat"], "opus-peer-1111");
+    let roster_final = payload(&relay.tool(&gemini, "mail_roster", json!({})).await);
+    let asker_final = roster_final["hosted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "neon-debugtrace-9r4m")
+        .unwrap();
+    assert_eq!(asker_final["openRequests"], 0);
+    assert_eq!(asker_final["unreadCount"], 1);
+}

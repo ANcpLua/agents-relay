@@ -116,6 +116,10 @@ impl Auth {
         })))
     }
 
+    pub fn issuer(&self) -> &str {
+        &self.0.issuer
+    }
+
     pub fn authority(&self) -> &str {
         self.0.issuer.split_once("://").unwrap().1
     }

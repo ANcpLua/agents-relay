@@ -19,7 +19,7 @@ use crate::{
         UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2, hosted_target_chat, is_broadcast,
         normalize_target, preview_line,
     },
-    store::{IdempotencyLookup, OutboundInput, PendingMacItem, Store},
+    store::{ActivePlatformInbox, IdempotencyLookup, OutboundInput, PendingMacItem, Store},
 };
 
 const OFFLINE: &str = "the Mac is offline";
@@ -249,6 +249,7 @@ struct LiveMailMeta {
     target: String,
     digest: String,
     missing_key: bool,
+    drift_note: Option<String>,
     pending_fallback: Option<PendingMacItem>,
 }
 
@@ -385,7 +386,8 @@ impl State {
                         mail: Some(meta), ..
                     }) => meta.pending_fallback.map(|pending| {
                         let _ = self.store.enqueue_pending(&pending, now_ts);
-                        let receipt = queued_receipt(&pending, meta.missing_key);
+                        let mut receipt = queued_receipt(&pending, meta.missing_key);
+                        annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
                         self.store.save_delivery(
                             &meta.chat,
                             meta.key,
@@ -450,7 +452,8 @@ impl State {
                     } => {
                         if let Some(pending) = meta.pending_fallback {
                             let _ = self.store.enqueue_pending(&pending, now_ts);
-                            let receipt = queued_receipt(&pending, meta.missing_key);
+                            let mut receipt = queued_receipt(&pending, meta.missing_key);
+                            annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
                             self.store.save_delivery(
                                 &meta.chat,
                                 meta.key,
@@ -641,7 +644,8 @@ impl State {
                     && let Some(pending) = meta.pending_fallback
                 {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let receipt = queued_receipt(&pending, meta.missing_key);
+                    let mut receipt = queued_receipt(&pending, meta.missing_key);
+                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -659,6 +663,12 @@ impl State {
     }
 
     fn handle_wait_start(&mut self, chat: &str, via: Platform, now_ts: i64) -> WaitCheck {
+        if !self.is_v1_connected() && via.is_known() && !self.store.inbox_exists(chat, now_ts) {
+            let recent = self.store.recent_platform_inboxes(via, chat, now_ts);
+            if !recent.is_empty() {
+                return WaitCheck::Err(format_unknown_wait_error(chat, via, &recent));
+            }
+        }
         let changed = match self.store.touch_inbox(chat, via, now_ts) {
             Ok(changed) => changed,
             Err(err) => return WaitCheck::Err(err),
@@ -770,15 +780,9 @@ impl State {
             let _ = reply.send(Err(KEY_REQUIRED_ERROR.into()));
             return;
         }
-        let changed = match self.store.touch_inbox(&chat, via, now_ts) {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = reply.send(Err(err));
-                return;
-            }
-        };
-        if changed {
-            self.push_hosted_roster(now_ts);
+        if let Err(err) = self.store.check_inbox_access(&chat, via, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
         }
 
         let missing_key = supplied_key.is_none();
@@ -789,10 +793,14 @@ impl State {
         if !missing_key {
             match self
                 .store
-                .lookup_delivery(&chat, key, &target, &digest, now_ts)
+                .lookup_delivery(&chat, via, key, &target, &digest, now_ts)
             {
                 IdempotencyLookup::Hit(receipt) => {
                     self.settle(call_id, deadline, reply, Ok(receipt));
+                    return;
+                }
+                IdempotencyLookup::OtherChat(other) => {
+                    let _ = reply.send(Err(format_other_chat_key_error(&other)));
                     return;
                 }
                 IdempotencyLookup::Conflict => {
@@ -802,6 +810,24 @@ impl State {
                 IdempotencyLookup::Miss => {}
             }
         }
+
+        let recent_same_platform = if via.is_known() && !self.store.inbox_exists(&chat, now_ts) {
+            self.store.recent_platform_inboxes(via, &chat, now_ts)
+        } else {
+            Vec::new()
+        };
+        let touch = match self.store.touch_inbox_status(&chat, via, now_ts) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        if touch.roster_changed {
+            self.push_hosted_roster(now_ts);
+        }
+        let drift_note = (touch.created_new && !recent_same_platform.is_empty())
+            .then(|| format_drift_note(&chat, via, &recent_same_platform));
 
         let (thread, hop) = self.store.next_send_thread(&chat, now_ts);
         if Store::check_hop_limit(hop) {
@@ -891,6 +917,7 @@ impl State {
             if missing_key {
                 receipt["warning"] = json!(KEY_WARNING);
             }
+            annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -912,6 +939,7 @@ impl State {
                 if missing_key {
                     receipt["warning"] = json!(KEY_WARNING);
                 }
+                annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
                 self.store
                     .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
                 self.settle(call_id, deadline, reply, Ok(receipt));
@@ -939,6 +967,7 @@ impl State {
                 target,
                 digest,
                 missing_key,
+                drift_note,
                 pending_fallback: None,
             };
             self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
@@ -971,7 +1000,8 @@ impl State {
                 let _ = reply.send(Err(err));
                 return;
             }
-            let receipt = queued_receipt(&pending_item, missing_key);
+            let mut receipt = queued_receipt(&pending_item, missing_key);
+            annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1000,6 +1030,7 @@ impl State {
             target,
             digest,
             missing_key,
+            drift_note,
             pending_fallback: self.is_v2_connected().then_some(pending_item),
         };
         self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
@@ -1022,15 +1053,9 @@ impl State {
             let _ = reply.send(Err(KEY_REQUIRED_ERROR.into()));
             return;
         }
-        let changed = match self.store.touch_inbox(&chat, via, now_ts) {
-            Ok(c) => c,
-            Err(err) => {
-                let _ = reply.send(Err(err));
-                return;
-            }
-        };
-        if changed {
-            self.push_hosted_roster(now_ts);
+        if let Err(err) = self.store.check_inbox_access(&chat, via, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
         }
 
         let missing_key = supplied_key.is_none();
@@ -1040,10 +1065,14 @@ impl State {
         if !missing_key {
             match self
                 .store
-                .lookup_delivery(&chat, key, &reply_id, &digest, now_ts)
+                .lookup_delivery(&chat, via, key, &reply_id, &digest, now_ts)
             {
                 IdempotencyLookup::Hit(receipt) => {
                     self.settle(call_id, deadline, reply, Ok(receipt));
+                    return;
+                }
+                IdempotencyLookup::OtherChat(other) => {
+                    let _ = reply.send(Err(format_other_chat_key_error(&other)));
                     return;
                 }
                 IdempotencyLookup::Conflict => {
@@ -1053,6 +1082,24 @@ impl State {
                 IdempotencyLookup::Miss => {}
             }
         }
+
+        let recent_same_platform = if via.is_known() && !self.store.inbox_exists(&chat, now_ts) {
+            self.store.recent_platform_inboxes(via, &chat, now_ts)
+        } else {
+            Vec::new()
+        };
+        let touch = match self.store.touch_inbox_status(&chat, via, now_ts) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        if touch.roster_changed {
+            self.push_hosted_roster(now_ts);
+        }
+        let drift_note = (touch.created_new && !recent_same_platform.is_empty())
+            .then(|| format_drift_note(&chat, via, &recent_same_platform));
 
         let req_info = self.store.lookup_request(&reply_id);
         let (thread_opt, hop_opt) = match &req_info {
@@ -1152,6 +1199,7 @@ impl State {
             if missing_key {
                 receipt["warning"] = json!(KEY_WARNING);
             }
+            annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
             self.store
                 .save_delivery(&chat, key, &reply_id, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1182,7 +1230,8 @@ impl State {
                 let _ = reply.send(Err(err));
                 return;
             }
-            let receipt = queued_receipt(&pending_item, missing_key);
+            let mut receipt = queued_receipt(&pending_item, missing_key);
+            annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
             self.store
                 .save_delivery(&chat, key, &reply_id, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1205,6 +1254,7 @@ impl State {
             target: reply_id,
             digest,
             missing_key,
+            drift_note,
             pending_fallback: self.is_v2_connected().then_some(pending_item),
         };
         self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
@@ -1258,7 +1308,8 @@ impl State {
                     && let Some(pending) = meta.pending_fallback
                 {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let receipt = queued_receipt(&pending, meta.missing_key);
+                    let mut receipt = queued_receipt(&pending, meta.missing_key);
+                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -1419,6 +1470,9 @@ impl State {
         match result {
             Outcome::Ok { mut data } => {
                 if let Some(meta) = mail {
+                    if self.is_v2_connected() {
+                        annotate_receipt(&mut data, &meta.chat, meta.drift_note.as_deref());
+                    }
                     let is_refused = data
                         .get("state")
                         .and_then(Value::as_str)
@@ -1478,7 +1532,8 @@ impl State {
                     && let Some(pending) = meta.pending_fallback
                 {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let receipt = queued_receipt(&pending, meta.missing_key);
+                    let mut receipt = queued_receipt(&pending, meta.missing_key);
+                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -1595,14 +1650,16 @@ impl State {
             };
             let hosted: Vec<Value> = self
                 .store
-                .hosted_roster(now_ts)
+                .hosted_roster_detailed(now_ts)
                 .into_iter()
-                .map(|entry| {
+                .map(|row| {
                     json!({
-                        "name": entry.name,
-                        "address": entry.address,
-                        "via": entry.via,
-                        "lastCallAt": entry.last_call_at,
+                        "name": row.entry.name,
+                        "address": row.entry.address,
+                        "via": row.entry.via,
+                        "lastCallAt": row.entry.last_call_at,
+                        "unreadCount": row.unread_count,
+                        "openRequests": row.open_requests,
                     })
                 })
                 .collect();
@@ -1648,6 +1705,68 @@ impl State {
             Read::Roster => unreachable!(),
         }
     }
+}
+
+fn annotate_receipt(receipt: &mut Value, chat: &str, drift_note: Option<&str>) {
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("chat".into(), json!(chat));
+        if let Some(note) = drift_note {
+            obj.insert("note".into(), json!(note));
+        }
+    }
+}
+
+fn format_age(age_secs: i64) -> String {
+    if age_secs < 60 {
+        format!("{age_secs}s ago")
+    } else if age_secs < 3600 {
+        format!("{}m ago", age_secs / 60)
+    } else {
+        format!("{}h ago", age_secs / 3600)
+    }
+}
+
+fn format_recent_inboxes(inboxes: &[ActivePlatformInbox]) -> String {
+    inboxes
+        .iter()
+        .map(|inbox| {
+            let req_word = if inbox.open_requests == 1 {
+                "open request"
+            } else {
+                "open requests"
+            };
+            format!(
+                "{} ({}, {} unread, {} {req_word})",
+                inbox.name,
+                format_age(inbox.age_secs),
+                inbox.unread,
+                inbox.open_requests
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_drift_note(chat: &str, via: Platform, recent: &[ActivePlatformInbox]) -> String {
+    format!(
+        "New inbox '{chat}' created while another {} inbox is active: {}. Keep one chat name for the whole conversation; if this is the same conversation, check mail_read on that name instead of switching names.",
+        via.as_str(),
+        format_recent_inboxes(recent)
+    )
+}
+
+fn format_unknown_wait_error(chat: &str, via: Platform, recent: &[ActivePlatformInbox]) -> String {
+    format!(
+        "unknown chat '{chat}' has no inbox or open request; recent {} inbox(es): {}. Reuse the exact chat name from your mail_send receipt instead of inventing a new one.",
+        via.as_str(),
+        format_recent_inboxes(recent)
+    )
+}
+
+fn format_other_chat_key_error(other_chat: &str) -> String {
+    format!(
+        "delivery key already used by chat '{other_chat}'; reuse the same chat name on retries instead of inventing a new one"
+    )
 }
 
 fn queued_receipt(item: &PendingMacItem, missing_key: bool) -> Value {
@@ -1767,6 +1886,7 @@ mod tests {
                     target: "onboarding".into(),
                     digest: Store::digest("slow mac"),
                     missing_key: false,
+                    drift_note: None,
                     pending_fallback: Some(pending),
                 }),
             },
@@ -1799,6 +1919,7 @@ mod tests {
         assert_eq!(receipt["id"], key.hyphenated().to_string());
         let IdempotencyLookup::Hit(stored) = state.store.lookup_delivery(
             "alpha",
+            Platform::ClaudeAi,
             key,
             "onboarding",
             &Store::digest("slow mac"),

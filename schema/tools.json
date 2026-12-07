@@ -28,7 +28,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "list": {
           "type": "string",
@@ -92,7 +92,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus active hosted chats ({ macOnline, mirroredAt, peers, hosted }). Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus active hosted chats with unreadCount and openRequests ({ macOnline, mirroredAt, peers, hosted }). Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -113,7 +113,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "to": {
           "type": "string",
@@ -165,7 +165,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         }
       },
       "required": [
@@ -181,14 +181,14 @@
   },
   {
     "name": "mail_wait",
-    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait until the reply arrives. A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail.",
+    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "seconds": {
           "type": "integer",
@@ -217,7 +217,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's own lowercase name, such as opus-relay-7k2p: model, topic and four random characters. Use it for every call in this conversation. It is your inbox @cloud-<chat> and your name in the audit; conversations that pick the same name share the inbox and take each other's replies."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "reply_id": {
           "type": "string",

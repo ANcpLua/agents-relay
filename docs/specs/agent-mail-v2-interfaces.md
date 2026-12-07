@@ -63,12 +63,14 @@ Every send and reply receipt carries a `state` string from this closed set of 7 
 ```json
 {
   "id": "550e8400-e29b-41d4-a716-446655440000",
+  "chat": "opus-web-7k2p",
   "state": "delivered",
   "recipient": "ancplua-fprog-6f",
   "requestID": "0123456789abcdef0123456789abcdef",
   "inReplyTo": "fedcba9876543210fedcba9876543210",
   "recacheTokens": 740184,
   "reason": "@ancplua-fprog-bd has been idle for ...",
+  "note": "New inbox '...' created while another gemini-web inbox is active: ...",
   "warning": "key will be required in a future update",
   "acceptedByLocalInbox": ["ancplua-fprog-6f"],
   "wakesIdleChat": "ancplua-fprog-bd"
@@ -77,12 +79,14 @@ Every send and reply receipt carries a `state` string from this closed set of 7 
 
 Field rules:
 - `id`: canonical hyphenated UUID of the accepted message. Omitted (or `null`) only when `state == "refused"`.
+- `chat`: present on hosted v2 receipts (`mail_send` and `mail_reply`, since 2026-12-07) echoing the sender's `chat` argument so follow-up calls reuse the exact same string. Omitted on legacy v1 passthrough and local CLI receipts.
 - `state`: one of the 7 values in section 1.1.
 - `recipient`: single target as addressed (original name if addressed by original name, else `shown(conn, row)`). For broadcasts (`to: "all"`), use `"recipients": ["..."]` instead of `recipient`.
 - `requestID`: present only when `request_reply == true` (or `urgent == true` or `all --wake`).
 - `inReplyTo`: present only on replies (`mail_reply` / `agent-mail reply`).
 - `recacheTokens`: integer, present **only** on hosted `mail_reply` when `state == "woke"` and the recipient's prompt cache was cold (A15). Omitted for local `reply` (satisfies A15 literally) and warm wakes.
 - `reason`: string, present only when `state == "refused"` (full refusal text with idle duration, approximate tokens and live sessions).
+- `note`: string, present on hosted v2 receipts (since 2026-12-07) only when a brand-new inbox is created while another inbox on the same known `via` platform was active within `THREAD_IDLE_TTL` or holds unread mail / open requests. Non-blocking drift visibility; omitted once the inbox already exists.
 - `warning`: string, present only during Rollout step 1 when a hosted MCP caller omits `key`.
 - Backward-compatibility fields (`acceptedByLocalInbox`, `wakesIdleChat`): retained on local `agent-mail` stdout receipts when `state != "refused"` so existing callers and tests stay valid; `acceptedByLocalInbox` is `[]` when `state == "refused"`.
 - MCP `isError` for `state == "refused"`: **`false`**, returning the structured receipt JSON as text so callers inspect `state == "refused"` and retry with the same `key` and `wake_cold: true` without misclassifying it as a transport error.
@@ -158,6 +162,10 @@ Rules:
 - No HMAC signature on top of `via` (Q1 settled; TLS + `LINK_TOKEN` protects the link).
 - Chat-name binding: the first non-`unknown` platform that uses hosted name `X` owns `X` for the 7-day lifetime of inbox `cloud-X` (refreshed on each call from that platform). A call for `X` from a different platform (including `unknown` calling an already-bound `X`) is rejected with HTTP/MCP error:
   `"chat name '<X>' is bound to platform '<owner_via>'; pick another chat name"`.
+- Chat-name drift guards (since 2026-12-07, after one Gemini Web chat drifted between `neon-debugtrace-9r4m` and `neon-skillcheck-8r3q`):
+  - `mail_wait` on an unknown `chat` name fails immediately (without creating a phantom inbox or sleeping) when another inbox on the same known `via` platform was active within `THREAD_IDLE_TTL` or holds unread mail / open requests, naming those inbox(es).
+  - Retrying the same `key`, target and message text under a different `chat` name on the same known `via` platform fails with `"delivery key already used by chat '<original>'; reuse the same chat name on retries instead of inventing a new one"` without creating a phantom inbox (cross-platform callers get generic `KEY_CONFLICT_ERROR`).
+  - `mail_roster`'s `hosted` entries include `unreadCount` and `openRequests` alongside `name`, `address`, `via` and `lastCallAt` (the WebSocket `hosted_roster` frame to Vitals stays unchanged).
 - A call with `via: unknown` on an unbound `X` does **not** bind `X`.
 - Post-step-5 test note: A7 and A8 use `claude.ai` vs `gemini-web`; the unit test `a18_antigravity_callback_and_its_tokens_are_refused` covers pre-issued agy tokens, which are refused.
 
