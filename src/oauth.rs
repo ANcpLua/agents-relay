@@ -436,10 +436,61 @@ fn format_register_log(input: &Registration) -> String {
     )
 }
 
+/// What a registration body that does not fit `Registration` looked like: its keys and the fields
+/// the refusal turns on, never a value of any other field. Without this a client that sends an
+/// unknown `token_endpoint_auth_method` or a field of another type is refused with nothing to go on.
+fn format_unparsed_register_log(body: &Value) -> String {
+    let cut = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
+    let strings = |value: Option<&Value>| -> Option<Vec<String>> {
+        value.and_then(Value::as_array).map(|items| {
+            items
+                .iter()
+                .take(MAX_REGISTER_REDIRECTS)
+                .map(|item| match item.as_str() {
+                    Some(text) => cut(text, MAX_LOGGED_REDIRECT_CHARS),
+                    None => "<not a string>".to_owned(),
+                })
+                .collect()
+        })
+    };
+    let keys: Vec<String> = body
+        .as_object()
+        .map(|object| object.keys().take(24).map(|key| cut(key, 48)).collect())
+        .unwrap_or_default();
+    let auth_method = body
+        .get("token_endpoint_auth_method")
+        .map(|value| match value.as_str() {
+            Some(text) => cut(text, 64),
+            None => "<not a string>".to_owned(),
+        });
+    format!(
+        "keys={keys:?} redirect_uris={:?} auth_method={auth_method:?} grant_types={:?} response_types={:?}",
+        strings(body.get("redirect_uris")),
+        strings(body.get("grant_types")),
+        strings(body.get("response_types")),
+    )
+}
+
 async fn register(State(state): State<OAuth>, request: Request) -> Response {
-    let Ok(Json(input)) = Json::<Registration>::from_request(request, &state).await else {
-        eprintln!("oauth register refused: reason=malformed_json");
+    let content_type: Option<String> = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(64).collect());
+    let Ok(Json(body)) = Json::<Value>::from_request(request, &state).await else {
+        eprintln!("oauth register refused: reason=not_json content_type={content_type:?}");
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+    };
+    let input = match Registration::deserialize(&body) {
+        Ok(input) => input,
+        Err(error) => {
+            let error: String = error.to_string().chars().take(200).collect();
+            eprintln!(
+                "oauth register refused: reason=invalid_fields error={error:?} {}",
+                format_unparsed_register_log(&body)
+            );
+            return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+        }
     };
     if input.redirect_uris.is_empty()
         || input.redirect_uris.len() > MAX_REGISTER_REDIRECTS
@@ -1202,5 +1253,21 @@ mod tests {
             !line.contains(&"x".repeat(201)),
             "must cut URIs at 200 chars: {line}"
         );
+
+        // A body that does not fit `Registration` is logged by its keys and the deciding fields.
+        let unparsed = json!({
+            "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc", 7],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "grant_types": ["authorization_code"],
+            "client_name": "secret-name-never-logged",
+            "software_statement": "value-never-logged",
+        });
+        assert!(Registration::deserialize(&unparsed).is_err());
+        let line = format_unparsed_register_log(&unparsed);
+        assert!(line.contains("private_key_jwt"), "{line}");
+        assert!(line.contains("software_statement"), "{line}");
+        assert!(line.contains("<not a string>"), "{line}");
+        assert!(!line.contains("secret-name-never-logged"), "{line}");
+        assert!(!line.contains("value-never-logged"), "{line}");
     }
 }
