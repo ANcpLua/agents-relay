@@ -23,16 +23,83 @@ use uuid::Uuid;
 use crate::broker::Broker;
 
 const SCOPE: &str = "agents";
+// Exact callback allow-list for non-pattern platforms (claude.ai).
 // Antigravity's callback (https://antigravity.google/oauth-callback) was removed on 2026-12-05,
 // rollout step 5 of agent mail v2: the relay sees the program, not the model, so agy reaches
 // the Mac only through local-agents, where the Neon check runs (spec Q6, A18).
-const CALLBACKS: [&str; 2] = [
-    "https://claude.ai/api/mcp/auth_callback",
-    // Alexander's custom app in Gemini web, copied from its connect dialog (2026-12-04).
-    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+// Gemini Web moved from one pinned URI to Google's documented redirect hosts +
+// `user_bound_custom-mcp-` prefix on 2026-12-08 so Dynamic Client Registration works without
+// handling client secrets by hand.
+const CALLBACKS: [&str; 1] = ["https://claude.ai/api/mcp/auth_callback"];
+
+const GEMINI_REDIRECT_HOSTS: [&str; 3] = [
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
 ];
+const GEMINI_APP_ID_PREFIX: &str = "user_bound_custom-mcp-";
+const MAX_REGISTER_REDIRECTS: usize = 8;
+const MAX_LOGGED_REDIRECT_CHARS: usize = 200;
+
+/// Gemini Web custom app IDs (the `<id>` segment after `/r/` or `/a/`) refused by this relay.
+/// Adding an ID here and deploying ends every token whose client registered that ID
+/// (`client_still_allowed`), without rotating `SIGNING_KEY` or signing out `claude.ai`.
+const REFUSED_GEMINI_APP_IDS: &[&str] = &[];
+
 const ACCESS_SECONDS: i64 = 3600;
 const REFRESH_SECONDS: i64 = 90 * 86400;
+
+/// Extracts the validated Gemini Web custom app ID from a redirect URI when it matches Google's
+/// documented hosts (`oauth-redirect{,-sandbox,-test}.googleusercontent.com`), path `/r/<id>` or
+/// `/a/<id>`, and `user_bound_custom-mcp-<1..=64 of [A-Za-z0-9_-]>`, and is not on `refused_ids`.
+fn gemini_app_id<'a>(redirect: &'a str, refused_ids: &[&str]) -> Option<&'a str> {
+    let url = canonical_https_redirect(redirect)?;
+    let Some(Host::Domain(host)) = url.host() else {
+        return None;
+    };
+    if !GEMINI_REDIRECT_HOSTS.contains(&host) {
+        return None;
+    }
+    let path = url.path();
+    let id = path
+        .strip_prefix("/r/")
+        .or_else(|| path.strip_prefix("/a/"))?;
+    let suffix = id.strip_prefix(GEMINI_APP_ID_PREFIX)?;
+    if !(1..=64).contains(&suffix.len())
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    if refused_ids.contains(&id) {
+        return None;
+    }
+    // Return a slice tied to `redirect` so callers do not allocate.
+    redirect.rsplit('/').next().filter(|seg| *seg == id)
+}
+
+fn canonical_https_redirect(redirect: &str) -> Option<Url> {
+    if redirect.len() > 512 {
+        return None;
+    }
+    let url = Url::parse(redirect).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+        || url.as_str() != redirect
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn is_gemini_web_redirect(uri: &str) -> bool {
+    gemini_app_id(uri, REFUSED_GEMINI_APP_IDS).is_some()
+}
 
 /// Platform provenance bound to an OAuth token via its validated authorization redirect URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,12 +115,12 @@ pub enum Platform {
 
 impl Platform {
     pub fn from_redirect_uri(uri: &str) -> Self {
-        match uri {
-            "https://claude.ai/api/mcp/auth_callback" => Self::ClaudeAi,
-            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb" => {
-                Self::GeminiWeb
-            }
-            _ => Self::Unknown,
+        if CALLBACKS.contains(&uri) {
+            Self::ClaudeAi
+        } else if is_gemini_web_redirect(uri) {
+            Self::GeminiWeb
+        } else {
+            Self::Unknown
         }
     }
 
@@ -219,33 +286,35 @@ impl Auth {
     }
 
     /// A token counts only while every callback its client registered is still accepted.
-    /// Removing a callback then ends the tokens of every client that registered it, a 90-day
-    /// refresh token included, without rotating the signing key (which would sign every connector
-    /// out). Every callback, not any: a client registered with agy's callback next to claude.ai's
-    /// kept a token without `via` alive as `unknown` (review of bf5fd53, 2026-12-05).
+    /// Removing a callback from `CALLBACKS` or adding a Gemini app ID to `REFUSED_GEMINI_APP_IDS`
+    /// then ends the tokens of every client that registered it, a 90-day refresh token included,
+    /// without rotating the signing key (which would sign every connector out). Every callback,
+    /// not any: a client registered with agy's callback next to claude.ai's kept a token without
+    /// `via` alive as `unknown` (review of bf5fd53, 2026-12-05).
     fn client_still_allowed(&self, client_id: &str) -> bool {
+        self.client_still_allowed_with_refused(client_id, REFUSED_GEMINI_APP_IDS)
+    }
+
+    fn client_still_allowed_with_refused(&self, client_id: &str, refused_ids: &[&str]) -> bool {
         self.verify::<Client>("client", client_id)
             .is_some_and(|client| {
                 !client.redirects.is_empty()
-                    && client.redirects.iter().all(|r| self.valid_redirect(r))
+                    && client
+                        .redirects
+                        .iter()
+                        .all(|r| Self::valid_redirect_with_refused(r, refused_ids))
             })
     }
 
     fn valid_redirect(&self, redirect: &str) -> bool {
-        let Ok(url) = Url::parse(redirect) else {
-            return false;
-        };
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.query().is_some()
-            || url.as_str() != redirect
-            || redirect.len() > 512
-        {
+        Self::valid_redirect_with_refused(redirect, REFUSED_GEMINI_APP_IDS)
+    }
+
+    fn valid_redirect_with_refused(redirect: &str, refused_ids: &[&str]) -> bool {
+        if canonical_https_redirect(redirect).is_none() {
             return false;
         }
-        // Two clients since 2026-12-05: claude.ai and Gemini web.
-        CALLBACKS.contains(&redirect)
+        CALLBACKS.contains(&redirect) || gemini_app_id(redirect, refused_ids).is_some()
     }
 
     fn mint_tokens(&self, client_id: &str, via: Platform) -> Response {
@@ -319,7 +388,7 @@ async fn server_metadata(State(state): State<OAuth>) -> Json<Value> {
     }))
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ClientAuth {
     None,
@@ -346,17 +415,50 @@ struct Client {
     auth: ClientAuth,
 }
 
+fn format_register_log(input: &Registration) -> String {
+    let redirects: Vec<String> = input
+        .redirect_uris
+        .iter()
+        .take(MAX_REGISTER_REDIRECTS)
+        .map(|uri| uri.chars().take(MAX_LOGGED_REDIRECT_CHARS).collect())
+        .collect();
+    let grants: Option<Vec<String>> = input.grant_types.as_ref().map(|items| {
+        items
+            .iter()
+            .take(MAX_REGISTER_REDIRECTS)
+            .map(|grant| grant.chars().take(64).collect())
+            .collect()
+    });
+    format!(
+        "redirect_uris_count={} redirect_uris={redirects:?} auth_method={:?} grant_types={grants:?}",
+        input.redirect_uris.len(),
+        input.token_endpoint_auth_method,
+    )
+}
+
 async fn register(State(state): State<OAuth>, request: Request) -> Response {
     let Ok(Json(input)) = Json::<Registration>::from_request(request, &state).await else {
+        eprintln!("oauth register refused: reason=malformed_json");
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     };
     if input.redirect_uris.is_empty()
-        || input.redirect_uris.len() > 4
+        || input.redirect_uris.len() > MAX_REGISTER_REDIRECTS
         || input
             .redirect_uris
             .iter()
             .any(|uri| !state.auth.valid_redirect(uri))
     {
+        let reason = if input.redirect_uris.is_empty() {
+            "empty_redirect_uris"
+        } else if input.redirect_uris.len() > MAX_REGISTER_REDIRECTS {
+            "too_many_redirect_uris"
+        } else {
+            "disallowed_redirect_uri"
+        };
+        eprintln!(
+            "oauth register refused: reason={reason} {}",
+            format_register_log(&input)
+        );
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
     }
     if input.grant_types.as_ref().is_some_and(|grants| {
@@ -370,8 +472,16 @@ async fn register(State(state): State<OAuth>, request: Request) -> Response {
         .is_some_and(|types| types != &["code"])
         || !valid_scope(input.scope.as_deref())
     {
+        eprintln!(
+            "oauth register refused: reason=invalid_client_metadata {}",
+            format_register_log(&input)
+        );
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     }
+    eprintln!(
+        "oauth register accepted: reason=ok {}",
+        format_register_log(&input)
+    );
     let client = Client {
         id: Uuid::new_v4(),
         redirects: input.redirect_uris,
@@ -504,8 +614,9 @@ async fn authorize_page(
     )));
     // Browsers apply form-action to every redirect that answers the form, so the
     // registered callback's origin must be allowed or the browser stays on this page.
-    // Google's callback answers with a further redirect into its own app (seen 2026-12-04).
-    let onward = if origin == "https://oauth-redirect.googleusercontent.com" {
+    // Google's callbacks (production, sandbox, test) answer with a further redirect into its
+    // own app (seen 2026-12-04).
+    let onward = if is_gemini_web_redirect(&input.redirect_uri) {
         " https://gemini.google.com https://accounts.google.com"
     } else {
         ""
@@ -663,6 +774,9 @@ fn authenticate_client(auth: &Auth, headers: &HeaderMap, input: &Exchange) -> Op
         return None;
     }
     let client = auth.verify::<Client>("client", &id)?;
+    if client.redirects.is_empty() || !client.redirects.iter().all(|r| auth.valid_redirect(r)) {
+        return None;
+    }
     // A client with a secret may send it either way (the Gemini web app, 2026-12-04);
     // a public client sends none.
     if (method == ClientAuth::None) != (client.auth == ClientAuth::None) {
@@ -900,6 +1014,8 @@ mod tests {
         );
     }
 
+    const GEMINI_2026_12_04: &str = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb";
+
     #[test]
     fn legacy_token_inherits_unambiguous_client_platform_or_unknown() {
         let auth = Auth::new(
@@ -913,7 +1029,7 @@ mod tests {
             "client",
             &Client {
                 id: Uuid::new_v4(),
-                redirects: vec![CALLBACKS[1].to_owned()],
+                redirects: vec![GEMINI_2026_12_04.to_owned()],
                 auth: ClientAuth::None,
             },
         );
@@ -921,7 +1037,7 @@ mod tests {
             "client",
             &Client {
                 id: Uuid::new_v4(),
-                redirects: vec![CALLBACKS[0].to_owned(), CALLBACKS[1].to_owned()],
+                redirects: vec![CALLBACKS[0].to_owned(), GEMINI_2026_12_04.to_owned()],
                 auth: ClientAuth::None,
             },
         );
@@ -962,6 +1078,129 @@ mod tests {
             Some(VerifiedAccess {
                 via: Platform::ClaudeAi
             })
+        );
+    }
+
+    #[test]
+    fn gemini_web_redirect_pattern_refusal_list_and_register_log() {
+        let auth = Auth::new(
+            "https://agents.example",
+            "owner-passphrase",
+            "link-token-value",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+
+        // 2026-12-04 pinned address and all six Google DCR host/path combinations count as GeminiWeb.
+        let six_google = [
+            GEMINI_2026_12_04,
+            "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+            "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+            "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+            "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+            "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-e09b03435093e9b77f05e4cb",
+        ];
+        for uri in six_google {
+            assert!(auth.valid_redirect(uri), "expected valid: {uri}");
+            assert_eq!(
+                Platform::from_redirect_uri(uri),
+                Platform::GeminiWeb,
+                "{uri}"
+            );
+        }
+        // Boundary: 1-char and 64-char suffixes accepted, 0-char and 65-char rejected.
+        let min_id =
+            format!("https://oauth-redirect.googleusercontent.com/r/{GEMINI_APP_ID_PREFIX}a");
+        let max_id = format!(
+            "https://oauth-redirect.googleusercontent.com/a/{GEMINI_APP_ID_PREFIX}{}",
+            "A_1-".repeat(16)
+        );
+        let too_long_id = format!(
+            "https://oauth-redirect.googleusercontent.com/r/{GEMINI_APP_ID_PREFIX}{}",
+            "a".repeat(65)
+        );
+        assert!(auth.valid_redirect(&min_id));
+        assert!(auth.valid_redirect(&max_id));
+        assert!(!auth.valid_redirect(&too_long_id));
+
+        for bad in [
+            "https://oauth-redirect.googleusercontent.com.example/r/user_bound_custom-mcp-abc123",
+            "https://sub.oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123/extra",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123?x=1",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123#frag",
+            "https://oauth-redirect.googleusercontent.com/r/abc123",
+            "https://oauth-redirect.googleusercontent.com/a/other-app-123",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a.b",
+            "https://oauth-redirect.googleusercontent.com/x/user_bound_custom-mcp-abc123",
+            "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123",
+            "https://oauth-redirect.googleusercontent.com:8443/r/user_bound_custom-mcp-abc123",
+        ] {
+            assert!(!auth.valid_redirect(bad), "expected refused: {bad}");
+            assert_eq!(Platform::from_redirect_uri(bad), Platform::Unknown, "{bad}");
+        }
+
+        // Adding an app ID to the refused list ends clients that registered it without affecting others.
+        let refused = ["user_bound_custom-mcp-e09b03435093e9b77f05e4cb"];
+        assert!(!Auth::valid_redirect_with_refused(
+            GEMINI_2026_12_04,
+            &refused
+        ));
+        let revoked_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: six_google.iter().map(|s| (*s).to_owned()).collect(),
+                auth: ClientAuth::ClientSecretBasic,
+            },
+        );
+        let other_gemini_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![
+                    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-111111111111111111111111"
+                        .to_owned(),
+                ],
+                auth: ClientAuth::ClientSecretBasic,
+            },
+        );
+        let claude_client = auth.sign(
+            "client",
+            &Client {
+                id: Uuid::new_v4(),
+                redirects: vec![CALLBACKS[0].to_owned()],
+                auth: ClientAuth::None,
+            },
+        );
+        assert!(auth.client_still_allowed(&revoked_client));
+        assert!(!auth.client_still_allowed_with_refused(&revoked_client, &refused));
+        assert!(auth.client_still_allowed_with_refused(&other_gemini_client, &refused));
+        assert!(auth.client_still_allowed_with_refused(&claude_client, &refused));
+
+        // Registration log line omits client_name, caps to 8 URIs and truncates each URI to 200 chars.
+        let long_uri = format!(
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-{}",
+            "x".repeat(250)
+        );
+        let reg = Registration {
+            redirect_uris: (0..10).map(|i| format!("{long_uri}-{i}")).collect(),
+            token_endpoint_auth_method: ClientAuth::ClientSecretBasic,
+            grant_types: Some(vec!["authorization_code".into(), "refresh_token".into()]),
+            response_types: Some(vec!["code".into()]),
+            client_name: Some("secret-name-never-logged".into()),
+            scope: Some(SCOPE.into()),
+        };
+        let line = format_register_log(&reg);
+        assert!(line.contains("redirect_uris_count=10"), "{line}");
+        assert!(!line.contains("secret-name-never-logged"), "{line}");
+        assert!(line.contains("ClientSecretBasic"), "{line}");
+        assert!(line.contains("authorization_code"), "{line}");
+        assert!(!line.contains("-8\""), "must log at most 8 URIs: {line}");
+        assert!(
+            !line.contains(&"x".repeat(201)),
+            "must cut URIs at 200 chars: {line}"
         );
     }
 }

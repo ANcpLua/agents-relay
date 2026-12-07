@@ -94,11 +94,12 @@ The relay has no live link from Vitals.
 ## 3. The connector needs sign-in
 
 claude.ai chats, cloud agents or Claude Code report that **Mac agents** needs sign-in.
-Cause: `SIGNING_KEY` was rotated, the connector went unused for 90 days, or the client's
-callback left `CALLBACKS` in `src/oauth.rs`: since `bf5fd53` (2026-12-05) a token counts only
-while every callback its client registered is still allowed, so removing or replacing an address signs
-that client out with the deploy. Local agents are unaffected; they use agent-mail and Vitals
-directly.
+Cause: `SIGNING_KEY` was rotated, the connector went unused for 90 days, the client's
+callback left `CALLBACKS` in `src/oauth.rs`, or its Gemini app ID was added to
+`REFUSED_GEMINI_APP_IDS`: since `bf5fd53` (2026-12-05) a token counts only
+while every callback its client registered is still allowed, so removing a callback or refusing
+one Gemini app ID signs that client out with the deploy without affecting other connectors. Local
+agents are unaffected; they use agent-mail and Vitals directly.
 
 Only Alexander signs in: Settings → Connectors → **Mac agents** → Connect. The page must
 name `https://claude.ai`. The passphrase comes from Vitals: **Hosted agents → Copy relay
@@ -117,8 +118,10 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
 2. **End every connector sign-in:** rotate `SIGNING_KEY`:
    `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | railway variable set SIGNING_KEY --stdin`.
    Railway redeploys; clients and tokens from before now get `invalid_client`.
-   To end one platform's sign-ins only, remove its callback from `CALLBACKS` and deploy
-   (section 2, step 4); the other connectors stay signed in.
+   To end one Gemini web custom app's sign-ins without touching `claude.ai` or other Gemini apps,
+   add its `user_bound_custom-mcp-…` ID to `REFUSED_GEMINI_APP_IDS` in `src/oauth.rs` and deploy
+   (section 2, step 4); to end `claude.ai`, remove its address from `CALLBACKS` and deploy. The
+   other connectors stay signed in.
 3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
    variable from stdin and its file in the key registry, then restart Vitals for the link
    token. Alexander reads a new passphrase with Copy relay passphrase.

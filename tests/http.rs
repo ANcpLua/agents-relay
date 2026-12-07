@@ -354,8 +354,12 @@ async fn oauth_discovery_dcr_pkce_and_single_use_codes() {
         StatusCode::CREATED
     );
     for other in [
-        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-000000000000000000000000",
         "https://oauth-redirect.googleusercontent.com/r/",
+        "https://oauth-redirect.googleusercontent.com/r/not-user-bound-0000",
+        "https://oauth-redirect.googleusercontent.com.example/r/user_bound_custom-mcp-abc123",
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123/extra",
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123?q=1",
+        "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123",
     ] {
         assert_eq!(
             relay.register(other, "none").await.status(),
@@ -1096,4 +1100,146 @@ async fn authorize_csp_and_mcp_and_link_origin_guards() {
         .await
         .unwrap();
     assert_eq!(link_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn gemini_web_dcr_six_redirects_csp_via_and_nine_uri_cap() {
+    let relay = Relay::start().await;
+    let six_redirects = [
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+        "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+        "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+        "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-abcd1234ef567890abcd1234",
+    ];
+    let reg = relay
+        .client
+        .post(format!("{}/register", relay.base))
+        .json(&json!({
+            "redirect_uris": six_redirects,
+            "token_endpoint_auth_method": "client_secret_basic",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "client_name": "Gemini Web Custom App",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+    let client: Value = reg.json().await.unwrap();
+    let client_id = client["client_id"].as_str().unwrap();
+    let client_secret = client["client_secret"].as_str().unwrap();
+
+    // Nine valid Google addresses exceed the 8-URI registration limit.
+    let nine_redirects: Vec<String> = (0..9)
+        .map(|i| {
+            format!("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-id{i:02}")
+        })
+        .collect();
+    let too_many = relay
+        .client
+        .post(format!("{}/register", relay.base))
+        .json(&json!({
+            "redirect_uris": nine_redirects,
+            "token_endpoint_auth_method": "client_secret_basic",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        too_many.json::<Value>().await.unwrap()["error"],
+        "invalid_redirect_uri"
+    );
+
+    // Authorize page for production, sandbox and test hosts returns 200 and includes Google onward CSP.
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+    let auth_url_for = |redirect_uri: &str| {
+        let mut url = Url::parse(&format!("{}/authorize", relay.base)).unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("state", "dcr-state")
+            .append_pair("resource", &relay.resource())
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge);
+        url
+    };
+    for (redirect_uri, expected_origin) in [
+        (
+            six_redirects[0],
+            "https://oauth-redirect.googleusercontent.com",
+        ),
+        (
+            six_redirects[2],
+            "https://oauth-redirect-sandbox.googleusercontent.com",
+        ),
+        (
+            six_redirects[4],
+            "https://oauth-redirect-test.googleusercontent.com",
+        ),
+    ] {
+        let page = relay
+            .client
+            .get(auth_url_for(redirect_uri))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK, "{redirect_uri}");
+        let csp = page.headers()["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains(&format!(
+                "form-action 'self' {expected_origin} https://gemini.google.com https://accounts.google.com;"
+            )),
+            "{csp}"
+        );
+    }
+
+    // Complete authorization_code exchange on production /r/ and prove token carries via=gemini-web.
+    let prod_auth_url = auth_url_for(six_redirects[0]);
+    let code = query(&relay.approve(&prod_auth_url, OWNER).await, "code");
+    let token_resp = relay
+        .client
+        .post(format!("{}/token", relay.base))
+        .basic_auth(client_id, Some(client_secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", six_redirects[0]),
+            ("code_verifier", VERIFIER),
+            ("resource", relay.resource().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token_resp.status(), StatusCode::OK);
+    let tokens: Value = token_resp.json().await.unwrap();
+    let access = tokens["access_token"].as_str().unwrap();
+
+    // Send a hosted-to-hosted message using the minted token and confirm mail_roster reports via=gemini-web.
+    let send_res = payload(
+        relay
+            .tool(
+                access,
+                "mail_send",
+                json!({
+                    "chat": "neon-dcr-7k2p",
+                    "to": "@cloud-neon-dcr-7k2p",
+                    "text": "self-ping",
+                    "key": "22222222-2222-4222-8222-222222222222",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(send_res["state"], "parked");
+    let inbox = payload(
+        relay
+            .tool(access, "mail_read", json!({"chat": "neon-dcr-7k2p"}))
+            .await,
+    );
+    assert_eq!(inbox[0]["via"], "gemini-web");
 }

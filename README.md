@@ -55,23 +55,29 @@ The relay advertises RFC 9728 protected resource metadata and RFC 8414
 authorization server metadata. It supports RFC 7591 Dynamic Client Registration
 with S256 PKCE, exact redirect URI matching, RFC 9207 issuer identification and
 resource-bound access tokens. Alexander enters the passphrase at the relay.
-Choose automatic registration in Claude. The relay registers two callbacks (since
-2026-12-05): claude.ai's connector, `https://claude.ai/api/mcp/auth_callback`, and
-Alexander's custom app in Gemini web, `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-e09b03435093e9b77f05e4cb`
-(copied from its connect dialog; a new app there gets a new address). Neon in Gemini web
-picks a chat name that starts with `neon-`, so its inbox reads `@cloud-neon-…`. It accepts no
-ChatGPT, no Antigravity and no loopback clients.
+Choose automatic registration in Claude and leave Client ID / Client secret empty
+in Gemini web. The relay accepts two platforms (since 2026-12-08):
+
+- claude.ai's connector: exact address `https://claude.ai/api/mcp/auth_callback` (`CALLBACKS` in `src/oauth.rs`).
+- Gemini web custom apps: HTTPS redirect URIs on Google's three documented redirect hosts
+  (`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`,
+  `oauth-redirect-test.googleusercontent.com`) with path `/r/<id>` or `/a/<id>` where `<id>`
+  begins with `user_bound_custom-mcp-` followed by 1 to 64 `[A-Za-z0-9_-]` characters, up to 8
+  redirect URIs per registration. Existing hand-registered clients such as the 2026-12-04 app
+  (`user_bound_custom-mcp-e09b03435093e9b77f05e4cb`) match this pattern and stay valid. Neon in
+  Gemini web picks a chat name that starts with `neon-`, so its inbox reads `@cloud-neon-…`.
+
+It accepts no ChatGPT, no Antigravity and no loopback clients.
 
 Antigravity's callback, `https://antigravity.google/oauth-callback`, was allowed from
 2026-12-04 and removed on 2026-12-05 (rollout step 5 of agent mail v2, spec Q6): the
 relay sees the program, not the model, so it can't tell Neon in agy from another model
 there. agy reaches the Mac through its local MCP server `local-agents`, where the Neon
 check runs. A token counts only while every callback its client registered is still allowed,
-so the removal also ended the tokens agy held, without rotating the signing key. The rule holds
-for every callback: removing or replacing one signs its clients out with that deploy. When
-Gemini web's app gets a new address, deploy the new address next to the old one, connect
-the new app, then remove the old address. That the relay
-can't see the model in Gemini web either is a known gap; its callback stays as Neon's
+so removing an address from `CALLBACKS` or adding a Gemini app ID to `REFUSED_GEMINI_APP_IDS`
+in `src/oauth.rs` ends that client's tokens (refresh tokens included) with that deploy,
+without rotating the signing key or signing out the other platform. That the relay
+can't see the model in Gemini web either is a known gap; its redirect pattern stays as Neon's
 only way there to the Mac.
 
 Registered clients and bearer tokens use the server signing key and survive a
