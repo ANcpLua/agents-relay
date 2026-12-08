@@ -174,7 +174,11 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops the checklists,
    and every tool that needs the Mac answers "the Mac is offline" or queues its mail;
    `mail_roster` and `mac_rules` keep answering from the last stored mirror (read in the code
-   on 2026-12-08). Turning it on again waits for Alexander.
+   on 2026-12-08). Turning it on again waits for Alexander. Cutting the link therefore does
+   not take the two rules files back: every signed-in connector still reads the last copy of
+   `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`, which hold Alexander's name, paths and
+   working agreement and no secret (scanned 2026-12-08). Only a sign-out ends that access:
+   step 2. No command removes the stored copy yet; the next push from Vitals replaces it.
 2. **Inspect sign-ins and end the compromised connector:**
    To see which apps signed in and which client last used each hosted inbox, run the relay's
    own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume
