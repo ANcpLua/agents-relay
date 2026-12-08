@@ -68,13 +68,15 @@ The relay has no live link from Vitals.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `26b7b2a` on 2026-12-08 (deployment `a4023123`,
-   00:04 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `7846cfc` on 2026-12-08 (deployment `37c79ac0`,
+   00:59 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `ddd2d62` (deployment `578fd627`, 2026-12-07 20:31 CET) ran
-   before it; it accepts one exact Gemini web address, so a Gemini app that registered itself
-   after `26b7b2a` is signed out by a rollback to it. `6617f1e` (deployment `84d24a62`,
+   carry that deploy's time. `26b7b2a` (deployment `a4023123`, 2026-12-08 00:04 CET) ran
+   before it; it accepted any Gemini app ID with the `user_bound_custom-mcp-` prefix, so avoid
+   rolling back to it unless necessary. `ddd2d62` (deployment `578fd627`, 2026-12-07 20:31 CET)
+   ran before that; it accepts one exact Gemini web address, so a Gemini app that registered
+   itself after `26b7b2a` is signed out by a rollback to it. `6617f1e` (deployment `84d24a62`,
    2026-12-05 05:19 CET) ran before that, and `e11fa86` stood here until 2026-12-05, with
    `69b7983` beside it. Those two predate `bf5fd53`, so their `CALLBACKS` in `src/oauth.rs` list
    the Antigravity address again, and agy's sign-in and the tokens it holds count again. They
