@@ -124,7 +124,13 @@ connected. No agent enters the passphrase anywhere.
 passphrase checks per rolling minute across all sources together (not per-source; an outside
 caller can spend the budget). Once spent, the relay answers `429` with `Retry-After: 60` and
 its own "Too many passphrase attempts" page without checking the passphrase, so wait a minute
-and retry rather than assuming the passphrase is wrong.
+and retry rather than assuming the passphrase is wrong. A budget per source would keep a
+stranger from spending the owner's attempts, but it needs a decision about trusting the
+address Railway's edge forwards, so the code stays global. Railway's docs
+(docs.railway.com/networking/public-networking/specs-and-limits, read 2026-12-08) name only
+`X-Real-IP` for the client's address. They don't say whether the edge overwrites an
+`X-Real-IP` the client sent itself, or whether a request from inside the project can reach the
+relay without passing the edge. Settle both before keying a budget on that header.
 
 ## 4. Suspected compromise
 
@@ -136,8 +142,15 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops its mirrors,
    and every tool answers "the Mac is offline". Turning it on again waits for Alexander.
 2. **Inspect sign-ins and end the compromised connector:**
-   To see which apps signed in and which client last used each hosted inbox:
-   `railway ssh -- /usr/local/bin/agents-relay sign-ins`.
+   To see which apps signed in and which client last used each hosted inbox, run the relay's
+   own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume
+   ends up owned by root:
+   `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay sign-ins`.
+   Checked on 2026-12-08 against build `7846cfc`: one `sign-in` line per client (`apps`,
+   `platform`, first and last token) and one `inbox cloud-<chat>` line for each hosted inbox a
+   signed-in client used since that build, naming the client. A `@cloud-<chat>` sender leads from its inbox line to its
+   client and from there to the app. The same app ID is on the passphrase page and in the
+   `oauth authorize …` and `oauth token issued …` lines of `railway logs`.
    - To end **every** connector sign-in, rotate `SIGNING_KEY`:
      `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | railway variable set SIGNING_KEY --stdin`.
      Railway redeploys; clients and tokens from before now get `invalid_client`.
@@ -146,9 +159,14 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
      deploy (section 2, step 4); to end `claude.ai`, remove its address from `CALLBACKS` and
      deploy. At start-up, before accepting a link, the relay drops the removed app's stored
      sign-in records and any mail its clients queued for the Mac (`end_unlisted`).
+     As of 2026-12-08 the list holds one ID, `user_bound_custom-mcp-e09b03435093e9b77f05e4cb`.
+     Both of Alexander's Gemini clients use it: the one registered by hand on 2026-12-04 and
+     the one Gemini registered itself on 2026-12-08. The ID follows the server, so a new
+     connect dialog for the relay shows it again. Removing it ends all Gemini access to the
+     relay until it is listed again.
    - To clear queued mail for a whole platform immediately while the Mac link is off (including
      legacy items queued before 2026-12-08 that carry no app label):
-     `railway ssh -- /usr/local/bin/agents-relay drop-pending <claude.ai|gemini-web|unknown>`.
+     `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-pending <claude.ai|gemini-web|unknown>`.
 3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
    variable from stdin and its file in the key registry, then restart Vitals for the link
    token. Alexander reads a new passphrase with Copy relay passphrase.
