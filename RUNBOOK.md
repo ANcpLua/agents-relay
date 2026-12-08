@@ -87,12 +87,13 @@ old build closes it on the `rules` frame, and reconnects within seconds.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `ebea9b8` on 2026-12-08 (deployment `96a2008b`,
-   22:47 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `e71cee4` on 2026-12-08 (deployment `7d4a16ee`,
+   23:14 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `7846cfc` (deployment `37c79ac0`, 2026-12-08 00:59 CET) ran
-   before it; it has no `mac_rules`, and with it Vitals loses the link once after each change
+   carry that deploy's time. `ebea9b8` (deployment `96a2008b`, 2026-12-08 22:47 CET) ran
+   before it; it has `mac_rules` and lacks `drop-rules`. `7846cfc` (deployment `37c79ac0`,
+   2026-12-08 00:59 CET) ran before that; it has no `mac_rules`, and with it Vitals loses the link once after each change
    of a rules file ("`mac_rules` returns no file or an old one" above). `26b7b2a` (deployment `a4023123`, 2026-12-08 00:04 CET) ran
    before it; it accepted any Gemini app ID with the `user_bound_custom-mcp-` prefix, so avoid
    rolling back to it unless necessary. `ddd2d62` (deployment `578fd627`, 2026-12-07 20:31 CET)
