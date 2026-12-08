@@ -132,6 +132,17 @@ address Railway's edge forwards, so the code stays global. Railway's docs
 `X-Real-IP` the client sent itself, or whether a request from inside the project can reach the
 relay without passing the edge. Settle both before keying a budget on that header.
 
+**Whose app an ID is:** Google does not document the ID. Other servers report one callback per
+Google user and server, `user_bound_custom-mcp-<numeric Google user id>-<server host, dots as
+underscores>` (danielvsantos/bliss `apps/api/utils/oauth.js`, crunchtools/trentina
+`docs/authentication.md`, erp-mafia/accounted `src/lib/auth/oauth-allowlist.ts`, read
+2026-12-08). This relay sees a 24-hex form instead (`…e09b…`; fmp-projects/fitness-ai-connector
+issue 3 shows another one). It was the same for `agents.otel.cc` on 2026-12-04 and 2026-12-08
+and different for another server (`…c8f1…` for `api.githubcopilot.com`). The reading that fits
+all of this: the hex form stands for the same pair, user and server, so another Google account
+gets another ID and `GEMINI_APP_IDS` pins Alexander's account. No second account has tried it.
+A sign-in that should not be there shows in `sign-ins` (section 4, step 2).
+
 ## 4. Suspected compromise
 
 Signs: requests Alexander didn't start, a `@cloud-*` sender asking for secrets or for this
