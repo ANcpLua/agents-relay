@@ -687,6 +687,170 @@ async fn sqlite_store_persists_roster_and_inbox_across_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Poll `mac_rules` until its answer satisfies `done`: the link's frames are applied in order,
+/// but a tool call can overtake a frame that is still on its way.
+async fn rules_until(relay: &Relay, token: &str, done: impl Fn(&Value) -> bool) -> Value {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let result = relay.tool(token, "mac_rules", json!({})).await;
+            if done(&result) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mac_rules never gave the expected answer")
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn mac_rules_serves_the_callers_file_offline_and_keeps_it_when_a_push_is_too_large() {
+    let dir = std::env::temp_dir().join(format!("agents-relay-test-{}", Uuid::new_v4()));
+    let db = dir.join("relay.sqlite");
+    let claude_rules = "# This Mac\n\nSynthetic rules for a Claude chat: Vollmacht, ä, 規則.\n";
+    let gemini_rules = "# This Mac\n\nSynthetic rules for a Gemini chat.\n";
+    let gemini_later = "# This Mac\n\nSynthetic rules for a Gemini chat, second edition.\n";
+
+    {
+        let relay = Relay::start(Some(&db), true).await;
+        let claude = relay.authorize_token(CLAUDE_CB).await;
+        let gemini = relay.authorize_token(GEMINI_CB).await;
+
+        // Before the first mirror the tool says so in plain words, with the Mac off and on.
+        let early = relay.tool(&claude, "mac_rules", json!({})).await;
+        assert_eq!(early["isError"], true);
+        assert!(text(&early).starts_with("The Mac has not sent its rules to the relay yet"));
+        let mut old_vitals = relay.connect_v2().await;
+        let _ = next_non_heartbeat(&mut old_vitals).await;
+        let early = relay.tool(&gemini, "mac_rules", json!({})).await;
+        assert_eq!(
+            early["isError"], true,
+            "a snapshot without rules mirrors none"
+        );
+        drop(old_vitals);
+
+        // A rules frame carries both files; each caller gets the one of its platform, and an
+        // argument that names the other file or a path changes nothing.
+        let mut ws = relay.connect_v2().await;
+        write_frame(
+            &mut ws,
+            json!({"type": "rules", "rules": [
+                {"platform": "claude.ai", "text": claude_rules},
+                {"platform": "gemini-web", "text": gemini_rules},
+                {"platform": "antigravity", "text": "not a platform of the relay"},
+            ]}),
+        )
+        .await;
+        let mine = payload(&rules_until(&relay, &claude, |r| r["isError"] == false).await);
+        assert_eq!(mine["file"], "CLAUDE.md");
+        assert_eq!(mine["platform"], "claude.ai");
+        assert_eq!(mine["text"], claude_rules);
+        assert_eq!(mine["bytes"], claude_rules.len());
+        assert_eq!(mine["sha256"], sha256_hex(claude_rules));
+        assert_eq!(mine["macOnline"], true);
+        assert!(mine["mirroredAt"].as_str().unwrap().ends_with('Z'));
+        let asked_for_other = payload(
+            &relay
+                .tool(
+                    &claude,
+                    "mac_rules",
+                    json!({"platform": "gemini-web", "file": "GEMINI.md", "path": "/etc/passwd"}),
+                )
+                .await,
+        );
+        assert_eq!(asked_for_other["file"], "CLAUDE.md");
+        assert_eq!(asked_for_other["text"], claude_rules);
+        let theirs = payload(&relay.tool(&gemini, "mac_rules", json!({})).await);
+        assert_eq!(theirs["file"], "GEMINI.md");
+        assert_eq!(theirs["platform"], "gemini-web");
+        assert_eq!(theirs["text"], gemini_rules);
+        assert_eq!(theirs["sha256"], sha256_hex(gemini_rules));
+
+        // A file over the limit of a mail body is not stored: the earlier one stays. The file
+        // beside it in the same frame is stored, which also shows the frame was applied.
+        let oversized = "x".repeat(16_001);
+        write_frame(
+            &mut ws,
+            json!({"type": "rules", "rules": [
+                {"platform": "claude.ai", "text": oversized},
+                {"platform": "gemini-web", "text": gemini_later},
+            ]}),
+        )
+        .await;
+        let later =
+            payload(&rules_until(&relay, &gemini, |r| text(r).contains("second edition")).await);
+        assert_eq!(later["sha256"], sha256_hex(gemini_later));
+        let kept = payload(&relay.tool(&claude, "mac_rules", json!({})).await);
+        assert_eq!(kept["text"], claude_rules);
+        // At the limit itself a file is stored.
+        let at_limit = "y".repeat(16_000);
+        write_frame(
+            &mut ws,
+            json!({"type": "rules", "rules": [{"platform": "claude.ai", "text": at_limit}]}),
+        )
+        .await;
+        let full = payload(&rules_until(&relay, &claude, |r| text(r).contains("yyyy")).await);
+        assert_eq!(full["bytes"], 16_000);
+        write_frame(
+            &mut ws,
+            json!({"type": "rules", "rules": [{"platform": "claude.ai", "text": claude_rules}]}),
+        )
+        .await;
+        let _ = rules_until(&relay, &claude, |r| text(r).contains("Vollmacht")).await;
+
+        // With the Mac's link gone the last mirror is still served, and says the Mac is off.
+        drop(ws);
+        let offline = payload(
+            &rules_until(&relay, &claude, |r| text(r).contains("\"macOnline\":false")).await,
+        );
+        assert_eq!(offline["text"], claude_rules);
+        assert!(offline["mirroredAt"].as_str().unwrap() >= mine["mirroredAt"].as_str().unwrap());
+        assert_eq!(
+            text(&relay.tool(&claude, "checklist_show", json!({})).await),
+            "the Mac is offline"
+        );
+    }
+
+    {
+        // A restart keeps both files, and a snapshot that carries rules replaces one.
+        let relay = Relay::start(Some(&db), true).await;
+        let claude = relay.authorize_token(CLAUDE_CB).await;
+        let gemini = relay.authorize_token(GEMINI_CB).await;
+        let kept = payload(&relay.tool(&claude, "mac_rules", json!({})).await);
+        assert_eq!(kept["text"], claude_rules);
+        assert_eq!(kept["macOnline"], false);
+        let kept = payload(&relay.tool(&gemini, "mac_rules", json!({})).await);
+        assert_eq!(kept["text"], gemini_later);
+
+        let ws_url = relay.base.replacen("http://", "ws://", 1) + "/link";
+        let mut req = ws_url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {LINK}").parse().unwrap());
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "snapshot", "version": 2, "checklists": [], "roster": [],
+                "rules": [{"platform": "gemini-web", "text": gemini_rules}]
+            }),
+        )
+        .await;
+        let back =
+            payload(&rules_until(&relay, &gemini, |r| !text(r).contains("second edition")).await);
+        assert_eq!(back["text"], gemini_rules);
+        assert_eq!(back["macOnline"], true);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn pending_permanent_error_creates_dead_letter_and_sender_record_delivers() {
     let relay = Relay::start(None, true).await;

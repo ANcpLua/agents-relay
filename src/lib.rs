@@ -272,6 +272,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         version,
         checklists,
         roster,
+        rules,
     }) = serde_json::from_str(&text)
     else {
         return;
@@ -287,6 +288,10 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
     else {
         return;
     };
+
+    if !rules.is_empty() && !broker.receive(id, FromMac::Rules { rules }).await {
+        return;
+    }
 
     if !send_json(&mut socket, &ToMac::Heartbeat).await {
         broker.disconnect(id).await;

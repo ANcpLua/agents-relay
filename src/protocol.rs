@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::oauth::Platform;
+
 pub const VERSION_V1: u8 = 1;
 pub const VERSION_V2: u8 = 2;
 pub const VERSION: u8 = VERSION_V2;
@@ -338,6 +340,14 @@ pub struct ChecklistActor {
     pub other: serde_json::Map<String, Value>,
 }
 
+/// One of the Mac's two instruction files as Vitals read it from its installed path:
+/// `~/.claude/CLAUDE.md` for platform `claude.ai`, `~/.gemini/GEMINI.md` for `gemini-web`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesFile {
+    pub platform: String,
+    pub text: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMac {
@@ -345,6 +355,13 @@ pub enum FromMac {
         version: u8,
         checklists: Vec<Checklist>,
         roster: Vec<Value>,
+        /// Absent from a Vitals older than 2026-12-08, which leaves the stored rules as they are.
+        #[serde(default)]
+        rules: Vec<RulesFile>,
+    },
+    /// The Mac's rules again, after one of the two files changed on disk.
+    Rules {
+        rules: Vec<RulesFile>,
     },
     Checklists {
         checklists: Vec<Checklist>,
@@ -439,8 +456,13 @@ pub enum Outcome {
 pub enum Read {
     Summaries,
     Checklist(Uuid),
-    Changes { list: Uuid, revision: u64 },
+    Changes {
+        list: Uuid,
+        revision: u64,
+    },
     Roster,
+    /// The rules file of the caller's platform; the platform comes from the signed token.
+    Rules(Platform),
 }
 
 #[cfg(test)]

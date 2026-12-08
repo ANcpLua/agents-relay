@@ -15,14 +15,20 @@ use crate::{
     oauth::{ClientTag, Platform},
     protocol::{
         Checklist, FromMac, HOP_LIMIT_ERROR, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
-        Operation, Outcome, RETRY_INTERVAL_SECS, Read, StoppedAction, ToMac,
+        Operation, Outcome, RETRY_INTERVAL_SECS, Read, RulesFile, StoppedAction, ToMac,
         UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2, hosted_target_chat, is_broadcast,
-        normalize_target, preview_line,
+        is_valid_text, normalize_target, preview_line,
     },
     store::{ActivePlatformInbox, IdempotencyLookup, OutboundInput, PendingMacItem, Store},
 };
 
 const OFFLINE: &str = "the Mac is offline";
+pub const RULES_UNKNOWN_PLATFORM: &str = "This sign-in names no platform the relay knows (claude.ai or \
+    gemini-web), so the relay has no rules file for it. Go on with the rules in this connector's \
+    instructions and say that you could not read the Mac's rules.";
+pub const RULES_NOT_MIRRORED: &str = "The Mac has not sent its rules to the relay yet, so there is \
+    nothing to read. Go on with the rules in this connector's instructions, say that you could not \
+    read the Mac's rules, and call mac_rules again before your next job.";
 const TIMEOUT: &str = "the Mac did not answer before the deadline";
 const BUSY: &str = "the relay is busy";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1414,6 +1420,7 @@ impl State {
                 let mirrored_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
                 self.store.save_mac_roster(&roster, &mirrored_at);
             }
+            FromMac::Rules { rules } => self.save_rules(&rules),
             FromMac::Result {
                 id,
                 result,
@@ -1723,7 +1730,48 @@ impl State {
         }
     }
 
+    /// Keep each rules file that names a known platform and fits a mail body. Anything else,
+    /// an oversized file included, leaves the stored file of that platform as it is.
+    fn save_rules(&self, rules: &[RulesFile]) {
+        let mirrored_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        for file in rules {
+            let known = [Platform::ClaudeAi, Platform::GeminiWeb]
+                .iter()
+                .any(|platform| platform.as_str() == file.platform);
+            if known && is_valid_text(&file.text) {
+                self.store
+                    .save_mac_rules(&file.platform, &file.text, &mirrored_at);
+            }
+        }
+    }
+
+    /// The stored rules file of the caller's platform. It is read from the store alone, so it
+    /// is served while the Mac is offline and after a restart.
+    fn read_rules(&self, via: Platform) -> ToolResult {
+        let file = match via {
+            Platform::ClaudeAi => "CLAUDE.md",
+            Platform::GeminiWeb => "GEMINI.md",
+            Platform::Unknown => return Err(RULES_UNKNOWN_PLATFORM.into()),
+        };
+        let rules = self
+            .store
+            .load_mac_rules(via.as_str())
+            .ok_or_else(|| RULES_NOT_MIRRORED.to_owned())?;
+        Ok(json!({
+            "file": file,
+            "platform": via.as_str(),
+            "macOnline": self.connection.is_some(),
+            "mirroredAt": rules.mirrored_at,
+            "bytes": rules.text.len(),
+            "sha256": rules.sha256,
+            "text": rules.text,
+        }))
+    }
+
     fn read(&self, read: Read, now_ts: i64) -> ToolResult {
+        if let Read::Rules(via) = read {
+            return self.read_rules(via);
+        }
         if matches!(read, Read::Roster) {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
@@ -1783,7 +1831,7 @@ impl State {
                 let list = find(&mirror.data, list)?;
                 Ok(list.answer(changes(&list.data, revision)?))
             }
-            Read::Roster => unreachable!(),
+            Read::Roster | Read::Rules(_) => unreachable!(),
         }
     }
 }
@@ -2178,6 +2226,41 @@ mod tests {
         let inbox = state.store.pop_messages("asker", now);
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0]["in_reply_to"], request);
+    }
+
+    #[test]
+    fn rules_follow_the_callers_platform_and_an_unknown_platform_gets_no_file() {
+        let state = State::new(Store::open_memory().unwrap(), false);
+        assert_eq!(
+            state.read(Read::Rules(Platform::ClaudeAi), 0).unwrap_err(),
+            RULES_NOT_MIRRORED
+        );
+        let file = |platform: &str, text: &str| RulesFile {
+            platform: platform.into(),
+            text: text.into(),
+        };
+        state.save_rules(&[
+            file("claude.ai", "for Claude"),
+            file("gemini-web", "for Gemini"),
+            file("unknown", "for nobody"),
+        ]);
+        let read = |via| state.read(Read::Rules(via), 0);
+        let claude = read(Platform::ClaudeAi).unwrap();
+        assert_eq!(claude["file"], "CLAUDE.md");
+        assert_eq!(claude["text"], "for Claude");
+        assert_eq!(claude["macOnline"], false);
+        let gemini = read(Platform::GeminiWeb).unwrap();
+        assert_eq!(gemini["file"], "GEMINI.md");
+        assert_eq!(gemini["text"], "for Gemini");
+        assert_eq!(read(Platform::Unknown).unwrap_err(), RULES_UNKNOWN_PLATFORM);
+        assert!(state.store.load_mac_rules("unknown").is_none());
+
+        // Empty, oversized or NUL-carrying text leaves the stored file as it is.
+        let too_long = "x".repeat(crate::protocol::MAX_TEXT + 1);
+        state.save_rules(&[file("claude.ai", &too_long), file("gemini-web", " \n")]);
+        state.save_rules(&[file("claude.ai", "a\0b")]);
+        assert_eq!(read(Platform::ClaudeAi).unwrap()["text"], "for Claude");
+        assert_eq!(read(Platform::GeminiWeb).unwrap()["text"], "for Gemini");
     }
 
     #[tokio::test(start_paused = true)]

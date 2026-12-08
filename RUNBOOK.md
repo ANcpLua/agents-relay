@@ -57,6 +57,25 @@ The relay has no live link from Vitals.
    it alive.
 4. The Mac sleeps or has no network: nothing to do until it wakes.
 
+### `mac_rules` returns no file or an old one
+
+`mac_rules` serves `~/.claude/CLAUDE.md` and `~/.gemini/GEMINI.md` from the relay's database
+(README, "The Mac's rules"). Its `mirroredAt` is the time Vitals last sent the file, at connect
+or after a change on disk.
+
+1. Compare its `sha256` with `shasum -a 256 ~/.claude/CLAUDE.md` (or `~/.gemini/GEMINI.md`).
+   Equal hashes with an old `mirroredAt` only mean that the link has been up since then.
+2. Different hashes, or "The Mac has not sent its rules": the Vitals log (quick checks) names a
+   file it did not push, because it is missing, not UTF-8 or over 16,000 bytes, and the
+   **Hosted agents** menu shows the same. The dotfiles hold both files under that limit
+   (`tests/test_instruction_budget.py`); fix the file there, not here.
+3. Nothing in the log: the installed Vitals predates the push (before 2026-12-08). Run
+   `./install.sh` in `~/RiderProjects/vitals`.
+
+A rollback to a build before this tool (section 2, step 3) removes `mac_rules` from the
+connector. Vitals then loses the link once each time one of the two files changes, because the
+old build closes it on the `rules` frame, and reconnects within seconds.
+
 ## 2. The relay is down or failing
 
 `/health` isn't 200, deployments show FAILED, or the tools return server errors.
@@ -150,8 +169,10 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
 
 1. **Cut the link at once:**
    `defaults write dev.ancplua.vitals HostedAgentsEnabled -bool false`, then
-   `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops its mirrors,
-   and every tool answers "the Mac is offline". Turning it on again waits for Alexander.
+   `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops the checklists,
+   and every tool that needs the Mac answers "the Mac is offline" or queues its mail;
+   `mail_roster` and `mac_rules` keep answering from the last stored mirror (read in the code
+   on 2026-12-08). Turning it on again waits for Alexander.
 2. **Inspect sign-ins and end the compromised connector:**
    To see which apps signed in and which client last used each hosted inbox, run the relay's
    own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume

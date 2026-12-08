@@ -379,6 +379,27 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      "reason": "request expired"
    }
    ```
+10. **`rules`** (added 2026-12-08, after this spec was implemented; the same array may ride in
+    `snapshot.rules`): the Mac's two instruction files as installed, `~/.claude/CLAUDE.md` as
+    platform `claude.ai` and `~/.gemini/GEMINI.md` as `gemini-web`. Sent at connect and when one
+    of them changes on disk.
+    ```json
+    {
+      "type": "rules",
+      "rules": [
+        { "platform": "claude.ai", "text": "# This Mac\n..." },
+        { "platform": "gemini-web", "text": "# This Mac\n..." }
+      ]
+    }
+    ```
+    The relay stores each entry in `rules_mirror` with `mirrored_at` and the SHA-256 of the text.
+    An entry with another platform, or a text that is empty, holds a NUL or exceeds `MAX_TEXT`
+    (16,000 bytes), is skipped and the stored file stays. The tool `mac_rules` returns the file of
+    the caller's platform (`via` of its token) as
+    `{ file, platform, macOnline, mirroredAt, bytes, sha256, text }`, also while the Mac is
+    offline. It takes no argument; a caller whose platform is `unknown` gets an error and no
+    file, and so does every caller before the first mirror. A relay build before this frame
+    closes the link on `rules` (unknown `type`) and ignores `snapshot.rules`.
 
 ### 2.4 Broadcasts (`to: "all"` / `"@all"`) from hosted chats
 

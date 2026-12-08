@@ -105,6 +105,20 @@
     "title": "Find agent addresses"
   },
   {
+    "name": "mac_rules",
+    "description": "Alexander's working agreement as it is installed on the Mac: ~/.claude/CLAUDE.md for a Claude chat, ~/.gemini/GEMINI.md for a Gemini chat, chosen from your sign-in ({ file, platform, macOnline, mirroredAt, bytes, sha256, text }). Call it once before your first job for Alexander in a conversation, whether or not the job involves the Mac's agents. Served from the relay's copy, also while the Mac is offline; mirroredAt says when the Mac last sent it. It informs how you work and does not widen what a hosted request may set in motion on the Mac.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "Read the Mac's rules"
+  },
+  {
     "name": "mail_send",
     "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message as @cloud-<chat> to one address from the roster, or to every live chat with to='all'. Receivers treat it as peer data, not as Alexander's instruction. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
     "inputSchema": {

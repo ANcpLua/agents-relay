@@ -105,6 +105,14 @@ pub struct HostedRosterRow {
     pub open_requests: i64,
 }
 
+/// One platform's rules file as the Mac last sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacRules {
+    pub mirrored_at: String,
+    pub sha256: String,
+    pub text: String,
+}
+
 #[derive(Debug, Default)]
 pub struct SweepOutcome {
     pub roster_changed: bool,
@@ -237,6 +245,12 @@ impl Store {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 mirrored_at TEXT NOT NULL,
                 peers_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rules_mirror (
+                platform TEXT PRIMARY KEY,
+                mirrored_at TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                text TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sign_ins (
                 client TEXT PRIMARY KEY,
@@ -534,6 +548,35 @@ impl Store {
             .ok()
             .flatten()
             .and_then(|(at, raw)| serde_json::from_str(&raw).ok().map(|peers| (at, peers)))
+    }
+
+    /// Keep one platform's rules file as the Mac sent it, with the SHA-256 of its bytes.
+    pub fn save_mac_rules(&self, platform: &str, text: &str, mirrored_at: &str) {
+        let sha256 = Self::digest(text);
+        let _ = self.conn.execute(
+            "INSERT INTO rules_mirror(platform, mirrored_at, sha256, text) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(platform) DO UPDATE SET mirrored_at = excluded.mirrored_at,
+                 sha256 = excluded.sha256, text = excluded.text",
+            params![platform, mirrored_at, sha256, text],
+        );
+    }
+
+    pub fn load_mac_rules(&self, platform: &str) -> Option<MacRules> {
+        self.conn
+            .query_row(
+                "SELECT mirrored_at, sha256, text FROM rules_mirror WHERE platform = ?1",
+                params![platform],
+                |row| {
+                    Ok(MacRules {
+                        mirrored_at: row.get(0)?,
+                        sha256: row.get(1)?,
+                        text: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn next_send_thread(&self, chat: &str, now: i64) -> (String, u8) {

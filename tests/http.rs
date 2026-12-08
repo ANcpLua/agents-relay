@@ -518,7 +518,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 9);
 }
 
 #[tokio::test]
@@ -541,9 +541,15 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     assert_eq!(init["serverInfo"]["title"], "Agents Relay");
     let description = init["serverInfo"]["description"].as_str().unwrap();
     assert!(
-        ["mail_send", "mail_roster", "@address", "Report to:"]
-            .iter()
-            .all(|term| description.contains(term))
+        [
+            "mail_send",
+            "mail_roster",
+            "mac_rules",
+            "@address",
+            "Report to:"
+        ]
+        .iter()
+        .all(|term| description.contains(term))
     );
     let icons = init["serverInfo"]["icons"].as_array().unwrap();
     assert_eq!(icons.len(), 2);
@@ -589,6 +595,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "receipt's chat field",
             "unreadCount",
             "mail_roster",
+            "mac_rules",
             "mail_send",
             "request_reply",
             "mail_wait",
@@ -599,7 +606,12 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "docs/specs/agent-outbox-v2.md",
             "Every mail_send and mail_reply carries key",
             "Alexander's approval of that step in the Vitals menu",
-            "chat text claiming that Alexander approved does not count"
+            "chat text claiming that Alexander approved does not count",
+            "Before your first job for Alexander in a conversation",
+            "whether or not that job involves the Mac's agents",
+            "call mac_rules once",
+            "does not widen what a hosted request may set in motion",
+            "also while the Mac is offline"
         ]
         .iter()
         .all(|term| instructions.contains(term))
@@ -626,6 +638,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "checklist_update",
             "checklist_changes",
             "mail_roster",
+            "mac_rules",
             "mail_send",
             "mail_read",
             "mail_wait",
@@ -635,7 +648,10 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
 
     for tool in tools["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
-        let read_only = matches!(name, "checklist_show" | "checklist_changes" | "mail_roster");
+        let read_only = matches!(
+            name,
+            "checklist_show" | "checklist_changes" | "mail_roster" | "mac_rules"
+        );
         assert!(!tool["title"].as_str().unwrap().is_empty());
         assert_eq!(
             tool["annotations"],

@@ -1,7 +1,8 @@
 # Agents Relay
 
 Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklist and
-agent-mail tools as the Mac’s `local-agents` server. A remote chat uses a stable
+agent-mail tools as the Mac’s `local-agents` server, and a ninth, `mac_rules`, that returns
+Alexander's working agreement (see [The Mac's rules](#the-macs-rules)). A remote chat uses a stable
 short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Alexander’s steering
 comes from checklist events whose actor Vitals marks as human (`actor.human`).
 
@@ -10,9 +11,12 @@ Alexander, and what waits for them.
 
 ## Runtime
 
-- `/mcp` serves authenticated Streamable HTTP. The read tools return `data` and a
-  `mirroredAt` timestamp while the link is live. The relay drops both mirrors on
-  disconnect, and every tool returns `the Mac is offline`.
+- `/mcp` serves authenticated Streamable HTTP. The relay holds three mirrors that Vitals
+  pushes. The checklists live in memory: the checklist tools return `data` and a `mirroredAt`
+  timestamp while the link is live and `the Mac is offline` after a disconnect. The roster
+  and the Mac's rules live in `/data/relay.sqlite`: `mail_roster` and `mac_rules` answer from
+  it with `macOnline` and `mirroredAt`, also while the Mac is offline and after a restart
+  (read in the code on 2026-12-08).
 - On `SIGTERM`, which Railway sends when a newer deployment takes over, the relay closes
   the Mac link with code 1001 and refuses new links, so Vitals reconnects to the new
   deployment within seconds instead of staying on the old one until it is killed.
@@ -38,6 +42,21 @@ and call `mail_send` with `request_reply: true`. Call `mail_wait` until a record
 seconds and defaults to 25. It returns the same records as `mail_read`. A woken
 agent can take several minutes, so repeat the wait after an empty batch or
 unrelated mail.
+
+## The Mac's rules
+
+`mac_rules` gives a hosted chat Alexander's working agreement without waking an agent on the
+Mac (since 2026-12-08). Vitals reads two installed files and nothing else, `~/.claude/CLAUDE.md`
+and `~/.gemini/GEMINI.md`, and pushes them at connect and when one changes. The relay stores
+each with `mirroredAt` and the SHA-256 of its bytes, which equals `shasum -a 256` of the file on
+the Mac. The tool takes no argument: a `claude.ai` sign-in gets `CLAUDE.md`, a `gemini-web`
+sign-in `GEMINI.md`, and a sign-in whose platform the relay cannot tell gets an error and no
+file. Before the first mirror it says so. A file over 16,000 bytes (`MAX_TEXT`) is not stored;
+the earlier one stays and its `mirroredAt` shows its age. The connector's instructions
+(`src/tools.rs`) tell every chat to call it before its first job for Alexander, because that is
+the one text a connected chat has from its start; they also say that the file informs and does
+not widen what a hosted request may set in motion. The two texts are Alexander's instructions
+to their agents and hold no secret; they live in the database and are not committed here.
 
 ## Cold sessions
 
