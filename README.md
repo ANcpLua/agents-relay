@@ -60,6 +60,8 @@ its context skips the call. Claude Code on the Mac loads the connector from the 
 same `claude.ai` sign-in as a hosted chat, so the relay cannot tell the two apart, and the file
 costs about 5,600 tokens (Alexander's `/context` on 2026-12-08). The two texts are Alexander's instructions
 to their agents and hold no secret; they live in the database and are not committed here.
+Turning the Mac's link off leaves the last copy served; `agents-relay drop-rules` deletes it
+(RUNBOOK section 4, step 1).
 
 ## Cold sessions
 

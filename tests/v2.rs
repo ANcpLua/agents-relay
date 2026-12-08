@@ -846,6 +846,31 @@ async fn mac_rules_serves_the_callers_file_offline_and_keeps_it_when_a_push_is_t
             payload(&rules_until(&relay, &gemini, |r| !text(r).contains("second edition")).await);
         assert_eq!(back["text"], gemini_rules);
         assert_eq!(back["macOnline"], true);
+
+        // `agents-relay drop-rules` (RUNBOOK section 4) takes both files back while the relay
+        // runs: the next read finds none, for either platform, and a second run drops nothing.
+        drop(ws);
+        let _ = rules_until(&relay, &gemini, |r| text(r).contains("\"macOnline\":false")).await;
+        let run = || {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_agents-relay"))
+                .arg("drop-rules")
+                .env("RELAY_DB", &db)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(run().starts_with("dropped 2 stored rules file(s)"));
+        for token in [&claude, &gemini] {
+            let gone = relay.tool(token, "mac_rules", json!({})).await;
+            assert_eq!(gone["isError"], true);
+            assert!(text(&gone).starts_with("The Mac has not sent its rules to the relay yet"));
+        }
+        assert!(run().starts_with("dropped 0 stored rules file(s)"));
     }
 
     let _ = std::fs::remove_dir_all(&dir);

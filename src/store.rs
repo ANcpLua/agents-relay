@@ -561,6 +561,13 @@ impl Store {
         );
     }
 
+    /// Deletes every stored rules file; returns how many went.
+    pub fn delete_mac_rules(&self) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM rules_mirror", [])
+            .map_err(|e| format!("store error: {e}"))
+    }
+
     pub fn load_mac_rules(&self, platform: &str) -> Option<MacRules> {
         self.conn
             .query_row(

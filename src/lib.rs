@@ -184,6 +184,21 @@ pub fn drop_pending_mail(db_path: &Path, via: &str) -> Result<usize, &'static st
         .map_err(|_| "failed to delete the queued mail")
 }
 
+/// Deletes the Mac's rules files the relay stored for `mac_rules`, from the relay database at
+/// `db_path`; returns how many went. RUNBOOK section 4: cutting the Mac link leaves the last
+/// copy readable by every signed-in connector. The running relay reads the database on each
+/// call, so `mac_rules` answers "not sent yet" at once. Vitals sends both files again at its
+/// next connect, so run it after the link is off.
+pub fn drop_rules(db_path: &Path) -> Result<usize, &'static str> {
+    if !db_path.is_file() {
+        return Err("no relay database at that path (RELAY_DB)");
+    }
+    let store = Store::open_path(db_path).map_err(|_| "failed to open relay SQLite database")?;
+    store
+        .delete_mac_rules()
+        .map_err(|_| "failed to delete the stored rules")
+}
+
 async fn icon_png() -> Response {
     (
         [

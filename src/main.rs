@@ -6,7 +6,8 @@ use tokio::{
     time::sleep,
 };
 
-const USAGE: &str = "usage: agents-relay [drop-pending <claude.ai|gemini-web|unknown> | sign-ins]";
+const USAGE: &str =
+    "usage: agents-relay [drop-pending <claude.ai|gemini-web|unknown> | drop-rules | sign-ins]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -26,6 +27,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ["drop-pending", via] => {
             let dropped = agents_relay::drop_pending_mail(&db_path, via)?;
             println!("dropped {dropped} item(s) that {via} queued for the Mac");
+            return Ok(());
+        }
+        ["drop-rules"] => {
+            let dropped = agents_relay::drop_rules(&db_path)?;
+            println!(
+                "dropped {dropped} stored rules file(s); mac_rules has none until Vitals sends them again"
+            );
             return Ok(());
         }
         ["sign-ins"] => {
