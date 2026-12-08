@@ -611,7 +611,8 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "whether or not that job involves the Mac's agents",
             "call mac_rules once",
             "does not widen what a hosted request may set in motion",
-            "also while the Mac is offline"
+            "also while the Mac is offline",
+            "Skip the call when that file is already in your context"
         ]
         .iter()
         .all(|term| instructions.contains(term))
@@ -653,6 +654,12 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "checklist_show" | "checklist_changes" | "mail_roster" | "mac_rules"
         );
         assert!(!tool["title"].as_str().unwrap().is_empty());
+        if name == "mac_rules" {
+            // Local sessions load the connector too and already hold the file (review of 0f32fc5).
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("skip it when that file is already in your context"));
+            assert_eq!(tool["inputSchema"]["properties"], json!({}));
+        }
         assert_eq!(
             tool["annotations"],
             json!({

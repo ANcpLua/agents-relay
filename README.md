@@ -55,7 +55,10 @@ file. Before the first mirror it says so. A file over 16,000 bytes (`MAX_TEXT`) 
 the earlier one stays and its `mirroredAt` shows its age. The connector's instructions
 (`src/tools.rs`) tell every chat to call it before its first job for Alexander, because that is
 the one text a connected chat has from its start; they also say that the file informs and does
-not widen what a hosted request may set in motion. The two texts are Alexander's instructions
+not widen what a hosted request may set in motion, and that a chat which already has the file in
+its context skips the call. Claude Code on the Mac loads the connector from the account with the
+same `claude.ai` sign-in as a hosted chat, so the relay cannot tell the two apart, and the file
+costs about 5,600 tokens (Alexander's `/context` on 2026-12-08). The two texts are Alexander's instructions
 to their agents and hold no secret; they live in the database and are not committed here.
 
 ## Cold sessions

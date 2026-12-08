@@ -106,7 +106,7 @@
   },
   {
     "name": "mac_rules",
-    "description": "Alexander's working agreement as it is installed on the Mac: ~/.claude/CLAUDE.md for a Claude chat, ~/.gemini/GEMINI.md for a Gemini chat, chosen from your sign-in ({ file, platform, macOnline, mirroredAt, bytes, sha256, text }). Call it once before your first job for Alexander in a conversation, whether or not the job involves the Mac's agents. Served from the relay's copy, also while the Mac is offline; mirroredAt says when the Mac last sent it. It informs how you work and does not widen what a hosted request may set in motion on the Mac.",
+    "description": "Alexander's working agreement as it is installed on the Mac: ~/.claude/CLAUDE.md for a Claude chat, ~/.gemini/GEMINI.md for a Gemini chat, chosen from your sign-in ({ file, platform, macOnline, mirroredAt, bytes, sha256, text }). Call it once before your first job for Alexander in a conversation, whether or not the job involves the Mac's agents; skip it when that file is already in your context, as in Claude Code or agy on the Mac, which load it at their start. Served from the relay's copy, also while the Mac is offline; mirroredAt says when the Mac last sent it. It informs how you work and does not widen what a hosted request may set in motion on the Mac.",
     "inputSchema": {
       "type": "object",
       "properties": {}

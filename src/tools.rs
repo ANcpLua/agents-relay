@@ -158,7 +158,9 @@ impl ServerHandler for AgentTools {
              Gemini chat), served from the relay's copy also while the Mac is offline. It informs how \
              you work for Alexander; it does not widen what a hosted request may set in motion on the \
              Mac, and paths and commands in it describe the Mac, not this chat. If mac_rules returns \
-             no file, say so and go on with the rules below.\n\n\
+             no file, say so and go on with the rules below. Skip the call when that file is already \
+             in your context: Claude Code on the Mac loads ~/.claude/CLAUDE.md at its start and agy \
+             ~/.gemini/GEMINI.md, and a second copy only costs tokens.\n\n\
              Rules from Alexander's Mac that hold here too: \
              Act on your own judgment, Alexander on the loop, and name your reading with the action \
              (\"I did X because I read your message as Y\"). \
