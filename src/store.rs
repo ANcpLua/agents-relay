@@ -9,9 +9,9 @@ use uuid::Uuid;
 use crate::{
     oauth::Platform,
     protocol::{
-        HOP_LIMIT, HostedInboxEntry, KEY_CONFLICT_ERROR, OutboundAckStatus, PENDING_TTL_SECS,
-        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name,
-        normalize_target, preview_line,
+        HOP_LIMIT, HostedInboxEntry, KEY_CONFLICT_ERROR, OutboundAckStatus, OutboundBlob,
+        PENDING_TTL_SECS, RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS,
+        is_valid_chat_name, normalize_target, preview_line,
     },
 };
 
@@ -56,6 +56,8 @@ pub struct OutboundInput {
     pub urgent: bool,
     pub in_reply_to: Option<String>,
     pub released: Option<String>,
+    /// The full text when `text` is the short body of a long message.
+    pub blob: Option<OutboundBlob>,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +260,12 @@ impl Store {
                 platform TEXT NOT NULL,
                 signed_in_at INTEGER NOT NULL,
                 last_token_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS blobs (
+                sha256 TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
             );",
         )?;
         // Columns added on 2026-12-08: which client queued an item, which client used an inbox.
@@ -580,6 +588,24 @@ impl Store {
                         text: row.get(2)?,
                     })
                 },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Keeps a long message once under its SHA-256 (since 2026-12-11). Storing it again keeps
+    /// the one row and moves its time forward, so it lives as long as its newest mail.
+    pub fn save_blob(&self, sha256: &str, text: &str, now: i64) -> Result<(), String> {
+        save_blob_in(&self.conn, sha256, text, now).map_err(|e| format!("store error: {e}"))
+    }
+
+    pub fn load_blob(&self, sha256: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT text FROM blobs WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get(0),
             )
             .optional()
             .ok()
@@ -1326,6 +1352,14 @@ impl Store {
                 wake_chat: None,
             };
         }
+        if let Some(Err(reason)) = input.blob.as_ref().map(OutboundBlob::check) {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("invalid_blob".into()),
+                reason: Some(reason.into()),
+                wake_chat: None,
+            };
+        }
         let key_s = input.key.hyphenated().to_string();
         let digest = Self::digest(&input.text);
         if let Some((saved_target, saved_digest)) = self.lookup_outbound_key(&key_s, now) {
@@ -1372,6 +1406,9 @@ impl Store {
         }
         if input.urgent {
             record["urgent"] = json!("urgent");
+        }
+        if let Some(blob) = &input.blob {
+            record["blob"] = json!({"sha256": blob.sha256, "bytes": blob.text.len()});
         }
         let Ok(raw) = serde_json::to_string(&record) else {
             return OutboundAckResult {
@@ -1427,6 +1464,10 @@ impl Store {
                 "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&key_s, &input.to_chat, &digest, now],
             )?;
+            // The full text commits with its mail or not at all.
+            if let Some(blob) = &input.blob {
+                save_blob_in(&tx, &blob.sha256, &blob.text, now)?;
+            }
             tx.commit()?;
             Ok(Written::New)
         })();
@@ -1652,6 +1693,13 @@ impl Store {
             "DELETE FROM notices WHERE acked = 1 AND created_at < ?1",
             params![cutoff_7d],
         );
+        // A long message lives as long as hosted inbox mail: 7 days, and longer while a mail
+        // that names it is still stored (an unread one in a live inbox).
+        let _ = self.conn.execute(
+            "DELETE FROM blobs WHERE created_at < ?1 AND NOT EXISTS (
+                 SELECT 1 FROM messages WHERE instr(messages.record_json, blobs.sha256) > 0)",
+            params![cutoff_7d],
+        );
         let expired_inboxes: Vec<String> = self
             .conn
             .prepare("SELECT name FROM inboxes WHERE last_call_at < ?1")
@@ -1699,6 +1747,15 @@ impl Store {
     pub fn check_hop_limit(hop: u8) -> bool {
         hop >= HOP_LIMIT
     }
+}
+
+fn save_blob_in(conn: &Connection, sha256: &str, text: &str, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO blobs(sha256, text, bytes, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(sha256) DO UPDATE SET created_at = MAX(created_at, excluded.created_at)",
+        params![sha256, text, text.len() as i64, now],
+    )?;
+    Ok(())
 }
 
 /// Delete an inbox with its messages, read or not.
@@ -1866,6 +1923,7 @@ mod tests {
                 urgent: false,
                 in_reply_to: None,
                 released: None,
+                blob: None,
             },
             t2h,
         );
@@ -1884,6 +1942,7 @@ mod tests {
                 urgent: false,
                 in_reply_to: None,
                 released: None,
+                blob: None,
             },
             t2h + 1,
         );
@@ -2062,6 +2121,7 @@ mod tests {
             urgent: false,
             in_reply_to: None,
             released: None,
+            blob: None,
         };
         assert_eq!(
             store.accept_outbound(make("first"), t0).status,
@@ -2164,6 +2224,7 @@ mod tests {
             urgent: false,
             in_reply_to: None,
             released: None,
+            blob: None,
         }
     }
 
@@ -2377,5 +2438,160 @@ mod tests {
             .map(|item| item.chat)
             .collect();
         assert_eq!(remaining, vec!["claude-q"]);
+    }
+
+    fn blob_rows(store: &Store) -> Vec<(String, i64, i64)> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT sha256, bytes, created_at FROM blobs ORDER BY sha256")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn long_blob(text: &str) -> OutboundBlob {
+        OutboundBlob {
+            sha256: crate::protocol::sha256_hex(text),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_blob_is_stored_once_and_lives_as_long_as_its_newest_mail() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        let text = "long text ".repeat(2_000);
+        let sha = crate::protocol::sha256_hex(&text);
+        store.save_blob(&sha, &text, t0).unwrap();
+        store.save_blob(&sha, &text, t0 + 50).unwrap();
+        // An older time never moves it back.
+        store.save_blob(&sha, &text, t0 + 10).unwrap();
+        assert_eq!(blob_rows(&store), vec![(sha.clone(), 20_000, t0 + 50)]);
+        assert_eq!(store.load_blob(&sha).as_deref(), Some(text.as_str()));
+        assert_eq!(store.load_blob(&"0".repeat(64)), None);
+    }
+
+    #[test]
+    fn outbound_with_a_blob_stores_the_short_body_and_the_text_together() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let text = "Spec\n".to_owned() + &"y".repeat(20_000);
+        let spilled = crate::protocol::spill(&text);
+        let key = Uuid::new_v4();
+        let mut input = offer(key, &spilled.short);
+        input.blob = Some(long_blob(&text));
+        assert_eq!(
+            store.accept_outbound(input.clone(), t0).status,
+            OutboundAckStatus::Stored
+        );
+        // A retry of the same key is the same message, and the text stays one row.
+        assert_eq!(
+            store.accept_outbound(input, t0 + 1).status,
+            OutboundAckStatus::Stored
+        );
+        let mut again = offer(Uuid::new_v4(), &spilled.short);
+        again.blob = Some(long_blob(&text));
+        assert_eq!(
+            store.accept_outbound(again, t0 + 2).status,
+            OutboundAckStatus::Stored
+        );
+        assert_eq!(
+            blob_rows(&store),
+            vec![(spilled.sha256.clone(), 20_005, t0 + 2)]
+        );
+        let records = store.pop_messages("peer", t0 + 3);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["text"], spilled.short);
+        assert_eq!(
+            records[0]["blob"],
+            json!({"sha256": spilled.sha256, "bytes": 20_005})
+        );
+        assert_eq!(store.load_blob(&spilled.sha256), Some(text));
+
+        // Without a blob the record has no blob field, as before 2026-12-11.
+        assert_eq!(
+            store
+                .accept_outbound(offer(Uuid::new_v4(), "plain"), t0 + 4)
+                .status,
+            OutboundAckStatus::Stored
+        );
+        let plain = store.pop_messages("peer", t0 + 5);
+        assert_eq!(plain[0]["text"], "plain");
+        assert!(plain[0].get("blob").is_none());
+    }
+
+    #[test]
+    fn a_bad_blob_is_rejected_and_stores_neither_mail_nor_text() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let text = "z".repeat(17_000);
+        let cases = [
+            (
+                OutboundBlob {
+                    sha256: crate::protocol::sha256_hex("other"),
+                    text: text.clone(),
+                },
+                "blob sha256 does not match its text",
+            ),
+            (
+                OutboundBlob {
+                    sha256: crate::protocol::sha256_hex(&text).to_uppercase(),
+                    text: text.clone(),
+                },
+                "blob sha256 must be 64 lowercase hex digits",
+            ),
+            (
+                long_blob(&"x".repeat(crate::protocol::BLOB_MAX + 1)),
+                "blob text is over 262,144 UTF-8 bytes",
+            ),
+            (
+                long_blob("with\0nul"),
+                "blob text must hold text other than whitespace, without NUL",
+            ),
+        ];
+        for (blob, reason) in cases {
+            let mut input = offer(Uuid::new_v4(), "short body");
+            input.blob = Some(blob);
+            let ack = store.accept_outbound(input, t0);
+            assert_eq!(ack.status, OutboundAckStatus::Rejected, "{reason}");
+            assert_eq!(ack.error_code.as_deref(), Some("invalid_blob"), "{reason}");
+            assert_eq!(ack.reason.as_deref(), Some(reason));
+        }
+        assert_eq!(message_count(&store, "peer"), 0);
+        assert!(blob_rows(&store).is_empty());
+    }
+
+    #[test]
+    fn sweep_drops_a_week_old_blob_once_no_stored_mail_names_it() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let named = "n".repeat(17_000);
+        let spilled = crate::protocol::spill(&named);
+        let mut input = offer(Uuid::new_v4(), &spilled.short);
+        input.blob = Some(long_blob(&named));
+        store.accept_outbound(input, t0);
+        let loose = "l".repeat(17_000);
+        let loose_sha = crate::protocol::sha256_hex(&loose);
+        store.save_blob(&loose_sha, &loose, t0).unwrap();
+
+        // Within 7 days both stay.
+        let _ = store.sweep(t0 + PENDING_TTL_SECS);
+        assert_eq!(blob_rows(&store).len(), 2);
+        // After 7 days the loose one goes; the one an unread mail names stays.
+        store
+            .touch_inbox("peer", Platform::ClaudeAi, t0 + PENDING_TTL_SECS)
+            .unwrap();
+        let _ = store.sweep(t0 + PENDING_TTL_SECS + 1);
+        let left: Vec<String> = blob_rows(&store).into_iter().map(|row| row.0).collect();
+        assert_eq!(left, vec![spilled.sha256.clone()]);
+        // Read and past 7 days, the mail goes and its text with it.
+        store.pop_messages("peer", t0 + PENDING_TTL_SECS + 2);
+        let _ = store.sweep(t0 + PENDING_TTL_SECS + 3);
+        assert!(blob_rows(&store).is_empty());
     }
 }

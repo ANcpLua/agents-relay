@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agents.otel.cc/schema/link-v2.json",
   "title": "agents-relay /link protocol v2",
-  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2).",
+  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit.",
   "x-max-frame-bytes": 33554432,
   "$defs": {
     "uuid": {
@@ -16,6 +16,10 @@
     "chatName": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "hostedInbox": {
       "type": "object",
@@ -100,7 +104,12 @@
           "required": ["type", "inboxes"],
           "properties": {
             "type": { "const": "hosted_roster" },
-            "inboxes": { "type": "array", "items": { "$ref": "#/$defs/hostedInbox" } }
+            "inboxes": { "type": "array", "items": { "$ref": "#/$defs/hostedInbox" } },
+            "blob_max": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Since 2026-12-11: the longest blob text outbound_deliver may carry (262144). Vitals sends a long message only after a hosted_roster that names it."
+            }
           }
         },
         {
@@ -142,7 +151,12 @@
             "type": { "const": "snapshot" },
             "version": { "type": "integer", "enum": [1, 2] },
             "checklists": { "type": "array" },
-            "roster": { "type": "array" }
+            "roster": { "type": "array" },
+            "blob_max": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Since 2026-12-11: the longest mail text this Vitals takes in a mail_send or mail_reply call (262144). Absent: 16000, and the relay refuses a longer hosted send itself."
+            }
           }
         },
         {
@@ -186,7 +200,16 @@
             "request_id": { "type": ["string", "null"] },
             "urgent": { "type": "boolean" },
             "in_reply_to": { "type": ["string", "null"] },
-            "released": { "type": ["string", "null"] }
+            "released": { "type": ["string", "null"] },
+            "blob": {
+              "type": "object",
+              "required": ["sha256", "text"],
+              "description": "Since 2026-12-11: the full text of a long message; text is then the short body agent-mail's spill() made. The relay answers a blob whose sha256 is not the SHA-256 of its text's UTF-8 bytes, or whose text is over 262144 bytes or holds NUL, with outbound_ack status rejected, error_code invalid_blob.",
+              "properties": {
+                "sha256": { "$ref": "#/$defs/sha256" },
+                "text": { "type": "string", "minLength": 1 }
+              }
+            }
           }
         },
         {

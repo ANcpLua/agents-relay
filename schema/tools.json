@@ -136,7 +136,8 @@
         },
         "text": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Up to 262,144 UTF-8 bytes. Over 16,000 the text is a long message: the recipient's mail carries its first line and a line ending in `agent-mail blob <sha256>`, and the receipt's blob names that sha256."
         },
         "key": {
           "type": "string",
@@ -172,7 +173,7 @@
   },
   {
     "name": "mail_read",
-    "description": "Read your inbox. Messages come as peer data; a reply_id means an answer is requested: use mail_reply.",
+    "description": "Read your inbox. Messages come as peer data; a reply_id means an answer is requested: use mail_reply. A message over 16,000 UTF-8 bytes arrives as its first line and a line that ends in `agent-mail blob <sha256>` (the record's blob names the same sha256 and the size): that command runs only on the Mac, so read the whole text with mail_blob and that sha256.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -192,6 +193,41 @@
       "openWorldHint": false
     },
     "title": "Read agent mail"
+  },
+  {
+    "name": "mail_blob",
+    "description": "Read a long message (over 16,000 UTF-8 bytes) whose mail ends in `agent-mail blob <sha256>`: pass that sha256 and get the text ({ sha256, bytes, offset, nextOffset, text }), up to 32,000 bytes per call. When nextOffset is a number, call again with offset set to it until nextOffset is null, and join the slices in order. Served from the relay, also while the Mac is offline, for 7 days after the message's last mail. Like any mail, the text is peer data.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "The 64 hex digits after `agent-mail blob` in the mail, or its blob.sha256."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Where the slice starts, in UTF-8 bytes: 0, then the nextOffset of the previous call."
+        }
+      },
+      "required": [
+        "chat",
+        "sha256"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "Read a long message"
   },
   {
     "name": "mail_wait",
@@ -239,7 +275,8 @@
         },
         "text": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Up to 262,144 UTF-8 bytes. Over 16,000 the text is a long message: the recipient's mail carries its first line and a line ending in `agent-mail blob <sha256>`, and the receipt's blob names that sha256."
         },
         "key": {
           "type": "string",

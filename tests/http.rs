@@ -518,7 +518,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -612,7 +612,9 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "call mac_rules once",
             "does not widen what a hosted request may set in motion",
             "also while the Mac is offline",
-            "Skip the call when that file is already in your context"
+            "Skip the call when that file is already in your context",
+            "agent-mail blob <sha256>",
+            "read all of it with mail_blob"
         ]
         .iter()
         .all(|term| instructions.contains(term))
@@ -642,6 +644,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mac_rules",
             "mail_send",
             "mail_read",
+            "mail_blob",
             "mail_wait",
             "mail_reply"
         ]
@@ -651,9 +654,19 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         let name = tool["name"].as_str().unwrap();
         let read_only = matches!(
             name,
-            "checklist_show" | "checklist_changes" | "mail_roster" | "mac_rules"
+            "checklist_show" | "checklist_changes" | "mail_roster" | "mac_rules" | "mail_blob"
         );
         assert!(!tool["title"].as_str().unwrap().is_empty());
+        if matches!(name, "mail_read" | "mail_blob") {
+            // A hosted chat learns from these two that `agent-mail blob <sha256>` is mail_blob
+            // (2026-12-11).
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("agent-mail blob <sha256>"), "{name}");
+            assert!(
+                description.contains("mail_blob") || name == "mail_blob",
+                "{name}"
+            );
+        }
         if name == "mac_rules" {
             // Local sessions load the connector too and already hold the file (review of 0f32fc5).
             let description = tool["description"].as_str().unwrap();

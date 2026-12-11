@@ -14,10 +14,11 @@ use uuid::Uuid;
 use crate::{
     oauth::{ClientTag, Platform},
     protocol::{
-        Checklist, FromMac, HOP_LIMIT_ERROR, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
-        Operation, Outcome, RETRY_INTERVAL_SECS, Read, RulesFile, StoppedAction, ToMac,
-        UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2, hosted_target_chat, is_broadcast,
-        is_valid_text, normalize_target, preview_line,
+        BLOB_MAX, BLOB_SLICE, Checklist, FromMac, HOP_LIMIT_ERROR, KEY_CONFLICT_ERROR,
+        KEY_REQUIRED_ERROR, KEY_WARNING, MAX_TEXT, Operation, Outcome, RETRY_INTERVAL_SECS, Read,
+        RulesFile, Spilled, StoppedAction, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1,
+        VERSION_V2, hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256,
+        normalize_target, preview_line, spill,
     },
     store::{ActivePlatformInbox, IdempotencyLookup, OutboundInput, PendingMacItem, Store},
 };
@@ -30,6 +31,12 @@ pub const RULES_NOT_MIRRORED: &str = "The Mac has not sent its rules to the rela
     nothing to read. Go on with the rules in this connector's instructions, say that you could not \
     read the Mac's rules, and call mac_rules again before your next job.";
 const TIMEOUT: &str = "the Mac did not answer before the deadline";
+/// Why a long message queued for the Mac went back to its sender: the Vitals that connected
+/// takes no mail text over 16,000 bytes (one from before 2026-12-11).
+const TOO_LONG_FOR_VITALS: &str =
+    "too long for the Mac's Vitals, which takes 16,000 UTF-8 bytes per mail";
+pub const BLOB_HASH_ERROR: &str =
+    "sha256 must be the 64 hex digits that a long message names after `agent-mail blob`";
 const BUSY: &str = "the relay is busy";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CODE_LIFETIME: Duration = Duration::from_secs(120);
@@ -130,10 +137,13 @@ impl Broker {
         answer.await.ok()
     }
 
+    /// `blob_max` is what the snapshot named: the longest mail text that Vitals takes in a
+    /// call. A Vitals from before 2026-12-11 names none and takes `MAX_TEXT`.
     pub async fn connect(
         &self,
         id: Uuid,
         version: u8,
+        blob_max: Option<usize>,
         output: mpsc::Sender<ToMac>,
         checklists: Vec<Checklist>,
         roster: Vec<Value>,
@@ -142,6 +152,7 @@ impl Broker {
         let link = Connection {
             id,
             version,
+            text_max: blob_max.unwrap_or(MAX_TEXT).clamp(MAX_TEXT, BLOB_MAX),
             output,
             _replaced: replaced,
         };
@@ -340,6 +351,8 @@ struct State {
 struct Connection {
     id: Uuid,
     version: u8,
+    /// The longest mail text this Vitals takes in a call (`MAX_TEXT` before 2026-12-11).
+    text_max: usize,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
 }
@@ -598,7 +611,10 @@ impl State {
             return;
         }
         let inboxes = self.store.hosted_roster(now_ts);
-        let _ = self.send_v2_frame(ToMac::HostedRoster { inboxes });
+        let _ = self.send_v2_frame(ToMac::HostedRoster {
+            inboxes,
+            blob_max: BLOB_MAX,
+        });
     }
 
     fn push_cancellations(&mut self) {
@@ -660,12 +676,33 @@ impl State {
             return;
         };
         let version = link.version;
+        let text_max = link.text_max;
         let items = self.store.list_pending();
+        let mut returned = false;
         for item in items {
             if self.calls.len() >= MAX_CALLS {
                 break;
             }
             if self.in_flight_pending.contains(&item.id) {
+                continue;
+            }
+            if item.text.len() > text_max {
+                // Queued while the Mac was away, for a Vitals that takes longer text; this one
+                // would refuse it. The sender gets it back as a dead letter, as for any refusal.
+                self.store.remove_pending(item.id);
+                self.store.push_dead_letter_to_hosted(
+                    &item.chat,
+                    &item.via,
+                    item.id,
+                    &normalize_target(&item.target),
+                    TOO_LONG_FOR_VITALS,
+                    item.request_id.as_deref().or(item.in_reply_to.as_deref()),
+                    &preview_line(&item.text),
+                    true,
+                    Utc::now().timestamp(),
+                );
+                self.wake_chat(&item.chat);
+                returned = true;
                 continue;
             }
             let op = pending_to_operation(&item);
@@ -692,6 +729,9 @@ impl State {
                 }
                 Err(_) => break,
             }
+        }
+        if returned {
+            self.push_notices_and_cancellations();
         }
     }
 
@@ -762,6 +802,31 @@ impl State {
             self.store
                 .note_inbox_client(chat, via.as_str(), &id.to_string());
         }
+    }
+
+    /// A hosted chat's text over `MAX_TEXT` is kept as a blob, so `mail_blob` reads it: for a
+    /// hosted recipient, whose mail carries the short body, and for the sender's own chat when
+    /// the text goes to the Mac. `None` for a text that fits a mail body.
+    fn keep_long_text(&self, text: &str, now_ts: i64) -> Result<Option<Spilled>, String> {
+        if text.len() <= MAX_TEXT {
+            return Ok(None);
+        }
+        let spilled = spill(text);
+        self.store.save_blob(&spilled.sha256, text, now_ts)?;
+        Ok(Some(spilled))
+    }
+
+    /// The refusal for a text the connected Vitals would refuse itself: one from before
+    /// 2026-12-11 takes 16,000 bytes. Without a link the text is queued and checked at drain.
+    fn refuse_too_long_for_link(&self, text: &str) -> Option<String> {
+        let max = self.connection.as_ref()?.text_max;
+        (text.len() > max).then(|| {
+            format!(
+                "message is {} UTF-8 bytes; the Mac's Vitals takes at most {max} per mail (a Vitals \
+                 from before 2026-12-11). Send a shorter message or split it.",
+                text.len()
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -942,15 +1007,25 @@ impl State {
             if dest_changed {
                 self.push_hosted_roster(now_ts);
             }
+            let long = match self.keep_long_text(&text, now_ts) {
+                Ok(long) => long,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
             let req_id = request_reply.then(|| Uuid::new_v4().hyphenated().to_string());
             let mut record = json!({
                 "id": key.hyphenated().to_string(),
                 "from": format!("cloud-{chat}"),
                 "via": via.as_str(),
-                "text": text,
+                "text": long.as_ref().map_or(text.as_str(), |long| long.short.as_str()),
                 "thread": thread,
                 "hop": hop,
             });
+            if let Some(long) = &long {
+                record["blob"] = blob_info(long);
+            }
             if let Some(ref rid) = req_id {
                 record["reply_id"] = json!(rid);
             }
@@ -993,6 +1068,9 @@ impl State {
                 "state": "parked",
                 "recipient": format!("cloud-{dest_chat}"),
             });
+            if let Some(long) = &long {
+                receipt["blob"] = blob_info(long);
+            }
             if let Some(rid) = req_id {
                 receipt["requestID"] = json!(rid);
             }
@@ -1027,6 +1105,14 @@ impl State {
                 self.settle(call_id, deadline, reply, Ok(receipt));
                 return;
             }
+            if let Some(refusal) = self.refuse_too_long_for_link(&text) {
+                let _ = reply.send(Err(refusal));
+                return;
+            }
+            if let Err(err) = self.keep_long_text(&text, now_ts) {
+                let _ = reply.send(Err(err));
+                return;
+            }
             let op = Operation::MailSend {
                 chat: chat.clone(),
                 to,
@@ -1058,6 +1144,14 @@ impl State {
 
         // Single local target (A2, A3, A7, A17). The request ID takes agent-mail's tag form and
         // travels with the call, live or queued, so the receipt and the answer agree (item E).
+        if let Some(refusal) = self.refuse_too_long_for_link(&text) {
+            let _ = reply.send(Err(refusal));
+            return;
+        }
+        if let Err(err) = self.keep_long_text(&text, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
+        }
         let req_id = request_reply.then(|| Uuid::new_v4().simple().to_string());
         let pending_item = PendingMacItem {
             id: key,
@@ -1242,15 +1336,25 @@ impl State {
         if let (Some(info), Some(thread), Some(hop)) = (req_info, thread_opt.clone(), hop_opt)
             && !info.asker_local
         {
-            let record = json!({
+            let long = match self.keep_long_text(&text, now_ts) {
+                Ok(long) => long,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let mut record = json!({
                 "id": key.hyphenated().to_string(),
                 "from": format!("cloud-{chat}"),
                 "via": via.as_str(),
-                "text": text,
+                "text": long.as_ref().map_or(text.as_str(), |long| long.short.as_str()),
                 "thread": thread,
                 "hop": hop,
                 "in_reply_to": reply_id,
             });
+            if let Some(long) = &long {
+                record["blob"] = blob_info(long);
+            }
             match self.store.insert_message(
                 key,
                 &info.asker_chat,
@@ -1281,6 +1385,9 @@ impl State {
                 "recipient": format!("cloud-{}", info.asker_chat),
                 "inReplyTo": reply_id,
             });
+            if let Some(long) = &long {
+                receipt["blob"] = blob_info(long);
+            }
             if missing_key {
                 receipt["warning"] = json!(KEY_WARNING);
             }
@@ -1292,6 +1399,14 @@ impl State {
         }
 
         // Hosted -> local reply.
+        if let Some(refusal) = self.refuse_too_long_for_link(&text) {
+            let _ = reply.send(Err(refusal));
+            return;
+        }
+        if let Err(err) = self.keep_long_text(&text, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
+        }
         let pending_item = PendingMacItem {
             id: key,
             chat: chat.clone(),
@@ -1459,6 +1574,7 @@ impl State {
                 urgent,
                 in_reply_to,
                 released,
+                blob,
             } => {
                 let res = self.store.accept_outbound(
                     OutboundInput {
@@ -1473,6 +1589,7 @@ impl State {
                         urgent,
                         in_reply_to,
                         released,
+                        blob,
                     },
                     now_ts,
                 );
@@ -1513,15 +1630,19 @@ impl State {
                             if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
                                 self.push_hosted_roster(now_ts);
                             }
+                            let long = self.keep_long_text(&item.text, now_ts).ok().flatten();
                             let mut record = json!({
                                 "id": item.id.hyphenated().to_string(),
                                 "from": format!("cloud-{}", item.chat),
                                 "via": item.via,
-                                "text": item.text,
+                                "text": long.as_ref().map_or(item.text.as_str(), |long| long.short.as_str()),
                                 "thread": item.thread,
                                 "hop": 0,
                                 "released": item.released,
                             });
+                            if let Some(long) = &long {
+                                record["blob"] = blob_info(long);
+                            }
                             if let Some(ref in_reply) = item.in_reply_to {
                                 record["in_reply_to"] = json!(in_reply);
                             }
@@ -1641,6 +1762,28 @@ impl State {
         match result {
             Outcome::Ok { data } => {
                 self.store.remove_pending(item.id);
+                if data.get("state").and_then(Value::as_str) == Some("refused") {
+                    // The sender was told "queuedForMac" and is waiting: an agent-mail from
+                    // before 2026-12-11 refuses a hosted text over 16,000 bytes this way.
+                    let reason = data
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("refused by the Mac");
+                    self.store.push_dead_letter_to_hosted(
+                        &item.chat,
+                        &item.via,
+                        item.id,
+                        &normalize_target(&item.target),
+                        reason,
+                        item.request_id.as_deref().or(item.in_reply_to.as_deref()),
+                        &preview_line(&item.text),
+                        true,
+                        now_ts,
+                    );
+                    self.wake_chat(&item.chat);
+                    self.push_notices_and_cancellations();
+                    return;
+                }
                 let is_held = data
                     .get("state")
                     .and_then(Value::as_str)
@@ -1768,10 +1911,56 @@ impl State {
         }))
     }
 
-    fn read(&self, read: Read, now_ts: i64) -> ToolResult {
-        if let Read::Rules(via) = read {
-            return self.read_rules(via);
+    /// One slice of a long message from the relay's store, for `mail_blob`. The hash is the
+    /// key: a chat learns it from the mail that names it. `chat` must be the caller's own, as
+    /// for `mail_read`, but reading changes nothing.
+    fn read_blob(
+        &self,
+        chat: &str,
+        via: Platform,
+        sha256: &str,
+        offset: usize,
+        now_ts: i64,
+    ) -> ToolResult {
+        self.store.check_inbox_access(chat, via, now_ts)?;
+        let key = normalize_sha256(sha256).ok_or_else(|| BLOB_HASH_ERROR.to_owned())?;
+        let text = self.store.load_blob(&key).ok_or_else(|| {
+            format!(
+                "the relay holds no long message with SHA-256 {key}. It keeps one for 7 days after \
+                 its last mail; a long message between agents on the Mac stays there (agent-mail blob)."
+            )
+        })?;
+        let bytes = text.len();
+        if offset >= bytes || !text.is_char_boundary(offset) {
+            return Err(format!(
+                "offset {offset} is not the start of a slice of this {bytes}-byte message; start at 0 \
+                 and pass on nextOffset"
+            ));
         }
+        let mut end = (offset + BLOB_SLICE).min(bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(json!({
+            "sha256": key,
+            "bytes": bytes,
+            "offset": offset,
+            "nextOffset": (end < bytes).then_some(end),
+            "text": &text[offset..end],
+        }))
+    }
+
+    fn read(&self, read: Read, now_ts: i64) -> ToolResult {
+        let read = match read {
+            Read::Rules(via) => return self.read_rules(via),
+            Read::Blob {
+                chat,
+                via,
+                sha256,
+                offset,
+            } => return self.read_blob(&chat, via, &sha256, offset, now_ts),
+            other => other,
+        };
         if matches!(read, Read::Roster) {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
@@ -1831,7 +2020,7 @@ impl State {
                 let list = find(&mirror.data, list)?;
                 Ok(list.answer(changes(&list.data, revision)?))
             }
-            Read::Roster | Read::Rules(_) => unreachable!(),
+            Read::Roster | Read::Rules(_) | Read::Blob { .. } => unreachable!(),
         }
     }
 }
@@ -1898,12 +2087,20 @@ fn format_other_chat_key_error(other_chat: &str) -> String {
     )
 }
 
+/// What a receipt says about a long message: the hash `mail_blob` reads it by, and its size.
+fn blob_info(long: &Spilled) -> Value {
+    json!({"sha256": long.sha256, "bytes": long.bytes})
+}
+
 fn queued_receipt(item: &PendingMacItem, missing_key: bool) -> Value {
     let mut receipt = json!({
         "id": item.id.hyphenated().to_string(),
         "state": "queuedForMac",
         "recipient": normalize_target(&item.target),
     });
+    if item.text.len() > MAX_TEXT {
+        receipt["blob"] = blob_info(&spill(&item.text));
+    }
     if let Some(ref rid) = item.request_id {
         receipt["requestID"] = json!(rid);
     }
@@ -2302,7 +2499,7 @@ mod tests {
         let old = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let replaced = broker
-            .connect(old, VERSION_V1, output, vec![], vec![])
+            .connect(old, VERSION_V1, None, output, vec![], vec![])
             .await
             .unwrap();
         let request = tokio::spawn({
@@ -2323,7 +2520,7 @@ mod tests {
         let replacement = Uuid::new_v4();
         let (output, mut new_mailbox) = mpsc::channel(16);
         let _replacement = broker
-            .connect(replacement, VERSION_V1, output, vec![], vec![])
+            .connect(replacement, VERSION_V1, None, output, vec![], vec![])
             .await
             .unwrap();
         assert!(replaced.await.is_err());
@@ -2348,7 +2545,7 @@ mod tests {
         let conn_id = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(conn_id, VERSION_V2, output, vec![], vec![])
+            .connect(conn_id, VERSION_V2, None, output, vec![], vec![])
             .await
             .unwrap();
         // Drain initial hosted_roster frame.
@@ -2442,7 +2639,7 @@ mod tests {
         let broker = Broker::start();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(Uuid::new_v4(), VERSION_V2, output, vec![], vec![])
+            .connect(Uuid::new_v4(), VERSION_V2, None, output, vec![], vec![])
             .await
             .unwrap();
         let req = tokio::spawn({
@@ -2559,7 +2756,7 @@ mod tests {
         // Capacity 1 so we can deterministically fill the outgoing link buffer.
         let (output, mut mailbox) = mpsc::channel(1);
         let _replaced = broker
-            .connect(conn_id, VERSION_V2, output.clone(), vec![], vec![])
+            .connect(conn_id, VERSION_V2, None, output.clone(), vec![], vec![])
             .await
             .unwrap();
         // Drain initial hosted_roster.
@@ -2593,6 +2790,7 @@ mod tests {
                     urgent: false,
                     in_reply_to: None,
                     released: None,
+                    blob: None,
                 },
             )
             .await;

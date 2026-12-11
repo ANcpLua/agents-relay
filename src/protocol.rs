@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::oauth::Platform;
@@ -8,6 +9,16 @@ pub const VERSION_V1: u8 = 1;
 pub const VERSION_V2: u8 = 2;
 pub const VERSION: u8 = VERSION_V2;
 pub const MAX_TEXT: usize = 16_000;
+/// The longest message that crosses the relay, in UTF-8 bytes (since 2026-12-11). A mail body
+/// stays within `MAX_TEXT`: a longer text travels as a blob, stored once under its SHA-256, and
+/// the mail carries the short body `spill` makes. agent-mail on the Mac does the same with its
+/// own `LIMIT` (dotfiles `mail.py`, 008855e).
+pub const BLOB_MAX: usize = 262_144;
+/// How much of a blob one `mail_blob` call returns, in UTF-8 bytes, cut back to a character
+/// boundary: two mail bodies, so a slice fits a tool result as a mail does.
+pub const BLOB_SLICE: usize = 32_000;
+/// The short body keeps the first non-empty line, cut to this many characters (`mail.py`).
+pub const BLOB_FIRST_LINE: usize = 1_000;
 pub const MAX_TO: usize = 256;
 pub const MAX_WAIT_SECONDS: u8 = 25;
 pub const PENDING_TTL_SECS: i64 = 7 * 86_400;
@@ -41,6 +52,138 @@ pub fn is_valid_chat_name(chat: &str) -> bool {
 
 pub fn is_valid_text(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_TEXT && !text.contains('\0')
+}
+
+/// A mail text a hosted chat may send: like `is_valid_text`, up to `BLOB_MAX` bytes.
+pub fn is_valid_mail_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= BLOB_MAX && !text.contains('\0')
+}
+
+/// Lowercase hex of the SHA-256 of the text's UTF-8 bytes, as `shasum -a 256` prints it.
+pub fn sha256_hex(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// The 64 hex digits of a SHA-256 as a caller wrote them, trimmed and lowercased; `None` for
+/// anything else.
+pub fn normalize_sha256(raw: &str) -> Option<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+/// A long message: its SHA-256, its size and the short body a mail carries instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spilled {
+    pub sha256: String,
+    pub bytes: usize,
+    pub short: String,
+}
+
+/// The short body of a long text, byte for byte as agent-mail's `spill()` writes it (dotfiles
+/// `src/skills/agent-messaging/mail.py`, 008855e): the first non-empty line, cut to
+/// `BLOB_FIRST_LINE` characters, then the size and the command that prints the rest. Hosted
+/// chats read that command as `mail_blob` (its tool description says so). tests/spill_cases.json
+/// holds cases generated from `mail.py`; the two change together.
+pub fn spill(text: &str) -> Spilled {
+    let sha256 = sha256_hex(text);
+    let short = format!(
+        "{}\nLong message: {} UTF-8 bytes, over the {}-byte mail limit. Read all of it with: agent-mail blob {sha256}",
+        first_line_preview(text, BLOB_FIRST_LINE),
+        thousands(text.len()),
+        thousands(MAX_TEXT),
+    );
+    Spilled {
+        sha256,
+        bytes: text.len(),
+        short,
+    }
+}
+
+/// Python's `str.isspace()`: Rust's `char::is_whitespace` plus U+001C to U+001F.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// The characters Python's `str.splitlines()` ends a line at. `\r\n` splits twice here, which
+/// only adds an empty line, and empty lines are skipped.
+fn py_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r'
+            | '\u{0b}'
+            | '\u{0c}'
+            | '\u{1c}'
+            | '\u{1d}'
+            | '\u{1e}'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// `mail.py`'s `first_line_preview`: the first line that is not empty after `strip()`, cut to
+/// `max_len` characters (code points) with `...`.
+fn first_line_preview(text: &str, max_len: usize) -> String {
+    let line = text
+        .split(py_line_break)
+        .map(|line| line.trim_matches(py_space))
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| text.trim_matches(py_space));
+    if line.chars().count() <= max_len {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(max_len - 3).collect();
+    format!("{}...", cut.trim_end_matches(py_space))
+}
+
+/// A count with commas between thousands, as Python's `{n:,}`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The full text of a long message from the Mac, next to its short body in `outbound_deliver`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundBlob {
+    pub sha256: String,
+    pub text: String,
+}
+
+impl OutboundBlob {
+    /// A blob the relay stores: a lowercase SHA-256 that matches the text, which holds
+    /// something besides whitespace, no NUL and at most `BLOB_MAX` bytes.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("blob sha256 must be 64 lowercase hex digits");
+        }
+        if self.text.trim().is_empty() || self.text.contains('\0') {
+            return Err("blob text must hold text other than whitespace, without NUL");
+        }
+        if self.text.len() > BLOB_MAX {
+            return Err("blob text is over 262,144 UTF-8 bytes");
+        }
+        if sha256_hex(&self.text) != self.sha256 {
+            return Err("blob sha256 does not match its text");
+        }
+        Ok(())
+    }
 }
 
 pub fn is_valid_reply_id(reply_id: &str) -> bool {
@@ -246,7 +389,7 @@ impl Operation {
                 ..
             } if is_broadcast(to) => Err("wake_cold needs one address, not all"),
             Self::MailSend { to, text, .. }
-                if to.len() > MAX_TO || !is_valid_text(to) || !is_valid_text(text) =>
+                if to.len() > MAX_TO || !is_valid_text(to) || !is_valid_mail_text(text) =>
             {
                 Err("invalid mail address or message")
             }
@@ -254,7 +397,7 @@ impl Operation {
                 Err("seconds must be an integer from 1 to 25")
             }
             Self::MailReply { reply_id, text, .. }
-                if !is_valid_reply_id(reply_id) || !is_valid_text(text) =>
+                if !is_valid_reply_id(reply_id) || !is_valid_mail_text(text) =>
             {
                 Err("invalid reply ID or message")
             }
@@ -358,6 +501,11 @@ pub enum FromMac {
         /// Absent from a Vitals older than 2026-12-08, which leaves the stored rules as they are.
         #[serde(default)]
         rules: Vec<RulesFile>,
+        /// The longest mail text this Vitals takes in a `mail_send` or `mail_reply` call. Absent
+        /// from a Vitals older than 2026-12-11, which takes `MAX_TEXT`; the relay then refuses a
+        /// longer hosted send itself instead of passing it on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob_max: Option<usize>,
     },
     /// The Mac's rules again, after one of the two files changed on disk.
     Rules {
@@ -392,6 +540,10 @@ pub enum FromMac {
         in_reply_to: Option<String>,
         #[serde(default)]
         released: Option<String>,
+        /// The full text when `text` is the short body of a long message (Vitals since
+        /// 2026-12-11, which sends it only after a `hosted_roster` named `blob_max`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob: Option<OutboundBlob>,
     },
     SenderRecord {
         key: Uuid,
@@ -422,6 +574,10 @@ pub enum ToMac {
     Heartbeat,
     HostedRoster {
         inboxes: Vec<HostedInboxEntry>,
+        /// The longest blob text `outbound_deliver` may carry (`BLOB_MAX`, since 2026-12-11).
+        /// A Vitals sends a long message to a hosted inbox only after a roster that names it,
+        /// so a relay without blobs never gets one.
+        blob_max: usize,
     },
     OutboundAck {
         key: Uuid,
@@ -463,6 +619,13 @@ pub enum Read {
     Roster,
     /// The rules file of the caller's platform; the platform comes from the signed token.
     Rules(Platform),
+    /// A slice of a long message the relay stores, from `offset` (UTF-8 bytes).
+    Blob {
+        chat: String,
+        via: Platform,
+        sha256: String,
+        offset: usize,
+    },
 }
 
 #[cfg(test)]

@@ -32,7 +32,8 @@ Baseline commits verified on 2026-12-04:
 
 | Name | Value | Notes |
 | --- | --- | --- |
-| `MAX_TEXT` | `16_000` UTF-8 bytes | Non-empty after trim, no NUL (`\0`). Same across relay, Vitals and `mail.py`. |
+| `MAX_TEXT` | `16_000` UTF-8 bytes | Non-empty after trim, no NUL (`\0`). Same across relay, Vitals and `mail.py`. Since 2026-12-11 the limit of a mail body and of a checklist item; a longer mail text is a blob (`BLOB_MAX`). |
+| `BLOB_MAX` | `262_144` UTF-8 bytes (added 2026-12-11) | The longest mail text that crosses the relay. Over `MAX_TEXT` it is stored once under its SHA-256 (relay table `blobs`, agent-mail table `blobs`) and the mail carries the short body of `mail.py`'s `spill()`; hosted chats read the text with `mail_blob`. Announced as `snapshot.blob_max` (Vitals) and `hosted_roster.blob_max` (relay); a peer that leaves it out keeps `MAX_TEXT` (README, "Long messages"). |
 | `MAX_TO` | `256` UTF-8 bytes | Non-empty after trim, no NUL (`\0`). |
 | `MAX_FRAME_BYTES` | `32 * 1024 * 1024` (32 MiB) | Declare in `schema/link-v2.json` and enforce in both `protocol.rs` and `HostedAgentsProtocol.swift`. |
 | `MAX_WAIT_SECONDS` | `25` (default `25`, min `1`) | Hosted `mail_wait` long-poll bound. |
@@ -256,7 +257,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
    ```
    - `status`: `"stored"` | `"rejected"` | `"retry"`.
    - `"stored"`: relay persisted the message (or already had `key` with matching target+digest); Mac marks row `forwarded`.
-   - `"rejected"`: permanent refusal (`error_code`: `"inbox_expired"` | `"unknown_recipient"` | `"invalid_argument"` | `"key_conflict"`); Mac marks row dead and records dead letter to sender + `"Agent mail: dead letters"`.
+   - `"rejected"`: permanent refusal (`error_code`: `"inbox_expired"` | `"unknown_recipient"` | `"invalid_argument"` | `"key_conflict"` | `"invalid_blob"` since 2026-12-11); Mac marks row dead and records dead letter to sender + `"Agent mail: dead letters"`.
    - `"retry"`: transient relay error; Mac leaves row `outbound` for next retry.
 5. **`notices`** (relay-originated dead letters and hosted hop-6 stops for Vitals checklists):
    ```json
@@ -342,6 +343,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      "released": null
    }
    ```
+   Since 2026-12-11 a long message adds `"blob": {"sha256": "<64 lowercase hex>", "text": "<full text>"}`, and `text` is the short body. Vitals sends it only after a `hosted_roster` with `blob_max`; the relay stores blob and mail in one transaction or rejects the blob with `invalid_blob`.
 6. **`sender_record`** (Mac -> Relay decision or dead letter for a hosted sender, e.g., held mail Released / Dropped / expired, or Mac-side dead letter):
    ```json
    {

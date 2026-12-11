@@ -72,6 +72,22 @@ or after a change on disk.
 3. Nothing in the log: the installed Vitals predates the push (before 2026-12-08). Run
    `./install.sh` in `~/RiderProjects/vitals`.
 
+### A long message does not arrive or `mail_blob` finds nothing
+
+Since 2026-12-11 a text over 16,000 UTF-8 bytes crosses the relay as a blob (README, "Long
+messages"). Which side refused it says which side is older:
+
+1. A hosted sender got "message is N UTF-8 bytes; the Mac's Vitals takes at most 16000 per
+   mail", or a dead letter "too long for the Mac's Vitals": the connected Vitals sent no
+   `blob_max` in its snapshot. Run `./install.sh` in `~/RiderProjects/vitals`.
+2. A local sender got "a hosted chat takes at most 16000 through the relay and Vitals in use
+   now": agent-mail found `blob_max` 0 for that hosted inbox. Either Vitals predates
+   2026-12-11 or the relay sent no `blob_max` in `hosted_roster` (a build before then, after a
+   rollback). `curl -sS https://agents.otel.cc/health` names the build.
+3. `mail_blob` says the relay holds no long message with that hash: it is older than 7 days
+   and no stored mail names it any more, or it went between agents on the Mac only, where
+   `agent-mail blob <sha256>` prints it.
+
 A rollback to a build before this tool (section 2, step 3) removes `mac_rules` from the
 connector. Vitals then loses the link once each time one of the two files changes, because the
 old build closes it on the `rules` frame, and reconnects within seconds.
@@ -102,7 +118,11 @@ old build closes it on the `rules` frame, and reconnects within seconds.
    2026-12-05 05:19 CET) ran before that, and `e11fa86` stood here until 2026-12-05, with
    `69b7983` beside it. Those two predate `bf5fd53`, so their `CALLBACKS` in `src/oauth.rs` list
    the Antigravity address again, and agy's sign-in and the tokens it holds count again. They
-   also lack the fixes from `2591648` to `6617f1e`.
+   also lack the fixes from `2591648` to `6617f1e`. Every build before the long-message
+   change of 2026-12-11 refuses hosted text over 16,000 bytes, has no `mail_blob` and names no
+   `blob_max` in `hosted_roster`; after a rollback to one, Vitals keeps long mail for hosted
+   inboxes waiting in agent-mail, agent-mail refuses new long mail to them, and the stored
+   blobs stay in the database unused.
    Railway can't redeploy an old upload, so deploy that
    commit from a temporary worktree. Run it from the clone, which holds the Railway link:
    ```sh
@@ -183,7 +203,9 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    once the link is off, or Vitals sends them again at its next connect:
    `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-rules`.
    `mac_rules` then answers "The Mac has not sent its rules to the relay yet" (added
-   2026-12-08).
+   2026-12-08). Long messages stay readable the same way: since 2026-12-11 the relay keeps
+   each text over 16,000 bytes in its table `blobs` for 7 days after its last mail, and any
+   signed-in connector that knows a hash reads it with `mail_blob`; a sign-out ends that too.
 2. **Inspect sign-ins and end the compromised connector:**
    To see which apps signed in and which client last used each hosted inbox, run the relay's
    own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume

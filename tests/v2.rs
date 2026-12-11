@@ -1,5 +1,6 @@
 use std::{path::Path, time::Duration};
 
+use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, spill};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, redirect::Policy};
@@ -134,21 +135,27 @@ impl Relay {
     }
 
     async fn connect_v2(&self) -> Link {
+        self.connect_v2_with(None).await
+    }
+
+    /// A Vitals link whose snapshot names `blob_max` (since 2026-12-11) or, with `None`, one
+    /// from before that leaves it out.
+    async fn connect_v2_with(&self, blob_max: Option<usize>) -> Link {
         let ws_url = self.base.replacen("http://", "ws://", 1) + "/link";
         let mut req = ws_url.into_client_request().unwrap();
         req.headers_mut()
             .insert("authorization", format!("Bearer {LINK}").parse().unwrap());
         let (mut ws, _) = connect_async(req).await.unwrap();
-        write_frame(
-            &mut ws,
-            json!({
-                "type": "snapshot",
-                "version": 2,
-                "checklists": [],
-                "roster": [{"address": "onboarding", "live": true}]
-            }),
-        )
-        .await;
+        let mut snapshot = json!({
+            "type": "snapshot",
+            "version": 2,
+            "checklists": [],
+            "roster": [{"address": "onboarding", "live": true}]
+        });
+        if let Some(max) = blob_max {
+            snapshot["blob_max"] = json!(max);
+        }
+        write_frame(&mut ws, snapshot).await;
         ws
     }
 
@@ -197,6 +204,11 @@ impl Relay {
 
 fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
+}
+
+/// `text`, for tests whose own variable is called `text`.
+fn text_of(result: &Value) -> &str {
+    text(result)
 }
 
 fn payload(result: &Value) -> Value {
@@ -1329,4 +1341,443 @@ async fn chat_drift_guards_echo_chat_refuse_phantom_wait_catch_key_retry_and_rep
         .unwrap();
     assert_eq!(asker_final["openRequests"], 0);
     assert_eq!(asker_final["unreadCount"], 1);
+}
+
+/// A text over the 16,000-byte mail limit, with two- and three-byte characters on every line.
+fn long_text(first_line: &str, at_least: usize) -> String {
+    let mut text = format!("{first_line}\n");
+    let mut n = 0;
+    while text.len() < at_least {
+        text.push_str(&format!("line {n} with \u{e4} and \u{2713}\n"));
+        n += 1;
+    }
+    text
+}
+
+async fn next_of_type(ws: &mut Link, kind: &str) -> Value {
+    loop {
+        let frame = next_non_heartbeat(ws).await;
+        if frame["type"] == kind {
+            return frame;
+        }
+        assert_ne!(
+            frame["type"], "call",
+            "unexpected call while waiting for {kind}: {frame}"
+        );
+    }
+}
+
+/// Every slice of a blob through `mail_blob`, joined, and how many calls it took.
+async fn read_blob(relay: &Relay, token: &str, chat: &str, sha256: &str) -> (String, usize) {
+    let mut joined = String::new();
+    let mut offset = 0_u64;
+    let mut calls = 0;
+    loop {
+        let slice = payload(
+            &relay
+                .tool(
+                    token,
+                    "mail_blob",
+                    json!({"chat": chat, "sha256": sha256, "offset": offset}),
+                )
+                .await,
+        );
+        calls += 1;
+        assert_eq!(slice["offset"], offset);
+        let part = slice["text"].as_str().unwrap();
+        assert!(
+            !part.is_empty() && part.len() <= BLOB_SLICE,
+            "{}",
+            part.len()
+        );
+        joined.push_str(part);
+        match slice["nextOffset"].as_u64() {
+            Some(next) => {
+                assert_eq!(next, offset + part.len() as u64);
+                offset = next;
+            }
+            None => {
+                assert!(slice["nextOffset"].is_null());
+                assert_eq!(slice["bytes"], joined.len());
+                return (joined, calls);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_hosted_mail_carries_the_short_body_and_mail_blob_reads_it_in_slices() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+
+    // 200,000 bytes: over the 128 KiB an MCP request could carry until 2026-12-11.
+    let text = long_text("Spec for beta", 200_000);
+    let spilled = spill(&text);
+    let blob = json!({"sha256": spilled.sha256, "bytes": text.len()});
+    let receipt = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@cloud-beta", "text": text, "request_reply": true,
+                       "key": Uuid::new_v4().hyphenated().to_string()}),
+            )
+            .await,
+    );
+    assert_eq!(receipt["state"], "parked");
+    assert_eq!(receipt["blob"], blob);
+
+    let inbox = payload(
+        &relay
+            .tool(&gemini, "mail_read", json!({"chat": "beta"}))
+            .await,
+    );
+    assert_eq!(inbox[0]["text"], spilled.short);
+    assert!(
+        spilled
+            .short
+            .ends_with(&format!("agent-mail blob {}", spilled.sha256))
+    );
+    assert_eq!(inbox[0]["blob"], blob);
+
+    let (joined, calls) = read_blob(&relay, &gemini, "beta", &spilled.sha256.to_uppercase()).await;
+    assert_eq!(joined, text);
+    assert!(calls >= text.len().div_ceil(BLOB_SLICE), "{calls}");
+    // The sender's own chat reads it back too.
+    let (own, _) = read_blob(&relay, &claude, "alpha", &spilled.sha256).await;
+    assert_eq!(own, text);
+
+    let unknown = relay
+        .tool(
+            &gemini,
+            "mail_blob",
+            json!({"chat": "beta", "sha256": "0".repeat(64)}),
+        )
+        .await;
+    assert_eq!(unknown["isError"], true);
+    assert!(text_of(&unknown).contains("holds no long message"));
+    let malformed = relay
+        .tool(
+            &gemini,
+            "mail_blob",
+            json!({"chat": "beta", "sha256": "abc123"}),
+        )
+        .await;
+    assert_eq!(malformed["isError"], true);
+    assert!(text_of(&malformed).contains("64 hex digits"));
+    let inside_a_character = (1..text.len())
+        .find(|&i| !text.is_char_boundary(i))
+        .unwrap();
+    for offset in [inside_a_character, text.len()] {
+        let bad = relay
+            .tool(
+                &gemini,
+                "mail_blob",
+                json!({"chat": "beta", "sha256": spilled.sha256, "offset": offset}),
+            )
+            .await;
+        assert_eq!(bad["isError"], true, "{offset}");
+        assert!(text_of(&bad).contains("is not the start of a slice"));
+    }
+    // A chat bound to the other platform cannot use that name to read.
+    let foreign = relay
+        .tool(
+            &claude,
+            "mail_blob",
+            json!({"chat": "beta", "sha256": spilled.sha256}),
+        )
+        .await;
+    assert_eq!(foreign["isError"], true);
+
+    // A long answer between hosted chats goes the same way.
+    let answer = long_text("Answer for alpha", 20_000);
+    let answered = spill(&answer);
+    let reply = payload(
+        &relay
+            .tool(
+                &gemini,
+                "mail_reply",
+                json!({"chat": "beta", "reply_id": inbox[0]["reply_id"], "text": answer,
+                       "key": Uuid::new_v4().hyphenated().to_string()}),
+            )
+            .await,
+    );
+    assert_eq!(reply["state"], "parked");
+    assert_eq!(reply["blob"]["sha256"], answered.sha256);
+    let got = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    assert_eq!(got[0]["text"], answered.short);
+    assert_eq!(got[0]["in_reply_to"], inbox[0]["reply_id"]);
+    assert_eq!(
+        read_blob(&relay, &claude, "alpha", &answered.sha256)
+            .await
+            .0,
+        answer
+    );
+
+    // Over BLOB_MAX the relay refuses before anything is stored.
+    let too_long = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "alpha", "to": "@cloud-beta", "text": "x".repeat(BLOB_MAX + 1),
+                   "key": Uuid::new_v4().hyphenated().to_string()}),
+        )
+        .await;
+    assert_eq!(too_long["isError"], true);
+    assert_eq!(text_of(&too_long), "invalid mail address or message");
+}
+
+#[tokio::test]
+async fn a_long_hosted_send_reaches_a_vitals_that_names_blob_max_and_an_older_one_is_refused() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let text = long_text("Plan for onboarding", 30_000);
+    let spilled = spill(&text);
+
+    // A Vitals from before 2026-12-11 names no blob_max and would refuse the call itself.
+    let _old = relay.connect_v2_with(None).await;
+    let refused = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "alpha", "to": "@onboarding", "text": text,
+                   "key": Uuid::new_v4().hyphenated().to_string()}),
+        )
+        .await;
+    assert_eq!(refused["isError"], true);
+    assert!(
+        text_of(&refused).starts_with(&format!(
+            "message is {} UTF-8 bytes; the Mac's Vitals takes at most 16000 per mail",
+            text.len()
+        )),
+        "{}",
+        text_of(&refused)
+    );
+    let refused_all = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({"chat": "alpha", "to": "all", "text": text,
+                   "key": Uuid::new_v4().hyphenated().to_string()}),
+        )
+        .await;
+    assert_eq!(refused_all["isError"], true);
+
+    // A Vitals since 2026-12-11 names blob_max; the relay names its own in the hosted roster.
+    let mut ws = relay.connect_v2_with(Some(BLOB_MAX)).await;
+    let roster = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(roster["blob_max"], BLOB_MAX);
+
+    let key = Uuid::new_v4().hyphenated().to_string();
+    let send = relay.tool(
+        &claude,
+        "mail_send",
+        json!({"chat": "alpha", "to": "@onboarding", "text": text, "key": key}),
+    );
+    let mac = async {
+        let call = next_of_type(&mut ws, "call").await;
+        let args = &call["operation"]["arguments"];
+        assert_eq!(args["text"], text);
+        assert_eq!(args["key"], key);
+        // agent-mail since 2026-12-11 spills it and names the blob in its receipt.
+        write_frame(
+            &mut ws,
+            json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": {
+                "id": key, "state": "delivered", "recipient": "onboarding",
+                "acceptedByLocalInbox": ["onboarding"],
+                "blob": {"sha256": spilled.sha256, "bytes": text.len()}
+            }}}),
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(send, mac);
+    let receipt = payload(&result);
+    assert_eq!(receipt["state"], "delivered");
+    assert_eq!(receipt["blob"]["sha256"], spilled.sha256);
+    // The relay kept the text too, so the sender can read back what it sent.
+    let own = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_blob",
+                json!({"chat": "alpha", "sha256": spilled.sha256}),
+            )
+            .await,
+    );
+    assert_eq!(own["text"], text);
+    assert!(own["nextOffset"].is_null());
+}
+
+#[tokio::test]
+async fn a_long_send_queued_offline_returns_to_its_sender_when_an_older_vitals_connects() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let text = long_text("Queued plan", 20_000);
+    let queued = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({"chat": "alpha", "to": "@onboarding", "text": text,
+                       "key": Uuid::new_v4().hyphenated().to_string()}),
+            )
+            .await,
+    );
+    assert_eq!(queued["state"], "queuedForMac");
+    assert_eq!(queued["blob"]["sha256"], spill(&text).sha256);
+
+    let mut old = relay.connect_v2_with(None).await;
+    let notices = next_of_type(&mut old, "notices").await;
+    assert_eq!(notices["items"][0]["kind"], "dead_letter");
+    assert_eq!(
+        notices["items"][0]["reason"],
+        "too long for the Mac's Vitals, which takes 16,000 UTF-8 bytes per mail"
+    );
+    let back = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    assert_eq!(back[0]["kind"], "dead_letter");
+    assert_eq!(back[0]["id"], queued["id"]);
+}
+
+#[tokio::test]
+async fn a_long_send_queued_offline_reaches_a_vitals_that_takes_it_or_returns_when_agent_mail_refuses()
+ {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let text = long_text("Queued spec", 20_000);
+    for _ in 0..2 {
+        let queued = payload(
+            &relay
+                .tool(
+                    &claude,
+                    "mail_send",
+                    json!({"chat": "alpha", "to": "@onboarding", "text": text,
+                           "key": Uuid::new_v4().hyphenated().to_string()}),
+                )
+                .await,
+        );
+        assert_eq!(queued["state"], "queuedForMac");
+    }
+
+    let mut ws = relay.connect_v2_with(Some(BLOB_MAX)).await;
+    let first = next_of_type(&mut ws, "call").await;
+    let second = next_of_type(&mut ws, "call").await;
+    for call in [&first, &second] {
+        assert_eq!(call["operation"]["arguments"]["text"], text);
+        assert_eq!(call["operation"]["arguments"]["queued"], true);
+    }
+    write_frame(
+        &mut ws,
+        json!({"type": "result", "id": first["id"], "result": {"status": "ok", "data": {
+            "id": first["operation"]["arguments"]["key"], "state": "delivered",
+            "recipient": "onboarding", "acceptedByLocalInbox": ["onboarding"]
+        }}}),
+    )
+    .await;
+    // An agent-mail from before 2026-12-11 answers a hosted sender's long text with a refusal;
+    // the sender was told queuedForMac, so it gets the message back.
+    let reason = "message is 20020 UTF-8 bytes; limit is 16000 (put the long text in a file and mail its path)";
+    write_frame(
+        &mut ws,
+        json!({"type": "result", "id": second["id"], "result": {"status": "ok", "data": {
+            "state": "refused", "reason": reason, "bytes": 20_020, "limit": 16_000,
+            "acceptedByLocalInbox": []
+        }}}),
+    )
+    .await;
+    let notices = next_of_type(&mut ws, "notices").await;
+    assert_eq!(notices["items"][0]["kind"], "dead_letter");
+    assert_eq!(notices["items"][0]["reason"], reason);
+    let back = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    assert_eq!(back.as_array().unwrap().len(), 1);
+    assert_eq!(back[0]["dead"], reason);
+    assert_eq!(back[0]["id"], second["operation"]["arguments"]["key"]);
+}
+
+#[tokio::test]
+async fn outbound_deliver_with_a_blob_arrives_as_the_short_body_and_a_bad_blob_is_rejected() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    let mut ws = relay.connect_v2_with(Some(BLOB_MAX)).await;
+    let roster = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(roster["blob_max"], BLOB_MAX);
+
+    let text = long_text("From the Mac", 40_000);
+    let spilled = spill(&text);
+    let frame = |key: &str, blob: Value| {
+        json!({
+            "type": "outbound_deliver",
+            "key": key,
+            "sender": "fprog-6f",
+            "to_chat": "alpha",
+            "text": spilled.short,
+            "thread": Uuid::new_v4().hyphenated().to_string(),
+            "hop": 0,
+            "blob": blob
+        })
+    };
+    let key = Uuid::new_v4().hyphenated().to_string();
+    write_frame(
+        &mut ws,
+        frame(&key, json!({"sha256": spilled.sha256, "text": text})),
+    )
+    .await;
+    let ack = next_of_type(&mut ws, "outbound_ack").await;
+    assert_eq!(
+        (ack["key"].as_str(), ack["status"].as_str()),
+        (Some(key.as_str()), Some("stored"))
+    );
+
+    let inbox = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    assert_eq!(inbox.as_array().unwrap().len(), 1);
+    assert_eq!(inbox[0]["text"], spilled.short);
+    assert_eq!(
+        inbox[0]["blob"],
+        json!({"sha256": spilled.sha256, "bytes": text.len()})
+    );
+    let (joined, calls) = read_blob(&relay, &claude, "alpha", &spilled.sha256).await;
+    assert_eq!(joined, text);
+    assert_eq!(calls, 2);
+
+    // A hash that is not the text's: rejected, so agent-mail tells the sender, and nothing stored.
+    let bad = Uuid::new_v4().hyphenated().to_string();
+    write_frame(
+        &mut ws,
+        frame(&bad, json!({"sha256": spill("other").sha256, "text": text})),
+    )
+    .await;
+    let ack = next_of_type(&mut ws, "outbound_ack").await;
+    assert_eq!(ack["key"], bad);
+    assert_eq!(ack["status"], "rejected");
+    assert_eq!(ack["error_code"], "invalid_blob");
+    assert_eq!(ack["reason"], "blob sha256 does not match its text");
+    assert_eq!(
+        payload(
+            &relay
+                .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+                .await
+        ),
+        json!([])
+    );
 }

@@ -1,8 +1,9 @@
 # Agents Relay
 
 Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklist and
-agent-mail tools as the Mac’s `local-agents` server, and a ninth, `mac_rules`, that returns
-Alexander's working agreement (see [The Mac's rules](#the-macs-rules)). A remote chat uses a stable
+agent-mail tools as the Mac’s `local-agents` server, a ninth, `mac_rules`, that returns
+Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), and a tenth,
+`mail_blob`, that reads a long message (see [Long messages](#long-messages)). A remote chat uses a stable
 short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Alexander’s steering
 comes from checklist events whose actor Vitals marks as human (`actor.human`).
 
@@ -42,6 +43,46 @@ and call `mail_send` with `request_reply: true`. Call `mail_wait` until a record
 seconds and defaults to 25. It returns the same records as `mail_read`. A woken
 agent can take several minutes, so repeat the wait after an empty batch or
 unrelated mail.
+
+## Long messages
+
+Since 2026-12-11 a mail text may hold up to 262,144 UTF-8 bytes (`BLOB_MAX` in
+`src/protocol.rs`); before, the relay refused anything over 16,000 (`MAX_TEXT`). A mail body
+stays within 16,000 bytes. A longer text is a blob, stored once under its SHA-256, and the mail
+carries a short body: the first non-empty line, cut to 1,000 characters, and a line that ends in
+`agent-mail blob <sha256>`. agent-mail on the Mac writes that short body (`spill()` in the
+dotfiles' `mail.py`); `protocol::spill` writes the same bytes for mail between hosted chats, and
+`tests/spill_cases.json` holds cases generated from `mail.py` that both must reproduce.
+
+- **Reading:** `mail_blob {chat, sha256, offset?}` returns the text in slices of up to 32,000
+  bytes with `nextOffset`, from the relay's table `blobs`, also while the Mac is offline. The
+  hash is the key: a chat learns it from the mail that names it, and `chat` only has to be the
+  caller's own, as for `mail_read`. The descriptions of `mail_read` and `mail_blob` and the
+  connector's instructions tell a hosted chat that `agent-mail blob <sha256>` means `mail_blob`.
+- **Mac to hosted chat:** agent-mail stores the blob, and Vitals passes it in `outbound_deliver`
+  as `blob {sha256, text}` next to the short body. The relay checks it (lowercase hash equal to
+  the SHA-256 of the text, no NUL, at most `BLOB_MAX`) and stores it with the mail in one
+  transaction; a bad one gets `outbound_ack` `rejected` with `invalid_blob`.
+- **Hosted chat to the Mac:** `mail_send` and `mail_reply` take up to `BLOB_MAX`. The relay keeps
+  the text as a blob, so the sender can read it back, and passes the full text to Vitals, which
+  hands it to agent-mail; agent-mail stores it and mails the short body. Between two hosted chats
+  the relay makes the short body itself.
+- **Kept:** as long as hosted inbox mail, 7 days (`PENDING_TTL_SECS`) after the last mail that
+  named it, and longer while an unread mail in a live inbox names it.
+
+Each side announces what it takes, and an older peer that announces nothing keeps the
+16,000-byte limit (read in the code of the three repositories on 2026-12-11):
+
+| Older peer | What happens |
+| --- | --- |
+| Vitals without `blob_max` in its snapshot | The relay refuses a longer hosted send to the Mac at once and returns mail it queued while the Mac was away to its sender as a dead letter (`too long for the Mac's Vitals…`). |
+| Relay without `blob_max` in `hosted_roster` | Vitals sends no long message to it, and agent-mail refuses a long message to a hosted inbox (Vitals tells it the inbox takes 0). |
+| agent-mail from before 2026-12-11 | It answers a hosted sender's long text with `state: refused`; the relay returns that receipt to a live call and turns it into a dead letter for queued mail. |
+
+Deploy order for these changes: the dotfiles (agent-mail), then the relay, then Vitals. Every
+mixed state refuses or returns a long message rather than dropping part of it, so any order
+works; in this one each newly deployed side finds the others ready, and Vitals, deployed last,
+switches long mail on in both directions at its first connect.
 
 ## The Mac's rules
 

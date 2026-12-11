@@ -29,11 +29,15 @@ use uuid::Uuid;
 
 use broker::Broker;
 use oauth::{Auth, OAuth};
-use protocol::{FromMac, ToMac, VERSION_V1, VERSION_V2};
+use protocol::{BLOB_MAX, FromMac, ToMac, VERSION_V1, VERSION_V2};
 use store::Store;
 use tools::AgentTools;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// The largest MCP request body: a `mail_send` of `BLOB_MAX` bytes (since 2026-12-11) whose
+/// every byte a client escaped as `\u00XX` (6 bytes), plus room for the rest of the call. Until
+/// then a mail fit in 128 KiB.
+const MAX_MCP_BODY_BYTES: usize = 6 * BLOB_MAX + 64 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -96,7 +100,7 @@ pub fn app_with_options(
             .with_json_response(true)
             .with_allowed_hosts([auth.authority()])
             .with_allowed_origins(["https://claude.ai:443", "https://gemini.google.com:443"])
-            .with_max_request_body_bytes(128 * 1024),
+            .with_max_request_body_bytes(MAX_MCP_BODY_BYTES),
     );
     let state = OAuth {
         auth: auth.clone(),
@@ -288,6 +292,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         checklists,
         roster,
         rules,
+        blob_max,
     }) = serde_json::from_str(&text)
     else {
         return;
@@ -298,7 +303,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
     let (sender, mut outgoing) = mpsc::channel(64);
     let id = Uuid::new_v4();
     let Some(mut replaced) = broker
-        .connect(id, version, sender, checklists, roster)
+        .connect(id, version, blob_max, sender, checklists, roster)
         .await
     else {
         return;
