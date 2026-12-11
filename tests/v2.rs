@@ -1480,7 +1480,28 @@ async fn long_hosted_mail_carries_the_short_body_and_mail_blob_reads_it_in_slice
         assert_eq!(bad["isError"], true, "{offset}");
         assert!(text_of(&bad).contains("is not the start of a slice"));
     }
-    // A chat bound to the other platform cannot use that name to read.
+    // Absent or null offset is the first slice.
+    let first = payload(
+        &relay
+            .tool(
+                &gemini,
+                "mail_blob",
+                json!({"chat": "beta", "sha256": spilled.sha256, "offset": null}),
+            )
+            .await,
+    );
+    assert_eq!(first["offset"], 0);
+    // Only an inbox the caller's platform owns reads, as for mail_read: not a made-up name...
+    let made_up = relay
+        .tool(
+            &gemini,
+            "mail_blob",
+            json!({"chat": "made-up-name", "sha256": spilled.sha256}),
+        )
+        .await;
+    assert_eq!(made_up["isError"], true);
+    assert!(text_of(&made_up).contains("has no inbox on the relay"));
+    // ...and not an inbox bound to the other platform.
     let foreign = relay
         .tool(
             &claude,
@@ -1611,6 +1632,40 @@ async fn a_long_hosted_send_reaches_a_vitals_that_names_blob_max_and_an_older_on
     );
     assert_eq!(own["text"], text);
     assert!(own["nextOffset"].is_null());
+
+    // agent-mail at 008855e and older refuses a hosted sender's long text and advises mailing a
+    // file path, which a hosted chat cannot do; the relay says what happened instead.
+    let key = Uuid::new_v4().hyphenated().to_string();
+    let send = relay.tool(
+        &claude,
+        "mail_send",
+        json!({"chat": "alpha", "to": "@onboarding", "text": text, "key": key}),
+    );
+    let mac = async {
+        let call = next_of_type(&mut ws, "call").await;
+        let old_reason = format!(
+            "message is {} UTF-8 bytes; limit is 16000 (put the long text in a file and mail its path)",
+            text.len()
+        );
+        write_frame(
+            &mut ws,
+            json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": {
+                "state": "refused", "recipient": "onboarding", "bytes": text.len(),
+                "limit": 16_000, "reason": old_reason, "acceptedByLocalInbox": []
+            }}}),
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(send, mac);
+    let refused = payload(&result);
+    assert_eq!(refused["state"], "refused");
+    assert_eq!(
+        refused["reason"],
+        format!(
+            "too long for the Mac's agent-mail, which takes 16000 UTF-8 bytes per mail ({} sent)",
+            text.len()
+        )
+    );
 }
 
 #[tokio::test]
@@ -1682,13 +1737,16 @@ async fn a_long_send_queued_offline_reaches_a_vitals_that_takes_it_or_returns_wh
         }}}),
     )
     .await;
-    // An agent-mail from before 2026-12-11 answers a hosted sender's long text with a refusal;
-    // the sender was told queuedForMac, so it gets the message back.
-    let reason = "message is 20020 UTF-8 bytes; limit is 16000 (put the long text in a file and mail its path)";
+    // agent-mail at 008855e and older answers a hosted sender's long text with a refusal that
+    // advises mailing a file path; the sender was told queuedForMac, so it gets the message back
+    // with the relay's own reason.
+    let mac_reason = "message is 20020 UTF-8 bytes; limit is 16000 (put the long text in a file and mail its path)";
+    let reason =
+        "too long for the Mac's agent-mail, which takes 16000 UTF-8 bytes per mail (20020 sent)";
     write_frame(
         &mut ws,
         json!({"type": "result", "id": second["id"], "result": {"status": "ok", "data": {
-            "state": "refused", "reason": reason, "bytes": 20_020, "limit": 16_000,
+            "state": "refused", "reason": mac_reason, "bytes": 20_020, "limit": 16_000,
             "acceptedByLocalInbox": []
         }}}),
     )
@@ -1759,6 +1817,51 @@ async fn outbound_deliver_with_a_blob_arrives_as_the_short_body_and_a_bad_blob_i
     let (joined, calls) = read_blob(&relay, &claude, "alpha", &spilled.sha256).await;
     assert_eq!(joined, text);
     assert_eq!(calls, 2);
+
+    // A short body without its blob passes only when the relay holds the text it names, as when
+    // a chat forwards a short body it got; otherwise it goes back to its sender.
+    let forwarded = Uuid::new_v4().hyphenated().to_string();
+    let mut plain = frame(&forwarded, Value::Null);
+    plain.as_object_mut().unwrap().remove("blob");
+    write_frame(&mut ws, plain).await;
+    let ack = next_of_type(&mut ws, "outbound_ack").await;
+    assert_eq!(
+        (ack["key"].as_str(), ack["status"].as_str()),
+        (Some(forwarded.as_str()), Some("stored"))
+    );
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+            .await,
+    );
+    let orphan = Uuid::new_v4().hyphenated().to_string();
+    let other = spill(&long_text("Never sent along", 20_000));
+    write_frame(
+        &mut ws,
+        json!({
+            "type": "outbound_deliver",
+            "key": orphan,
+            "sender": "fprog-6f",
+            "to_chat": "alpha",
+            "text": other.short,
+            "thread": Uuid::new_v4().hyphenated().to_string(),
+            "hop": 0
+        }),
+    )
+    .await;
+    let ack = next_of_type(&mut ws, "outbound_ack").await;
+    assert_eq!(ack["key"], orphan);
+    assert_eq!(ack["status"], "rejected");
+    assert_eq!(ack["error_code"], "missing_blob");
+    assert!(ack["reason"].as_str().unwrap().contains(&other.sha256));
+    assert_eq!(
+        payload(
+            &relay
+                .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+                .await
+        ),
+        json!([])
+    );
 
     // A hash that is not the text's: rejected, so agent-mail tells the sender, and nothing stored.
     let bad = Uuid::new_v4().hyphenated().to_string();

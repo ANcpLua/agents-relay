@@ -84,9 +84,17 @@ messages"). Which side refused it says which side is older:
    now": agent-mail found `blob_max` 0 for that hosted inbox. Either Vitals predates
    2026-12-11 or the relay sent no `blob_max` in `hosted_roster` (a build before then, after a
    rollback). `curl -sS https://agents.otel.cc/health` names the build.
-3. `mail_blob` says the relay holds no long message with that hash: it is older than 7 days
+3. A hosted sender got a dead letter or receipt "too long for the Mac's agent-mail": the
+   dotfiles on the Mac are at 008855e or earlier. Run `chezmoi apply` from an up-to-date
+   `~/.local/share/chezmoi`.
+4. A local sender got a dead letter with `missing_blob` ("names a long message … whose text did
+   not come with it"): an agent-mail or Vitals listed a short body without its text, as after a
+   rollback. Find which side is old with steps 1 to 3; the text is still on the Mac
+   (`agent-mail blob <sha256>`) and can be sent again once both carry it.
+5. `mail_blob` says the relay holds no long message with that hash: it is older than 7 days
    and no stored mail names it any more, or it went between agents on the Mac only, where
-   `agent-mail blob <sha256>` prints it.
+   `agent-mail blob <sha256>` prints it. "has no inbox on the relay" means the chat name is not
+   one of that conversation's inboxes: pass the name its `mail_read` uses.
 
 A rollback to a build before this tool (section 2, step 3) removes `mac_rules` from the
 connector. Vitals then loses the link once each time one of the two files changes, because the
@@ -204,8 +212,9 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-rules`.
    `mac_rules` then answers "The Mac has not sent its rules to the relay yet" (added
    2026-12-08). Long messages stay readable the same way: since 2026-12-11 the relay keeps
-   each text over 16,000 bytes in its table `blobs` for 7 days after its last mail, and any
-   signed-in connector that knows a hash reads it with `mail_blob`; a sign-out ends that too.
+   each text over 16,000 bytes in its table `blobs` for 7 days after its last mail, and a
+   signed-in connector that knows a hash reads it with `mail_blob` through any live inbox of its
+   own platform; a sign-out ends that too.
 2. **Inspect sign-ins and end the compromised connector:**
    To see which apps signed in and which client last used each hosted inbox, run the relay's
    own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume

@@ -257,7 +257,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
    ```
    - `status`: `"stored"` | `"rejected"` | `"retry"`.
    - `"stored"`: relay persisted the message (or already had `key` with matching target+digest); Mac marks row `forwarded`.
-   - `"rejected"`: permanent refusal (`error_code`: `"inbox_expired"` | `"unknown_recipient"` | `"invalid_argument"` | `"key_conflict"` | `"invalid_blob"` since 2026-12-11); Mac marks row dead and records dead letter to sender + `"Agent mail: dead letters"`.
+   - `"rejected"`: permanent refusal (`error_code`: `"inbox_expired"` | `"unknown_recipient"` | `"invalid_argument"` | `"key_conflict"` | `"invalid_blob"` and `"missing_blob"` since 2026-12-11); Mac marks row dead and records dead letter to sender + `"Agent mail: dead letters"`.
    - `"retry"`: transient relay error; Mac leaves row `outbound` for next retry.
 5. **`notices`** (relay-originated dead letters and hosted hop-6 stops for Vitals checklists):
    ```json

@@ -11,7 +11,7 @@ use crate::{
     protocol::{
         HOP_LIMIT, HostedInboxEntry, KEY_CONFLICT_ERROR, OutboundAckStatus, OutboundBlob,
         PENDING_TTL_SECS, RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS,
-        is_valid_chat_name, normalize_target, preview_line,
+        is_valid_chat_name, named_blob, normalize_target, preview_line,
     },
 };
 
@@ -1383,6 +1383,24 @@ impl Store {
                 status: OutboundAckStatus::Rejected,
                 error_code: Some("inbox_expired".into()),
                 reason: Some("inbox expired".into()),
+                wake_chat: None,
+            };
+        }
+        // A short body that names a long message the relay does not hold, with no blob beside it,
+        // would reach the hosted chat as a pointer `mail_blob` cannot follow. The sender gets it
+        // back instead (review of 2026-12-11: an agent-mail rolled back past the change could list
+        // such a row). A text the relay holds, as when a chat forwards a short body, passes.
+        if input.blob.is_none()
+            && let Some(hash) = named_blob(&input.text)
+            && self.load_blob(hash).is_none()
+        {
+            return OutboundAckResult {
+                status: OutboundAckStatus::Rejected,
+                error_code: Some("missing_blob".into()),
+                reason: Some(format!(
+                    "names a long message (agent-mail blob {hash}) whose text did not come with it; \
+                     the agent-mail or Vitals in use does not pass long messages on"
+                )),
                 wake_chat: None,
             };
         }

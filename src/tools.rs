@@ -42,8 +42,9 @@ struct ChecklistChanges {
 struct MailBlob {
     chat: String,
     sha256: String,
+    /// Absent or null: the first slice.
     #[serde(default)]
-    offset: usize,
+    offset: Option<usize>,
 }
 
 impl AgentTools {
@@ -96,8 +97,9 @@ impl AgentTools {
                     .read(Read::Blob {
                         chat,
                         via: caller.via,
+                        client: caller.client,
                         sha256,
-                        offset,
+                        offset: offset.unwrap_or(0),
                     })
                     .await
             }

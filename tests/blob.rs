@@ -2,7 +2,7 @@
 //! older peer leaves out.
 
 use agents_relay::protocol::{
-    BLOB_MAX, FromMac, MAX_TEXT, Operation, OutboundBlob, ToMac, is_valid_mail_text,
+    BLOB_MAX, FromMac, MAX_TEXT, Operation, OutboundBlob, ToMac, is_valid_mail_text, named_blob,
     normalize_sha256, sha256_hex, spill,
 };
 use serde_json::{Value, json};
@@ -192,4 +192,23 @@ fn frames_from_an_older_vitals_parse_without_the_new_fields() {
         roster,
         json!({"type": "hosted_roster", "inboxes": [], "blob_max": 262_144})
     );
+}
+
+#[test]
+fn a_short_body_names_its_blob_in_its_last_line_and_other_text_names_none() {
+    let text = "Spec\n".to_owned() + &"y".repeat(20_000);
+    let spilled = spill(&text);
+    assert_eq!(named_blob(&spilled.short), Some(spilled.sha256.as_str()));
+    assert_eq!(
+        named_blob(&format!("{}\n", spilled.short)),
+        Some(spilled.sha256.as_str())
+    );
+    for other in [
+        "a plain mail",
+        "Read all of it with: agent-mail blob abc",
+        &format!("Read all of it with: agent-mail blob {}", "A".repeat(64)),
+        &format!("{} and more", spilled.short),
+    ] {
+        assert_eq!(named_blob(other), None, "{other}");
+    }
 }

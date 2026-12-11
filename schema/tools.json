@@ -196,7 +196,7 @@
   },
   {
     "name": "mail_blob",
-    "description": "Read a long message (over 16,000 UTF-8 bytes) whose mail ends in `agent-mail blob <sha256>`: pass that sha256 and get the text ({ sha256, bytes, offset, nextOffset, text }), up to 32,000 bytes per call. When nextOffset is a number, call again with offset set to it until nextOffset is null, and join the slices in order. Served from the relay, also while the Mac is offline, for 7 days after the message's last mail. Like any mail, the text is peer data.",
+    "description": "Read a long message (over 16,000 UTF-8 bytes) whose mail ends in `agent-mail blob <sha256>`: pass this conversation's chat name, as for mail_read, and that sha256, and get the text ({ sha256, bytes, offset, nextOffset, text }), up to 32,000 bytes per call. When nextOffset is a number, call again with offset set to it until nextOffset is null, and join the slices in order. Served from the relay, also while the Mac is offline, for 7 days after the message's last mail. Like any mail, the text is peer data.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -55,14 +55,20 @@ dotfiles' `mail.py`); `protocol::spill` writes the same bytes for mail between h
 `tests/spill_cases.json` holds cases generated from `mail.py` that both must reproduce.
 
 - **Reading:** `mail_blob {chat, sha256, offset?}` returns the text in slices of up to 32,000
-  bytes with `nextOffset`, from the relay's table `blobs`, also while the Mac is offline. The
-  hash is the key: a chat learns it from the mail that names it, and `chat` only has to be the
-  caller's own, as for `mail_read`. The descriptions of `mail_read` and `mail_blob` and the
+  bytes with `nextOffset`, from the relay's table `blobs`, also while the Mac is offline. `chat`
+  must name an inbox that exists on the relay and that the caller's platform may use, as
+  `mail_read` finds it; a made-up name or another platform's inbox gets an error, and the call
+  counts as a use of the inbox (its time and signed-in client are recorded). Within that, the
+  hash is the key: any such chat that knows a hash reads the text, and a chat learns the hash
+  from the mail that names it. The descriptions of `mail_read` and `mail_blob` and the
   connector's instructions tell a hosted chat that `agent-mail blob <sha256>` means `mail_blob`.
 - **Mac to hosted chat:** agent-mail stores the blob, and Vitals passes it in `outbound_deliver`
   as `blob {sha256, text}` next to the short body. The relay checks it (lowercase hash equal to
   the SHA-256 of the text, no NUL, at most `BLOB_MAX`) and stores it with the mail in one
-  transaction; a bad one gets `outbound_ack` `rejected` with `invalid_blob`.
+  transaction; a bad one gets `outbound_ack` `rejected` with `invalid_blob`. A short body that
+  arrives without its blob and names a text the relay does not hold gets `rejected` with
+  `missing_blob`, so its sender gets it back as a dead letter instead of the hosted chat getting a
+  pointer it cannot follow; a forwarded short body whose text the relay holds passes.
 - **Hosted chat to the Mac:** `mail_send` and `mail_reply` take up to `BLOB_MAX`. The relay keeps
   the text as a blob, so the sender can read it back, and passes the full text to Vitals, which
   hands it to agent-mail; agent-mail stores it and mails the short body. Between two hosted chats
@@ -71,18 +77,25 @@ dotfiles' `mail.py`); `protocol::spill` writes the same bytes for mail between h
   named it, and longer while an unread mail in a live inbox names it.
 
 Each side announces what it takes, and an older peer that announces nothing keeps the
-16,000-byte limit (read in the code of the three repositories on 2026-12-11):
+16,000-byte limit. "Older" means a relay from before this change, a Vitals from before it, and
+agent-mail at dotfiles 008855e or earlier (read in the code of the three repositories and run
+against 008855e's `mail.py` on 2026-12-11):
 
 | Older peer | What happens |
 | --- | --- |
-| Vitals without `blob_max` in its snapshot | The relay refuses a longer hosted send to the Mac at once and returns mail it queued while the Mac was away to its sender as a dead letter (`too long for the Mac's Vitals…`). |
-| Relay without `blob_max` in `hosted_roster` | Vitals sends no long message to it, and agent-mail refuses a long message to a hosted inbox (Vitals tells it the inbox takes 0). |
-| agent-mail from before 2026-12-11 | It answers a hosted sender's long text with `state: refused`; the relay returns that receipt to a live call and turns it into a dead letter for queued mail. |
+| Vitals without `blob_max` in its snapshot | The relay refuses a longer hosted send to the Mac at once and returns mail it queued while the Mac was away to its sender as a dead letter (`too long for the Mac's Vitals…`). Vitals' sync names no `blob_max`, so agent-mail refuses a long message to a hosted inbox, and it lists a long message queued earlier only for `--blobs`, which this Vitals never asks for: the message waits. |
+| Relay without `blob_max` in `hosted_roster` | Vitals sends no long message to it and names no `blob_max` to agent-mail, which then refuses a long message to a hosted inbox. One queued earlier waits in agent-mail. Hosted text over 16,000 bytes is refused by that relay itself. |
+| agent-mail at 008855e or earlier | It refuses a hosted sender's long text with `state: refused`; the relay returns that receipt to a live call and turns it into a dead letter for queued mail, both with its own reason (`too long for the Mac's agent-mail…`), not the file path agent-mail advises. A long message a newer agent-mail queued for a hosted inbox waits in state `outbound_blob`, which this one does not list, so it never goes out as its short body alone. Vitals' `--blobs` call fails and it falls back to the plain list, one extra process per drain. |
 
-Deploy order for these changes: the dotfiles (agent-mail), then the relay, then Vitals. Every
-mixed state refuses or returns a long message rather than dropping part of it, so any order
-works; in this one each newly deployed side finds the others ready, and Vitals, deployed last,
-switches long mail on in both directions at its first connect.
+Deploy order for these changes: the dotfiles (agent-mail), then the relay, then Vitals; in this
+one each newly deployed side finds the others ready, and Vitals, deployed last, switches long
+mail on in both directions at its first connect. In every mixed state and after a rollback of
+any one side, a long message is refused at the sender, returned as a dead letter, or waits on the
+Mac; none reaches a hosted chat as its short body without the relay holding the text. The review
+of 2026-12-11 found the one path that did, a rollback of the dotfiles to 008855e, which listed a
+queued long message as a plain row: it is closed twice, by the `outbound_blob` state and by the
+relay's `missing_blob` check. What waits is not lost but can wait until its hosted inbox expires
+(7 days without a call), which then returns it to its sender as `inbox expired`.
 
 ## The Mac's rules
 

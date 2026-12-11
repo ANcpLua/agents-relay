@@ -3,7 +3,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::oauth::Platform;
+use crate::oauth::{ClientTag, Platform};
 
 pub const VERSION_V1: u8 = 1;
 pub const VERSION_V2: u8 = 2;
@@ -142,7 +142,7 @@ fn first_line_preview(text: &str, max_len: usize) -> String {
 }
 
 /// A count with commas between thousands, as Python's `{n:,}`.
-fn thousands(n: usize) -> String {
+pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -152,6 +152,19 @@ fn thousands(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// The hash a short body names in its last line (`Read all of it with: agent-mail blob <sha256>`),
+/// or `None` for any other text.
+pub fn named_blob(text: &str) -> Option<&str> {
+    let (_, hash) = text
+        .trim_end()
+        .rsplit_once("Read all of it with: agent-mail blob ")?;
+    (hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(hash)
 }
 
 /// The full text of a long message from the Mac, next to its short body in `outbound_deliver`.
@@ -619,10 +632,12 @@ pub enum Read {
     Roster,
     /// The rules file of the caller's platform; the platform comes from the signed token.
     Rules(Platform),
-    /// A slice of a long message the relay stores, from `offset` (UTF-8 bytes).
+    /// A slice of a long message the relay stores, from `offset` (UTF-8 bytes), for the
+    /// caller's own inbox `chat`; `client` is recorded as for other calls on that inbox.
     Blob {
         chat: String,
         via: Platform,
+        client: ClientTag,
         sha256: String,
         offset: usize,
     },

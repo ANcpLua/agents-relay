@@ -18,7 +18,7 @@ use crate::{
         KEY_REQUIRED_ERROR, KEY_WARNING, MAX_TEXT, Operation, Outcome, RETRY_INTERVAL_SECS, Read,
         RulesFile, Spilled, StoppedAction, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1,
         VERSION_V2, hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256,
-        normalize_target, preview_line, spill,
+        normalize_target, preview_line, spill, thousands,
     },
     store::{ActivePlatformInbox, IdempotencyLookup, OutboundInput, PendingMacItem, Store},
 };
@@ -31,10 +31,38 @@ pub const RULES_NOT_MIRRORED: &str = "The Mac has not sent its rules to the rela
     nothing to read. Go on with the rules in this connector's instructions, say that you could not \
     read the Mac's rules, and call mac_rules again before your next job.";
 const TIMEOUT: &str = "the Mac did not answer before the deadline";
-/// Why a long message queued for the Mac went back to its sender: the Vitals that connected
-/// takes no mail text over 16,000 bytes (one from before 2026-12-11).
-const TOO_LONG_FOR_VITALS: &str =
-    "too long for the Mac's Vitals, which takes 16,000 UTF-8 bytes per mail";
+/// Why a long message queued for the Mac went back to its sender: the Vitals that connected takes
+/// at most `max` bytes in a call, as its snapshot said (`MAX_TEXT` when it said nothing).
+fn too_long_for_vitals(max: usize) -> String {
+    format!(
+        "too long for the Mac's Vitals, which takes {} UTF-8 bytes per mail",
+        thousands(max)
+    )
+}
+
+/// The reason a hosted chat gets when the Mac's agent-mail refused its long text. agent-mail at
+/// dotfiles 008855e and older advises mailing a file path, which a hosted chat cannot do; the
+/// relay says what happened instead. `None` keeps the Mac's own reason.
+fn hosted_refusal_reason(data: &Value) -> Option<String> {
+    let reason = data.get("reason").and_then(Value::as_str)?;
+    if !reason.contains("mail its path") {
+        return None;
+    }
+    let limit = data
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_TEXT as u64);
+    let bytes = data.get("bytes").and_then(Value::as_u64);
+    Some(match bytes {
+        Some(bytes) => format!(
+            "too long for the Mac's agent-mail, which takes {limit} UTF-8 bytes per mail ({bytes} sent)"
+        ),
+        None => {
+            format!("too long for the Mac's agent-mail, which takes {limit} UTF-8 bytes per mail")
+        }
+    })
+}
+
 pub const BLOB_HASH_ERROR: &str =
     "sha256 must be the 64 hex digits that a long message names after `agent-mail blob`";
 const BUSY: &str = "the relay is busy";
@@ -416,7 +444,17 @@ impl State {
             Event::Receive(id, message) if self.is_current(id) => self.receive(*message, now_ts),
             Event::Receive(_, _) => {}
             Event::Read(read, reply) => {
-                let _ = reply.send(self.read(read, now_ts));
+                let answer = match read {
+                    Read::Blob {
+                        chat,
+                        via,
+                        client,
+                        sha256,
+                        offset,
+                    } => self.read_blob(&chat, via, &client, &sha256, offset, now_ts),
+                    other => self.read(other, now_ts),
+                };
+                let _ = reply.send(answer);
             }
             Event::WaitStart {
                 chat,
@@ -695,7 +733,7 @@ impl State {
                     &item.via,
                     item.id,
                     &normalize_target(&item.target),
-                    TOO_LONG_FOR_VITALS,
+                    &too_long_for_vitals(text_max),
                     item.request_id.as_deref().or(item.in_reply_to.as_deref()),
                     &preview_line(&item.text),
                     true,
@@ -816,14 +854,14 @@ impl State {
         Ok(Some(spilled))
     }
 
-    /// The refusal for a text the connected Vitals would refuse itself: one from before
-    /// 2026-12-11 takes 16,000 bytes. Without a link the text is queued and checked at drain.
+    /// The refusal for a text the connected Vitals would refuse itself, over the `text_max` its
+    /// snapshot named. Without a link the text is queued and checked at drain.
     fn refuse_too_long_for_link(&self, text: &str) -> Option<String> {
         let max = self.connection.as_ref()?.text_max;
         (text.len() > max).then(|| {
             format!(
-                "message is {} UTF-8 bytes; the Mac's Vitals takes at most {max} per mail (a Vitals \
-                 from before 2026-12-11). Send a shorter message or split it.",
+                "message is {} UTF-8 bytes; the Mac's Vitals takes at most {max} per mail. Send a \
+                 shorter message or split it.",
                 text.len()
             )
         })
@@ -1630,7 +1668,28 @@ impl State {
                             if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
                                 self.push_hosted_roster(now_ts);
                             }
-                            let long = self.keep_long_text(&item.text, now_ts).ok().flatten();
+                            let long = match self.keep_long_text(&item.text, now_ts) {
+                                Ok(long) => long,
+                                Err(err) => {
+                                    // Never the full text as a mail body: the sender gets it
+                                    // back and may release it again.
+                                    eprintln!("agents-relay continue_stopped: {err}");
+                                    self.store.push_dead_letter_to_hosted(
+                                        &item.chat,
+                                        &item.via,
+                                        item.id,
+                                        &format!("cloud-{dest_chat}"),
+                                        "the relay could not store the long text",
+                                        item.request_id.as_deref().or(item.in_reply_to.as_deref()),
+                                        &preview_line(&item.text),
+                                        true,
+                                        now_ts,
+                                    );
+                                    self.wake_chat(&item.chat);
+                                    self.push_notices_and_cancellations();
+                                    return;
+                                }
+                            };
                             let mut record = json!({
                                 "id": item.id.hyphenated().to_string(),
                                 "from": format!("cloud-{}", item.chat),
@@ -1686,6 +1745,12 @@ impl State {
                         .get("state")
                         .and_then(Value::as_str)
                         .is_some_and(|s| s == "refused");
+                    if is_refused
+                        && let Some(reason) = hosted_refusal_reason(&data)
+                        && let Some(obj) = data.as_object_mut()
+                    {
+                        obj.insert("reason".into(), json!(reason));
+                    }
                     if !is_refused {
                         if meta.missing_key
                             && let Some(obj) = data.as_object_mut()
@@ -1763,18 +1828,20 @@ impl State {
             Outcome::Ok { data } => {
                 self.store.remove_pending(item.id);
                 if data.get("state").and_then(Value::as_str) == Some("refused") {
-                    // The sender was told "queuedForMac" and is waiting: an agent-mail from
-                    // before 2026-12-11 refuses a hosted text over 16,000 bytes this way.
-                    let reason = data
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("refused by the Mac");
+                    // The sender was told "queuedForMac" and is waiting: agent-mail at dotfiles
+                    // 008855e and older refuses a hosted text over 16,000 bytes this way.
+                    let reason = hosted_refusal_reason(&data).unwrap_or_else(|| {
+                        data.get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("refused by the Mac")
+                            .to_owned()
+                    });
                     self.store.push_dead_letter_to_hosted(
                         &item.chat,
                         &item.via,
                         item.id,
                         &normalize_target(&item.target),
-                        reason,
+                        &reason,
                         item.request_id.as_deref().or(item.in_reply_to.as_deref()),
                         &preview_line(&item.text),
                         true,
@@ -1911,18 +1978,30 @@ impl State {
         }))
     }
 
-    /// One slice of a long message from the relay's store, for `mail_blob`. The hash is the
-    /// key: a chat learns it from the mail that names it. `chat` must be the caller's own, as
-    /// for `mail_read`, but reading changes nothing.
+    /// One slice of a long message from the relay's store, for `mail_blob`. `chat` must be an
+    /// inbox on the relay that the caller's platform may use, as `mail_read` and `mail_wait` find
+    /// it, and the call counts as a use of that inbox (its time and client are recorded). Within
+    /// that, the hash is the key: a chat learns it from the mail that names it.
     fn read_blob(
-        &self,
+        &mut self,
         chat: &str,
         via: Platform,
+        client: &ClientTag,
         sha256: &str,
         offset: usize,
         now_ts: i64,
     ) -> ToolResult {
+        if !self.store.inbox_exists(chat, now_ts) {
+            return Err(format!(
+                "chat '{chat}' has no inbox on the relay; pass this conversation's chat name, the one \
+                 its mail_read and mail_send calls use"
+            ));
+        }
         self.store.check_inbox_access(chat, via, now_ts)?;
+        if self.store.touch_inbox(chat, via, now_ts)? {
+            self.push_hosted_roster(now_ts);
+        }
+        self.note_client(chat, via, client);
         let key = normalize_sha256(sha256).ok_or_else(|| BLOB_HASH_ERROR.to_owned())?;
         let text = self.store.load_blob(&key).ok_or_else(|| {
             format!(
@@ -1951,16 +2030,9 @@ impl State {
     }
 
     fn read(&self, read: Read, now_ts: i64) -> ToolResult {
-        let read = match read {
-            Read::Rules(via) => return self.read_rules(via),
-            Read::Blob {
-                chat,
-                via,
-                sha256,
-                offset,
-            } => return self.read_blob(&chat, via, &sha256, offset, now_ts),
-            other => other,
-        };
+        if let Read::Rules(via) = read {
+            return self.read_rules(via);
+        }
         if matches!(read, Read::Roster) {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
