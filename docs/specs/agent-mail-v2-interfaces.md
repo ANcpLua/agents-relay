@@ -42,7 +42,7 @@ Baseline commits verified on 2026-12-04:
 | `PENDING_TTL` | `7 * 86_400` s (`604_800` s) | Retention for relay pending queue, idempotency `deliveries` table, hosted inbox lifetime since last call, and `held` mail on Mac. |
 | `REQUEST_TTL` | `86_400` s (24 h) | Counted from inbox arrival, or from release time for `held` mail. |
 | `THREAD_IDLE_TTL` | `600` s (10 min) | Current-thread expiry for `agy`, `app:*` and `cloud:*`. Claude Code clears on Alexander's prompt instead. |
-| `HOP_LIMIT` | `6` | Hops `0..=5` deliver; hop `6` stops as `stopped` with exact error `"hop limit: Alexander was told"`. |
+| `HOP_LIMIT` | `12` (`6` until 2026-12-15) | Hops `0..=11` deliver; hop `12` stops as `stopped` with exact error `"hop limit: Alexander was told"`. Below, "hop 6" means this limit. |
 | `RETRY_INTERVAL` | `60` s | Relay pending-queue retry and expiry sweep interval while link is up; also triggered immediately on every new link connect, oldest first. |
 
 ### 1.1 Receipt states (`state` enum)
@@ -512,8 +512,8 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
   - `send` from `@human`, or Release of `held`, or Continue of `stopped`: fresh UUID `thread`, `hop = 0`.
   - `send` when active `current_thread` is present: `thread = current_thread`, `hop = current_hop + 1`.
   - Otherwise: fresh UUID `thread`, `hop = 0`.
-- When computed `hop >= 6`:
-  - Store message with `state = 'stopped'`, `hop = 6`.
+- When computed `hop >= HOP_LIMIT`:
+  - Store message with `state = 'stopped'`, `hop = HOP_LIMIT`.
   - If it was a `reply`, close the original request (`DELETE` or mark closed) and enqueue a `dead_letter` record (`dead: "hop limit"`) to the asker.
   - Insert one `hop_limit` row in `notices`.
   - Return exit code `1` with exact stderr message: `agent-mail: hop limit: Alexander was told` (and structured `hop_limit` error over link).

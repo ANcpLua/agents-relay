@@ -1322,7 +1322,7 @@ impl State {
         let (thread_opt, hop_opt) = match &req_info {
             Some(info) => (Some(info.thread.clone()), Some(info.hop.saturating_add(1))),
             // Unknown/pre-v2 request owned by the Mac: let agent-mail resolve its real thread/hop
-            // instead of fabricating a hop-6 stop against a raw reply_id.
+            // instead of fabricating a hop-limit stop against a raw reply_id.
             None => (None, None),
         };
 
@@ -2247,6 +2247,7 @@ fn changes(list: &Checklist, cursor: u64) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::HOP_LIMIT;
 
     /// A live v2 send whose call is in flight, as `handle_mail_send` leaves it.
     fn in_flight_send(
@@ -2845,7 +2846,8 @@ mod tests {
             .await;
         while mailbox.try_recv().is_ok() {}
 
-        // Deliver a local request at hop 5 so replying hits hop 6 and enqueues cancel_request.
+        // Deliver a local request at the last allowed hop so replying hits HOP_LIMIT and
+        // enqueues cancel_request.
         let req_id = "0123456789abcdef0123456789abcdef".to_owned();
         broker
             .receive(
@@ -2854,9 +2856,9 @@ mod tests {
                     key: Uuid::new_v4(),
                     sender: "local-1".into(),
                     to_chat: "alpha".into(),
-                    text: "hop 5".into(),
+                    text: "last allowed hop".into(),
                     thread: Uuid::new_v4().hyphenated().to_string(),
-                    hop: 5,
+                    hop: HOP_LIMIT - 1,
                     request_reply: true,
                     request_id: Some(req_id.clone()),
                     urgent: false,
@@ -2868,7 +2870,7 @@ mod tests {
             .await;
         let _ = mailbox.recv().await; // OutboundAck
 
-        // Fill channel completely before triggering hop-6 reply.
+        // Fill channel completely before triggering the over-limit reply.
         output.try_send(ToMac::Heartbeat).unwrap();
         let err = broker
             .call_as(
@@ -2876,7 +2878,7 @@ mod tests {
                 Operation::MailReply {
                     chat: "alpha".into(),
                     reply_id: req_id.clone(),
-                    text: "hop 6".into(),
+                    text: "over the limit".into(),
                     key: Some(Uuid::new_v4()),
                     via: None,
                     thread: None,

@@ -24,7 +24,8 @@ pub const MAX_WAIT_SECONDS: u8 = 25;
 pub const PENDING_TTL_SECS: i64 = 7 * 86_400;
 pub const REQUEST_TTL_SECS: i64 = 86_400;
 pub const THREAD_IDLE_TTL_SECS: i64 = 600;
-pub const HOP_LIMIT: u8 = 6;
+/// Hops `0..HOP_LIMIT` deliver; `mail.py`'s `HOP_LIMIT` must match.
+pub const HOP_LIMIT: u8 = 12;
 pub const RETRY_INTERVAL_SECS: u64 = 60;
 
 pub const KEY_REQUIRED_ERROR: &str =

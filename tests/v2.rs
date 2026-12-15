@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, spill};
+use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, HOP_LIMIT, spill};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, redirect::Policy};
@@ -583,15 +583,15 @@ async fn a7_a8_provenance_cannot_be_forged_and_chat_name_is_bound() {
 }
 
 #[tokio::test]
-async fn a11_hop_six_stops_notifies_vitals_and_continue_releases_at_hop_zero() {
+async fn a11_hop_limit_stops_notifies_vitals_and_continue_releases_at_hop_zero() {
     let relay = Relay::start(None, true).await;
     let claude = relay.authorize_token(CLAUDE_CB).await;
     let gemini = relay.authorize_token(GEMINI_CB).await;
     let mut ws = relay.connect_v2().await;
     let _ = next_non_heartbeat(&mut ws).await; // hosted_roster
 
-    // Bounce hops 0..=5 between chat a and chat b.
-    for hop in 0..6u8 {
+    // Bounce hops 0..HOP_LIMIT between chat a and chat b; a sends the even hops.
+    for hop in 0..HOP_LIMIT {
         let (tok, from, to) = if hop % 2 == 0 {
             (&claude, "a", "b")
         } else {
@@ -612,13 +612,18 @@ async fn a11_hop_six_stops_notifies_vitals_and_continue_releases_at_hop_zero() {
         assert_eq!(msgs[0]["hop"], hop);
     }
 
-    // Hop 6 stops.
+    // The send that reaches HOP_LIMIT stops.
+    let (stop_tok, stop_from, stop_to) = if HOP_LIMIT.is_multiple_of(2) {
+        (&claude, "a", "b")
+    } else {
+        (&gemini, "b", "a")
+    };
     let stop_key = Uuid::new_v4().hyphenated().to_string();
     let stopped = relay
         .tool(
-            &claude,
+            stop_tok,
             "mail_send",
-            json!({"chat": "a", "to": "@cloud-b", "text": "too far", "key": stop_key}),
+            json!({"chat": stop_from, "to": format!("@cloud-{stop_to}"), "text": "too far", "key": stop_key}),
         )
         .await;
     assert_eq!(stopped["isError"], true);
@@ -965,7 +970,7 @@ async fn pending_permanent_error_creates_dead_letter_and_sender_record_delivers(
 }
 
 #[tokio::test]
-async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_timer() {
+async fn hop_limit_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_timer() {
     let dir = std::env::temp_dir().join(format!("agents-relay-test-{}", Uuid::new_v4()));
     let db = dir.join("relay.sqlite");
     let relay = Relay::start(Some(&db), false).await;
@@ -979,7 +984,7 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
         .await;
     let _ = next_non_heartbeat(&mut ws).await; // hosted_roster
 
-    // Local asker sends a request at hop 5 to @cloud-alpha.
+    // Local asker sends a request at the last allowed hop to @cloud-alpha.
     let req_id = "0123456789abcdef0123456789abcdef";
     write_frame(
         &mut ws,
@@ -988,9 +993,9 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
             "key": Uuid::new_v4().hyphenated().to_string(),
             "sender": "fprog-6f",
             "to_chat": "alpha",
-            "text": "ping at hop 5",
+            "text": "ping at the last allowed hop",
             "thread": Uuid::new_v4().hyphenated().to_string(),
-            "hop": 5,
+            "hop": HOP_LIMIT - 1,
             "request_reply": true,
             "request_id": req_id,
             "urgent": false,
@@ -1001,7 +1006,7 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
     .await;
     assert_eq!(next_non_heartbeat(&mut ws).await["type"], "outbound_ack");
 
-    // Reply from @cloud-alpha hits hop 6: must error, push hop_limit notice AND cancel_request.
+    // Reply from @cloud-alpha reaches HOP_LIMIT: must error, push hop_limit notice AND cancel_request.
     let reply_res = relay
         .tool(
             &claude,
@@ -1009,7 +1014,7 @@ async fn hop_six_reply_to_local_asker_emits_cancel_request_and_held_skips_24h_ti
             json!({
                 "chat": "alpha",
                 "reply_id": req_id,
-                "text": "hop 6 answer",
+                "text": "over-limit answer",
                 "key": Uuid::new_v4().hyphenated().to_string()
             }),
         )

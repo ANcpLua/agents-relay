@@ -325,7 +325,7 @@ Read on 2026-12-04:
   - A message that an inbox sends while it has a current thread takes that thread with `hop + 1`.
   - Any other message starts a new thread at hop 0, and so does a message from Alexander or one he
     released.
-- **A message whose hop would be 6 is not sent.** The send fails with "hop limit: Alexander was
+- **A message whose hop would be 12 is not sent** (6 until 2026-12-15). The send fails with "hop limit: Alexander was
   told", and Vitals adds a line to the list "Agent mail: dead letters".
   - When the stopped message is an answer, its request closes, and the asker gets a dead letter
     "hop limit" instead of the answer.
@@ -500,7 +500,7 @@ delivers it without a click.
 
 ### A11
 
-When two test inboxes answer each other in a loop, then the send that would reach hop 6 fails with
+When two test inboxes answer each other in a loop, then the send that would reach the hop limit (12) fails with
 "hop limit". The open request closes with a dead letter to its asker, and Vitals shows one line.
 Continue on that line delivers the message at hop 0.
 
