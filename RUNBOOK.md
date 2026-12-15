@@ -111,12 +111,13 @@ old build closes it on the `rules` frame, and reconnects within seconds.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `b3996e1` on 2026-12-15 (deployment `e94b0096`,
-   17:42 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `2f8ead1` on 2026-12-15 (deployment `b23ee4bb`,
+   22:00 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `c3a74ef` (deployment `7087d288`, 2026-12-11 09:27 CET) ran before
-   it; it stops hosted mail at hop 6 while agent-mail on the Mac stops at 12 since `d4bd046`.
+   carry that deploy's time. `b3996e1` (deployment `e94b0096`, 2026-12-15 17:42 CET) ran before
+   it and differs in one sentence of the connector instructions, which points to the Outbox spec.
+   `c3a74ef` (deployment `7087d288`, 2026-12-11 09:27 CET) ran before that; it stops hosted mail at hop 6 while agent-mail on the Mac stops at 12 since `d4bd046`.
    `e71cee4` (deployment `7d4a16ee`, 2026-12-08 23:14 CET) ran before that; it has `drop-rules` and lacks long messages (`blob_max`, `mail_blob`), and a rollback to
    it refuses hosted text over 16,000 bytes again while Vitals then sends it no blobs. `ebea9b8` (deployment `96a2008b`, 2026-12-08 22:47 CET) ran
    before it; it has `mac_rules` and lacks `drop-rules`. `7846cfc` (deployment `37c79ac0`,
