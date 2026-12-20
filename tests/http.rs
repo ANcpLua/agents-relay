@@ -518,7 +518,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 11);
 }
 
 #[tokio::test]
@@ -643,6 +643,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "mail_roster",
             "mac_rules",
             "mail_send",
+            "mail_cancel",
             "mail_read",
             "mail_blob",
             "mail_wait",
@@ -719,6 +720,23 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             .await,
     );
     assert_eq!(checklist["data"]["revision"], 8);
+    assert!(checklist["data"].get("audit").is_none());
+    let checklist_with_audit = payload(
+        relay
+            .tool(
+                access,
+                "checklist_show",
+                json!({"list": LIST, "include_audit": true}),
+            )
+            .await,
+    );
+    assert_eq!(
+        checklist_with_audit["data"]["audit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let changes = payload(
         relay
             .tool(
@@ -732,6 +750,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
     assert_eq!(changes["data"]["events"][0]["revision"], 8);
     assert_eq!(changes["data"]["events"].as_array().unwrap().len(), 1);
     let update = json!({"chat": "fixture", "list": LIST, "action": "add", "item": "A new item"});
+    let update_full = json!({"chat": "fixture", "list": LIST, "action": "add", "item": "A new item", "full": true});
     let mail_send =
         json!({"chat": "fixture", "to": "@onboarding", "text": "marker", "request_reply": true});
     let urgent_send = json!({"chat": "fixture", "to": "@onboarding", "text": "blocked", "request_reply": true, "urgent": true});
@@ -766,41 +785,59 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         assert_eq!(invalid["isError"], true);
     }
     let mail_reply = json!({"chat": "fixture", "reply_id": "0123456789abcdef0123456789abcdef", "text": "response"});
-    for (name, args, expected) in [
-        ("checklist_update", update, checkpoint(9)),
+    for (name, args, mac_data, expected) in [
+        (
+            "checklist_update",
+            update,
+            checkpoint(9),
+            json!({"id": LIST, "revision": 9}),
+        ),
+        (
+            "checklist_update",
+            update_full,
+            checkpoint(9),
+            checkpoint(9),
+        ),
         (
             "mail_send",
             mail_send,
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "marker-id"}),
             json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "marker-id"}),
         ),
         (
             "mail_send",
             urgent_send,
             json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "urgent-id"}),
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "urgent-id"}),
         ),
         (
             "mail_send",
             wake_cold_send,
+            json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "cold-id", "wakesIdleChat": "onboarding"}),
             json!({"acceptedByLocalInbox": ["onboarding"], "requestID": "cold-id", "wakesIdleChat": "onboarding"}),
         ),
         (
             "mail_read",
             mail_read,
             json!([{"from": "onboarding", "text": "response", "in_reply_to": "marker-id"}]),
+            json!([{"from": "onboarding", "text": "response", "in_reply_to": "marker-id"}]),
         ),
         (
             "mail_wait",
             mail_wait,
+            json!([{"from": "onboarding", "text": "wait response", "in_reply_to": "marker-id"}]),
             json!([{"from": "onboarding", "text": "wait response", "in_reply_to": "marker-id"}]),
         ),
         (
             "mail_wait",
             json!({"chat": "fixture", "seconds": 1}),
             json!([]),
+            json!([]),
         ),
         (
             "mail_reply",
             mail_reply,
+            json!({"acceptedByLocalInbox": ["onboarding"], "inReplyTo": "marker-id"}),
             json!({"acceptedByLocalInbox": ["onboarding"], "inReplyTo": "marker-id"}),
         ),
     ] {
@@ -810,6 +847,9 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             let mut expected_args = args;
             if name == "mail_wait" && expected_args.get("seconds").is_none() {
                 expected_args["seconds"] = json!(25);
+            }
+            if name == "checklist_update" {
+                expected_args.as_object_mut().unwrap().remove("full");
             }
             assert_eq!(
                 call["operation"],
@@ -821,9 +861,9 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             if name == "mail_wait" {
                 assert!(remaining_ms > 1_000 * expected_args["seconds"].as_i64().unwrap() + 5_000);
             }
-            let mut result = json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": expected}});
+            let mut result = json!({"type": "result", "id": call["id"], "result": {"status": "ok", "data": mac_data}});
             if name == "checklist_update" {
-                result["checklist"] = expected.clone();
+                result["checklist"] = mac_data.clone();
             }
             write(&mut link, result).await;
         };

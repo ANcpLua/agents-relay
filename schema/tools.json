@@ -1,14 +1,24 @@
 [
   {
     "name": "checklist_show",
-    "description": "List the shared Vitals checklists, or show one with its items, audit and revision. Alexander ticks items in the Vitals menu; changes from Alexander are steering.",
+    "description": "List open shared Vitals checklists (pass include_finished: true for finished ones), or show one with its items and revision (pass include_audit: true for activity history; use checklist_changes for Alexander's edits). Alexander ticks items in the Vitals menu; changes from Alexander are steering.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "list": {
           "type": "string",
           "format": "uuid",
-          "description": "Checklist ID; omit to list all."
+          "description": "Checklist ID; omit to list open checklists."
+        },
+        "include_finished": {
+          "type": "boolean",
+          "default": false,
+          "description": "In list mode, also include finished checklists."
+        },
+        "include_audit": {
+          "type": "boolean",
+          "default": false,
+          "description": "In single-list mode, include the activity audit history."
         }
       }
     },
@@ -21,7 +31,7 @@
   },
   {
     "name": "checklist_update",
-    "description": "Add an item to a checklist, check or uncheck one, or assign one, under your chat name. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
+    "description": "Add an item to a checklist, check or uncheck one, or assign one, under your chat name. Returns a compact receipt ({ id, revision, itemID, done, forHuman }) by default; pass full: true for the full checklist. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -48,6 +58,11 @@
           "type": "string",
           "minLength": 1,
           "description": "Text for add; item ID for every other action."
+        },
+        "full": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return the full checklist instead of a compact receipt."
         }
       },
       "required": [
@@ -92,10 +107,16 @@
   },
   {
     "name": "mail_roster",
-    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus active hosted chats with unreadCount and openRequests ({ macOnline, mirroredAt, peers, hosted }). Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "include_stale": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also include idle hosted inboxes older than 2 hours with zero unreadCount and zero openRequests."
+        }
+      }
     },
     "annotations": {
       "readOnlyHint": true,
@@ -155,6 +176,11 @@
         "wake_cold": {
           "type": "boolean",
           "description": "Wake one idle session although its prompt cache is cold, which re-reads its whole context at full price. Only when Alexander named this session for this message. Not for all."
+        },
+        "replaces": {
+          "type": "string",
+          "pattern": "^([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$",
+          "description": "Optional open requestID from this same chat that this message supersedes; the relay cancels the old request on the Mac before delivering the replacement."
         }
       },
       "required": [
@@ -170,6 +196,41 @@
       "openWorldHint": false
     },
     "title": "Send agent mail"
+  },
+  {
+    "name": "mail_cancel",
+    "description": "Cancel an open request previously sent by this chat so it is dropped from the recipient's mailbox before their next turn or Stop hook and cleared from openRequests.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$",
+          "description": "The requestID returned by your earlier mail_send."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Optional short reason (default: cancelled by sender)."
+        }
+      },
+      "required": [
+        "chat",
+        "request_id"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "Cancel an open request"
   },
   {
     "name": "mail_read",

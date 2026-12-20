@@ -24,6 +24,17 @@ pub const MAX_WAIT_SECONDS: u8 = 25;
 pub const PENDING_TTL_SECS: i64 = 7 * 86_400;
 pub const REQUEST_TTL_SECS: i64 = 86_400;
 pub const THREAD_IDLE_TTL_SECS: i64 = 600;
+/// Default recency window for `mail_roster`'s `hosted` list when an inbox has no unread mail and
+/// no open requests (7-day SQLite retention and platform binding stay unchanged).
+pub const HOSTED_ACTIVE_WINDOW_SECS: i64 = 2 * 3600;
+/// Continuous `macOnline == true` absence from the mirrored local roster before an open hosted
+/// request to a vanished local peer is reaped with `recipient_gone`.
+pub const RECIPIENT_GONE_GRACE_SECS: i64 = 60;
+/// Post-reconnect settle window before liveness reaping may fire, so a fresh Vitals connect never
+/// reaps on its initial snapshot.
+pub const RECONNECT_LIVENESS_SETTLE_SECS: i64 = 15;
+pub const LIVENESS_TICK_SECS: u64 = 15;
+pub const MAX_CANCEL_REASON: usize = 200;
 /// Hops `0..HOP_LIMIT` deliver; `mail.py`'s `HOP_LIMIT` must match.
 pub const HOP_LIMIT: u8 = 12;
 pub const RETRY_INTERVAL_SECS: u64 = 60;
@@ -245,6 +256,10 @@ pub enum Operation {
         list: Uuid,
         action: ChecklistAction,
         item: String,
+        /// Relay-only projection flag: when false (default), return a compact receipt matching
+        /// `vitals checklist` CLI defaults while still merging the full checklist into the mirror.
+        #[serde(default, skip_serializing)]
+        full: bool,
     },
     MailSend {
         chat: String,
@@ -277,6 +292,15 @@ pub enum Operation {
         /// hosted asker gets before the Mac sees the mail names the ID the answer will carry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// Relay-only: optional open request ID owned by `chat` that this send supersedes.
+        #[serde(default, skip_serializing)]
+        replaces: Option<String>,
+    },
+    MailCancel {
+        chat: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     MailRead {
         chat: String,
@@ -368,6 +392,7 @@ impl Operation {
         match self {
             Self::ChecklistUpdate { chat, .. }
             | Self::MailSend { chat, .. }
+            | Self::MailCancel { chat, .. }
             | Self::MailRead { chat }
             | Self::MailWait { chat, .. }
             | Self::MailReply { chat, .. } => chat,
@@ -402,10 +427,26 @@ impl Operation {
                 wake_cold: true,
                 ..
             } if is_broadcast(to) => Err("wake_cold needs one address, not all"),
+            Self::MailSend {
+                replaces: Some(req_id),
+                ..
+            } if !is_valid_reply_id(req_id) => Err("replaces must be a valid request ID"),
             Self::MailSend { to, text, .. }
                 if to.len() > MAX_TO || !is_valid_text(to) || !is_valid_mail_text(text) =>
             {
                 Err("invalid mail address or message")
+            }
+            Self::MailCancel { request_id, .. } if !is_valid_reply_id(request_id) => {
+                Err("invalid request ID")
+            }
+            Self::MailCancel {
+                reason: Some(reason),
+                ..
+            } if reason.trim().is_empty()
+                || reason.len() > MAX_CANCEL_REASON
+                || reason.contains('\0') =>
+            {
+                Err("invalid cancel reason")
             }
             Self::MailWait { seconds, .. } if !(1..=MAX_WAIT_SECONDS).contains(seconds) => {
                 Err("seconds must be an integer from 1 to 25")
@@ -426,6 +467,10 @@ pub struct HostedInboxEntry {
     pub address: String,
     pub via: String,
     pub last_call_at: String,
+    #[serde(default)]
+    pub unread_count: i64,
+    #[serde(default)]
+    pub open_requests: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,13 +669,20 @@ pub enum Outcome {
 }
 
 pub enum Read {
-    Summaries,
-    Checklist(Uuid),
+    Summaries {
+        include_finished: bool,
+    },
+    Checklist {
+        id: Uuid,
+        include_audit: bool,
+    },
     Changes {
         list: Uuid,
         revision: u64,
     },
-    Roster,
+    Roster {
+        include_stale: bool,
+    },
     /// The rules file of the caller's platform; the platform comes from the signed token.
     Rules(Platform),
     /// A slice of a long message the relay stores, from `offset` (UTF-8 bytes), for the

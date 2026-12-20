@@ -78,6 +78,20 @@ pub struct RequestInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct OpenLocalRequest {
+    pub request_id: String,
+    pub asker_chat: String,
+    pub target: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled { needs_mac_cancel: bool },
+    AlreadyClosed,
+}
+
+#[derive(Debug, Clone)]
 pub enum IdempotencyLookup {
     Miss,
     Hit(Value),
@@ -103,6 +117,7 @@ pub struct ActivePlatformInbox {
 #[derive(Debug, Clone)]
 pub struct HostedRosterRow {
     pub entry: HostedInboxEntry,
+    pub last_call_ts: i64,
     pub unread_count: i64,
     pub open_requests: i64,
 }
@@ -526,7 +541,10 @@ impl Store {
                         via
                     },
                     last_call_at: Self::fmt_ts(ts),
+                    unread_count,
+                    open_requests,
                 },
+                last_call_ts: ts,
                 unread_count,
                 open_requests,
             })
@@ -853,6 +871,184 @@ impl Store {
             "DELETE FROM requests WHERE request_id = ?1",
             params![request_id],
         );
+    }
+
+    pub fn list_open_local_requests(&self) -> Vec<OpenLocalRequest> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT request_id, asker_chat, target, preview
+             FROM requests
+             WHERE asker_local = 0 AND target_local = 1
+             ORDER BY arrived_at ASC, request_id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(OpenLocalRequest {
+                request_id: r.get(0)?,
+                asker_chat: r.get(1)?,
+                target: r.get(2)?,
+                preview: r.get(3)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    /// Cancel an open hosted request or queued Mac send owned by `chat`. Rejects requests owned
+    /// by another chat; returns `AlreadyClosed` if the request is no longer open.
+    pub fn cancel_owned_request(
+        &self,
+        chat: &str,
+        request_id: &str,
+        reason: &str,
+        now: i64,
+        in_flight_on_mac: bool,
+    ) -> Result<CancelOutcome, String> {
+        let store_err = |e: rusqlite::Error| format!("store error: {e}");
+        let req_row: Option<(String, i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT asker_chat, asker_local, target, target_local
+                 FROM requests WHERE request_id = ?1",
+                params![request_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(store_err)?;
+        if let Some((ref asker_chat, asker_local, _, _)) = req_row
+            && (asker_local != 0 || asker_chat != chat)
+        {
+            return Err("request belongs to another chat".into());
+        }
+
+        let pending_owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT chat FROM pending_for_mac WHERE request_id = ?1 LIMIT 1",
+                params![request_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        if let Some(ref owner) = pending_owner
+            && owner != chat
+        {
+            return Err("request belongs to another chat".into());
+        }
+
+        if req_row.is_none() && pending_owner.is_none() && !in_flight_on_mac {
+            return Ok(CancelOutcome::AlreadyClosed);
+        }
+
+        let target_local = req_row.as_ref().is_some_and(|(_, _, _, local)| *local != 0);
+        let hosted_dest = req_row
+            .as_ref()
+            .filter(|(_, _, _, local)| *local == 0)
+            .and_then(|(_, _, target, _)| crate::protocol::hosted_target_chat(target))
+            .map(str::to_owned);
+        let needs_mac_cancel = target_local || in_flight_on_mac;
+
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM pending_for_mac WHERE request_id = ?1 AND chat = ?2",
+            params![request_id, chat],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM requests WHERE request_id = ?1 AND asker_chat = ?2 AND asker_local = 0",
+            params![request_id, chat],
+        )
+        .map_err(store_err)?;
+        if let Some(dest_chat) = hosted_dest {
+            let matching_seqs: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, record_json FROM messages
+                         WHERE to_chat = ?1 AND seen = 0 AND kind = 'message'",
+                    )
+                    .map_err(store_err)?;
+                let rows = stmt
+                    .query_map(params![&dest_chat], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(store_err)?;
+                rows.flatten()
+                    .filter(|(_, raw)| {
+                        serde_json::from_str::<Value>(raw)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("reply_id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| id == request_id)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .map(|(seq, _)| seq)
+                    .collect()
+            };
+            for seq in matching_seqs {
+                tx.execute("DELETE FROM messages WHERE seq = ?1", params![seq])
+                    .map_err(store_err)?;
+            }
+        }
+        if needs_mac_cancel {
+            tx.execute(
+                "INSERT OR REPLACE INTO cancellations(request_id, reason, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![request_id, reason, now],
+            )
+            .map_err(store_err)?;
+        }
+        tx.commit().map_err(store_err)?;
+        Ok(CancelOutcome::Cancelled { needs_mac_cancel })
+    }
+
+    /// Reap an open hosted->local request whose local recipient disappeared while `macOnline == true`.
+    /// Delivers a 1-line `dead_letter` (`dead: "recipient_gone"`) to the hosted sender without adding
+    /// a Vitals dead-letter checklist notice, and enqueues a Mac-side `cancel_request`.
+    pub fn reap_recipient_gone(
+        &self,
+        request_id: &str,
+        asker_chat: &str,
+        target: &str,
+        preview: &str,
+        now: i64,
+    ) -> bool {
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return false;
+        };
+        let Ok(deleted) = tx.execute(
+            "DELETE FROM requests WHERE request_id = ?1 AND asker_local = 0 AND target_local = 1",
+            params![request_id],
+        ) else {
+            return false;
+        };
+        if deleted == 0 {
+            let _ = tx.commit();
+            return false;
+        }
+        let msg_id = Uuid::new_v4().hyphenated().to_string();
+        let record = json!({
+            "kind": "dead_letter",
+            "dead": "recipient_gone",
+            "id": msg_id,
+            "recipient": target,
+            "request_id": request_id,
+            "preview": preview,
+        });
+        let raw = serde_json::to_string(&record).unwrap_or_else(|_| "{}".into());
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
+             VALUES (?1, ?2, 'dead_letter', ?3, '', 0, 0, ?4)",
+            params![&msg_id, asker_chat, &raw, now],
+        );
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO cancellations(request_id, reason, created_at)
+             VALUES (?1, 'recipient_gone', ?2)",
+            params![request_id, now],
+        );
+        tx.commit().is_ok()
     }
 
     pub fn enqueue_pending(&self, item: &PendingMacItem, now: i64) -> Result<(), String> {

@@ -30,6 +30,16 @@ pub struct AgentTools {
 #[derive(Deserialize)]
 struct ChecklistShow {
     list: Option<Uuid>,
+    #[serde(default)]
+    include_finished: bool,
+    #[serde(default)]
+    include_audit: bool,
+}
+
+#[derive(Deserialize)]
+struct MailRoster {
+    #[serde(default)]
+    include_stale: bool,
 }
 
 #[derive(Deserialize)]
@@ -66,10 +76,17 @@ impl AgentTools {
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "checklist_show" => {
-                let ChecklistShow { list } = serde_json::from_value(Value::Object(args))
+                let ChecklistShow {
+                    list,
+                    include_finished,
+                    include_audit,
+                } = serde_json::from_value(Value::Object(args))
                     .map_err(|_| "The checklist ID must be a UUID.")?;
                 self.broker
-                    .read(list.map_or(Read::Summaries, Read::Checklist))
+                    .read(match list {
+                        None => Read::Summaries { include_finished },
+                        Some(id) => Read::Checklist { id, include_audit },
+                    })
                     .await
             }
             "checklist_changes" => {
@@ -78,7 +95,11 @@ impl AgentTools {
                         .map_err(|_| "Supply a checklist UUID and a nonnegative revision.")?;
                 self.broker.read(Read::Changes { list, revision }).await
             }
-            "mail_roster" => self.broker.read(Read::Roster).await,
+            "mail_roster" => {
+                let MailRoster { include_stale } = serde_json::from_value(Value::Object(args))
+                    .map_err(|_| "include_stale must be a boolean.")?;
+                self.broker.read(Read::Roster { include_stale }).await
+            }
             // The file follows the platform of the caller's token; no argument selects another.
             "mac_rules" => self.broker.read(Read::Rules(caller.via)).await,
             // Answered from the relay's own store, also while the Mac is offline.
@@ -103,7 +124,8 @@ impl AgentTools {
                     })
                     .await
             }
-            "checklist_update" | "mail_send" | "mail_read" | "mail_wait" | "mail_reply" => {
+            "checklist_update" | "mail_send" | "mail_cancel" | "mail_read" | "mail_wait"
+            | "mail_reply" => {
                 let mut operation: Operation = serde_json::from_value(json!({
                     "name": request.name, "arguments": args
                 }))

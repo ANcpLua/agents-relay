@@ -28,7 +28,17 @@
         "name": { "$ref": "#/$defs/chatName" },
         "address": { "type": "string" },
         "via": { "type": "string", "enum": ["claude.ai", "antigravity", "gemini-web", "unknown"] },
-        "last_call_at": { "type": "string", "format": "date-time" }
+        "last_call_at": { "type": "string", "format": "date-time" },
+        "unread_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Since 2026-12-20: unread messages waiting in this hosted inbox on the relay (optional for older Vitals)."
+        },
+        "open_requests": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Since 2026-12-20: open unanswered requests sent by this hosted inbox (optional for older Vitals)."
+        }
       }
     },
     "notice": {
@@ -195,7 +205,7 @@
             "to_chat": { "$ref": "#/$defs/chatName" },
             "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
             "thread": { "$ref": "#/$defs/uuid" },
-            "hop": { "type": "integer", "minimum": 0, "maximum": 6 },
+            "hop": { "type": "integer", "minimum": 0, "maximum": 12 },
             "request_reply": { "type": "boolean" },
             "request_id": { "type": ["string", "null"] },
             "urgent": { "type": "boolean" },

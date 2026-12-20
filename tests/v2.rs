@@ -525,7 +525,7 @@ async fn a5_outbound_deliver_deduplicates_retries() {
 
     // Re-offer same key (simulating reconnect before ack arrived).
     write_frame(&mut ws, frame).await;
-    let ack2 = next_non_heartbeat(&mut ws).await;
+    let ack2 = next_of_type(&mut ws, "outbound_ack").await;
     assert_eq!(ack2["status"], "stored");
 
     let inbox = payload(
@@ -952,9 +952,15 @@ async fn pending_permanent_error_creates_dead_letter_and_sender_record_delivers(
         }
     });
     write_frame(&mut ws, rec_frame.clone()).await;
-    assert_eq!(next_non_heartbeat(&mut ws).await["status"], "stored");
+    assert_eq!(
+        next_of_type(&mut ws, "outbound_ack").await["status"],
+        "stored"
+    );
     write_frame(&mut ws, rec_frame).await;
-    assert_eq!(next_non_heartbeat(&mut ws).await["status"], "stored");
+    assert_eq!(
+        next_of_type(&mut ws, "outbound_ack").await["status"],
+        "stored"
+    );
 
     let msgs = payload(
         &relay
@@ -1888,4 +1894,363 @@ async fn outbound_deliver_with_a_blob_arrives_as_the_short_body_and_a_bad_blob_i
         ),
         json!([])
     );
+}
+
+#[tokio::test]
+async fn v21_mail_cancel_and_replaces_enforce_ownership_and_cancel_on_mac() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+
+    // 1. Offline send with request_reply, then mail_cancel drops pending_for_mac cleanly.
+    let k1 = Uuid::new_v4().hyphenated().to_string();
+    let r1 = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({
+                    "chat": "alpha",
+                    "to": "@onboarding",
+                    "text": "offline question",
+                    "key": k1,
+                    "request_reply": true
+                }),
+            )
+            .await,
+    );
+    let req1 = r1["requestID"].as_str().unwrap().to_owned();
+
+    // Another chat cannot cancel alpha's request.
+    let denied = relay
+        .tool(
+            &gemini,
+            "mail_cancel",
+            json!({"chat": "beta", "request_id": req1}),
+        )
+        .await;
+    assert_eq!(denied["isError"], true);
+    assert!(text(&denied).contains("another chat"));
+
+    // Owner cancels while Mac is offline -> dropped from pending queue, idempotent on repeat.
+    let cancelled = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_cancel",
+                json!({"chat": "alpha", "request_id": req1, "reason": "no longer needed"}),
+            )
+            .await,
+    );
+    assert_eq!(cancelled["cancelled"], true);
+    assert_eq!(cancelled["reason"], "no longer needed");
+
+    let repeat = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_cancel",
+                json!({"chat": "alpha", "request_id": req1}),
+            )
+            .await,
+    );
+    assert_eq!(repeat["cancelled"], false);
+    assert_eq!(repeat["state"], "alreadyClosed");
+
+    // 2. Live send to Mac, then superseded by a second mail_send with `replaces`.
+    let mut ws = relay.connect_v2().await;
+    let initial_roster = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(initial_roster["inboxes"][0]["unread_count"], 0);
+    assert_eq!(initial_roster["inboxes"][0]["open_requests"], 0);
+
+    let k2 = Uuid::new_v4().hyphenated().to_string();
+    let send2 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({
+            "chat": "alpha",
+            "to": "@onboarding",
+            "text": "v1 request",
+            "key": k2,
+            "request_reply": true
+        }),
+    );
+    let mac2 = async {
+        let call = next_of_type(&mut ws, "call").await;
+        let req_id = call["operation"]["arguments"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": call["id"],
+                "result": {
+                    "status": "ok",
+                    "data": {
+                        "id": k2,
+                        "state": "delivered",
+                        "recipient": "onboarding",
+                        "requestID": req_id
+                    }
+                }
+            }),
+        )
+        .await;
+    };
+    let (res2, ()) = tokio::join!(send2, mac2);
+    let req2 = payload(&res2)["requestID"].as_str().unwrap().to_owned();
+
+    // hosted_roster now mirrors open_requests: 1 to Vitals.
+    let roster_open = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(roster_open["inboxes"][0]["open_requests"], 1);
+
+    // Supersede req2 with a new send using `replaces` (must NOT forward `replaces` to Mac).
+    let k3 = Uuid::new_v4().hyphenated().to_string();
+    let send3 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({
+            "chat": "alpha",
+            "to": "@onboarding",
+            "text": "v2 replacement",
+            "key": k3,
+            "request_reply": true,
+            "replaces": req2
+        }),
+    );
+    let mac3 = async {
+        let mut saw_cancel = false;
+        let mut saw_call = false;
+        while !(saw_cancel && saw_call) {
+            let frame = next_non_heartbeat(&mut ws).await;
+            match frame["type"].as_str() {
+                Some("cancel_request") => {
+                    assert_eq!(frame["request_id"], req2);
+                    assert_eq!(frame["reason"], "superseded");
+                    saw_cancel = true;
+                }
+                Some("call") => {
+                    assert!(
+                        frame["operation"]["arguments"].get("replaces").is_none(),
+                        "replaces is relay-only and must not cross /link"
+                    );
+                    let req_id = frame["operation"]["arguments"]["request_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    write_frame(
+                        &mut ws,
+                        json!({
+                            "type": "result",
+                            "id": frame["id"],
+                            "result": {
+                                "status": "ok",
+                                "data": {
+                                    "id": k3,
+                                    "state": "delivered",
+                                    "recipient": "onboarding",
+                                    "requestID": req_id
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    saw_call = true;
+                }
+                _ => {}
+            }
+        }
+    };
+    let (res3, ()) = tokio::join!(send3, mac3);
+    let r3 = payload(&res3);
+    assert_eq!(r3["replaced"], req2);
+
+    // 3. Hosted-to-hosted request cancelled removes unread mail from target inbox.
+    let k4 = Uuid::new_v4().hyphenated().to_string();
+    let h2h = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_send",
+                json!({
+                    "chat": "alpha",
+                    "to": "@cloud-beta",
+                    "text": "never mind me",
+                    "key": k4,
+                    "request_reply": true
+                }),
+            )
+            .await,
+    );
+    let req4 = h2h["requestID"].as_str().unwrap().to_owned();
+    let c4 = payload(
+        &relay
+            .tool(
+                &claude,
+                "mail_cancel",
+                json!({"chat": "alpha", "request_id": req4}),
+            )
+            .await,
+    );
+    assert_eq!(c4["cancelled"], true);
+    assert_eq!(
+        payload(
+            &relay
+                .tool(&gemini, "mail_read", json!({"chat": "beta"}))
+                .await
+        ),
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn v21_checklist_read_diet_filters_finished_omits_audit_and_compacts_update() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let open_id = Uuid::new_v4().hyphenated().to_string();
+    let done_id = Uuid::new_v4().hyphenated().to_string();
+    let item_id = Uuid::new_v4().hyphenated().to_string();
+
+    let ws_url = relay.base.replacen("http://", "ws://", 1) + "/link";
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {LINK}").parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.unwrap();
+    write_frame(
+        &mut ws,
+        json!({
+            "type": "snapshot",
+            "version": 2,
+            "roster": [],
+            "checklists": [
+                {
+                    "formatVersion": 1,
+                    "id": open_id,
+                    "title": "Open list",
+                    "workspace": "/open",
+                    "createdAt": "2026-12-20T01:00:00Z",
+                    "updatedAt": "2026-12-20T02:00:00Z",
+                    "finishedAt": null,
+                    "revision": 2,
+                    "items": [{"id": item_id, "text": "Task", "done": false, "forHuman": false}],
+                    "audit": [
+                        {"revision": 1, "date": "2026-12-20T01:00:00Z", "actor": {"name": "a", "human": false}, "action": "created"},
+                        {"revision": 2, "date": "2026-12-20T02:00:00Z", "actor": {"name": "You", "human": true}, "action": "edited"}
+                    ]
+                },
+                {
+                    "formatVersion": 1,
+                    "id": done_id,
+                    "title": "Done list",
+                    "workspace": "/done",
+                    "createdAt": "2026-12-19T01:00:00Z",
+                    "updatedAt": "2026-12-19T02:00:00Z",
+                    "finishedAt": "2026-12-19T02:00:00Z",
+                    "revision": 3,
+                    "items": [{"id": Uuid::new_v4().hyphenated().to_string(), "text": "Done", "done": true, "forHuman": false}],
+                    "audit": []
+                }
+            ]
+        }),
+    )
+    .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    // Default list omits finished; include_finished returns both.
+    let open_only = payload(&relay.tool(&claude, "checklist_show", json!({})).await);
+    assert_eq!(open_only["data"].as_array().unwrap().len(), 1);
+    assert_eq!(open_only["data"][0]["id"], open_id);
+
+    let all_lists = payload(
+        &relay
+            .tool(&claude, "checklist_show", json!({"include_finished": true}))
+            .await,
+    );
+    assert_eq!(all_lists["data"].as_array().unwrap().len(), 2);
+
+    // Default single-list omits audit; include_audit includes it; checklist_changes still works.
+    let single = payload(
+        &relay
+            .tool(&claude, "checklist_show", json!({"list": open_id}))
+            .await,
+    );
+    assert!(single["data"].get("audit").is_none());
+    assert_eq!(single["data"]["items"].as_array().unwrap().len(), 1);
+
+    let with_audit = payload(
+        &relay
+            .tool(
+                &claude,
+                "checklist_show",
+                json!({"list": open_id, "include_audit": true}),
+            )
+            .await,
+    );
+    assert_eq!(with_audit["data"]["audit"].as_array().unwrap().len(), 2);
+
+    // Default checklist_update returns compact receipt while mirror keeps full checklist + audit.
+    let new_item_id = Uuid::new_v4().hyphenated().to_string();
+    let updated_full = json!({
+        "formatVersion": 1,
+        "id": open_id,
+        "title": "Open list",
+        "workspace": "/open",
+        "createdAt": "2026-12-20T01:00:00Z",
+        "updatedAt": "2026-12-20T02:05:00Z",
+        "finishedAt": null,
+        "revision": 3,
+        "items": [
+            {"id": item_id, "text": "Task", "done": false, "forHuman": false},
+            {"id": new_item_id, "text": "Human: confirm", "done": false, "forHuman": true}
+        ],
+        "audit": [
+            {"revision": 1, "date": "2026-12-20T01:00:00Z", "actor": {"name": "a", "human": false}, "action": "created"},
+            {"revision": 2, "date": "2026-12-20T02:00:00Z", "actor": {"name": "You", "human": true}, "action": "edited"},
+            {"revision": 3, "date": "2026-12-20T02:05:00Z", "actor": {"name": "cloud-alpha", "human": false}, "action": "added"}
+        ]
+    });
+    let upd = relay.tool(
+        &claude,
+        "checklist_update",
+        json!({"chat": "alpha", "list": open_id, "action": "add", "item": "Human: confirm"}),
+    );
+    let mac = async {
+        let call = next_of_type(&mut ws, "call").await;
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": call["id"],
+                "checklist": updated_full,
+                "result": {"status": "ok", "data": updated_full}
+            }),
+        )
+        .await;
+    };
+    let (res, ()) = tokio::join!(upd, mac);
+    let compact = payload(&res);
+    assert_eq!(
+        compact,
+        json!({
+            "id": open_id,
+            "revision": 3,
+            "itemID": new_item_id,
+            "done": false,
+            "forHuman": true
+        })
+    );
+    // Mirror still holds full audit after compact return.
+    let mirrored = payload(
+        &relay
+            .tool(
+                &claude,
+                "checklist_show",
+                json!({"list": open_id, "include_audit": true}),
+            )
+            .await,
+    );
+    assert_eq!(mirrored["data"]["revision"], 3);
+    assert_eq!(mirrored["data"]["audit"].as_array().unwrap().len(), 3);
 }

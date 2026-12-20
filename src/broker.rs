@@ -14,13 +14,17 @@ use uuid::Uuid;
 use crate::{
     oauth::{ClientTag, Platform},
     protocol::{
-        BLOB_MAX, BLOB_SLICE, Checklist, FromMac, HOP_LIMIT_ERROR, KEY_CONFLICT_ERROR,
-        KEY_REQUIRED_ERROR, KEY_WARNING, MAX_TEXT, Operation, Outcome, RETRY_INTERVAL_SECS, Read,
-        RulesFile, Spilled, StoppedAction, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1,
-        VERSION_V2, hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256,
-        normalize_target, preview_line, spill, thousands,
+        BLOB_MAX, BLOB_SLICE, Checklist, ChecklistAction, FromMac, HOP_LIMIT_ERROR,
+        HOSTED_ACTIVE_WINDOW_SECS, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
+        LIVENESS_TICK_SECS, MAX_TEXT, Operation, Outcome, RECIPIENT_GONE_GRACE_SECS,
+        RECONNECT_LIVENESS_SETTLE_SECS, RETRY_INTERVAL_SECS, Read, RulesFile, Spilled,
+        StoppedAction, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2,
+        hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256, normalize_target,
+        preview_line, spill, thousands,
     },
-    store::{ActivePlatformInbox, IdempotencyLookup, OutboundInput, PendingMacItem, Store},
+    store::{
+        ActivePlatformInbox, CancelOutcome, IdempotencyLookup, OutboundInput, PendingMacItem, Store,
+    },
 };
 
 const OFFLINE: &str = "the Mac is offline";
@@ -144,6 +148,9 @@ impl Broker {
             let mut state = State::new(store, require_key);
             let period = Duration::from_secs(RETRY_INTERVAL_SECS);
             let mut ticker = interval_at(Instant::now() + period, period);
+            let liveness_period = Duration::from_secs(LIVENESS_TICK_SECS);
+            let mut liveness_ticker =
+                interval_at(Instant::now() + liveness_period, liveness_period);
             loop {
                 tokio::select! {
                     event = receiver.recv() => {
@@ -152,6 +159,9 @@ impl Broker {
                     }
                     _ = ticker.tick() => {
                         state.sweep_and_flush(Utc::now().timestamp());
+                    }
+                    _ = liveness_ticker.tick() => {
+                        state.check_recipient_liveness(Utc::now().timestamp(), true);
                     }
                 }
             }
@@ -332,7 +342,15 @@ struct LiveMailMeta {
     digest: String,
     missing_key: bool,
     drift_note: Option<String>,
+    replaced: Option<String>,
+    replace_already_closed: bool,
     pending_fallback: Option<PendingMacItem>,
+}
+
+struct ChecklistUpdateMeta {
+    action: ChecklistAction,
+    item: String,
+    full: bool,
 }
 
 enum InFlight {
@@ -340,6 +358,7 @@ enum InFlight {
         deadline: Instant,
         reply: Reply<ToolResult>,
         mail: Option<LiveMailMeta>,
+        checklist: Option<ChecklistUpdateMeta>,
     },
     PendingDrain {
         deadline: Instant,
@@ -366,6 +385,12 @@ struct State {
     store: Store,
     require_key: bool,
     connection: Option<Connection>,
+    connected_at: Option<i64>,
+    last_liveness_ts: Option<i64>,
+    recipient_absent_secs: HashMap<String, i64>,
+    cancelled_in_flight: HashSet<String>,
+    hosted_roster_pushed: bool,
+    last_hosted_roster_sig: Vec<(String, String, i64, i64)>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
     calls: HashMap<Uuid, InFlight>,
     /// Ok answers of calls that ended at or after their deadline, kept for the caller's Cancel.
@@ -409,6 +434,12 @@ impl State {
             store,
             require_key,
             connection: None,
+            connected_at: None,
+            last_liveness_ts: None,
+            recipient_absent_secs: HashMap::new(),
+            cancelled_in_flight: HashSet::new(),
+            hosted_roster_pushed: false,
+            last_hosted_roster_sig: Vec::new(),
             checklists: None,
             calls: HashMap::new(),
             settled: HashMap::new(),
@@ -437,6 +468,8 @@ impl State {
                 self.store.save_mac_roster(&roster, &mirrored_at);
                 self.replace_checklists(checklists);
                 self.connection = Some(link);
+                self.connected_at = Some(now_ts);
+                self.last_liveness_ts = Some(now_ts);
                 self.on_link_ready(now_ts);
             }
             Event::Disconnect(id) if self.is_current(id) => self.drop_connection(now_ts),
@@ -481,7 +514,11 @@ impl State {
                 let _ = reply.send(recorded.is_ok());
             }
             Event::PopHosted { chat, reply } => {
-                let _ = reply.send(self.store.pop_messages(&chat, now_ts));
+                let msgs = self.store.pop_messages(&chat, now_ts);
+                if !msgs.is_empty() {
+                    self.maybe_push_hosted_roster(now_ts);
+                }
+                let _ = reply.send(msgs);
             }
             Event::Call {
                 id,
@@ -506,6 +543,11 @@ impl State {
                         let _ = self.store.enqueue_pending(&pending, now_ts);
                         let mut receipt = queued_receipt(&pending, meta.missing_key);
                         annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+                        annotate_replace(
+                            &mut receipt,
+                            meta.replaced.as_deref(),
+                            meta.replace_already_closed,
+                        );
                         self.store.save_delivery(
                             &meta.chat,
                             meta.key,
@@ -567,11 +609,17 @@ impl State {
                         deadline,
                         reply,
                         mail: Some(meta),
+                        ..
                     } => {
                         if let Some(pending) = meta.pending_fallback {
                             let _ = self.store.enqueue_pending(&pending, now_ts);
                             let mut receipt = queued_receipt(&pending, meta.missing_key);
                             annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+                            annotate_replace(
+                                &mut receipt,
+                                meta.replaced.as_deref(),
+                                meta.replace_already_closed,
+                            );
                             self.store.save_delivery(
                                 &meta.chat,
                                 meta.key,
@@ -649,10 +697,117 @@ impl State {
             return;
         }
         let inboxes = self.store.hosted_roster(now_ts);
-        let _ = self.send_v2_frame(ToMac::HostedRoster {
+        let sig = hosted_roster_sig(&inboxes);
+        if self.send_v2_frame(ToMac::HostedRoster {
             inboxes,
             blob_max: BLOB_MAX,
-        });
+        }) {
+            self.hosted_roster_pushed = true;
+            self.last_hosted_roster_sig = sig;
+        }
+    }
+
+    fn maybe_push_hosted_roster(&mut self, now_ts: i64) {
+        if !self.is_v2_connected() || !self.hosted_roster_pushed {
+            return;
+        }
+        let inboxes = self.store.hosted_roster(now_ts);
+        let sig = hosted_roster_sig(&inboxes);
+        if sig == self.last_hosted_roster_sig {
+            return;
+        }
+        if self.send_v2_frame(ToMac::HostedRoster {
+            inboxes,
+            blob_max: BLOB_MAX,
+        }) {
+            self.last_hosted_roster_sig = sig;
+        }
+    }
+
+    fn has_in_flight_request(&self, chat: &str, request_id: &str) -> bool {
+        self.calls.values().any(|entry| match entry {
+            InFlight::Direct {
+                mail: Some(meta), ..
+            } => {
+                meta.chat == chat
+                    && meta
+                        .pending_fallback
+                        .as_ref()
+                        .and_then(|p| p.request_id.as_deref())
+                        == Some(request_id)
+            }
+            InFlight::PendingDrain { item, .. } => {
+                item.chat == chat && item.request_id.as_deref() == Some(request_id)
+            }
+            _ => false,
+        })
+    }
+
+    /// Reap open hosted->local requests whose local recipient disappeared from the mirrored
+    /// reachable roster for at least `RECIPIENT_GONE_GRACE_SECS` while `macOnline == true`.
+    /// Freezes automatically while offline and observes a post-connect settle window.
+    fn check_recipient_liveness(&mut self, now_ts: i64, advance_time: bool) {
+        if self.connection.is_none() {
+            return;
+        }
+        let dt = if advance_time {
+            self.last_liveness_ts.map_or(0, |prev| {
+                (now_ts - prev).clamp(0, RECIPIENT_GONE_GRACE_SECS)
+            })
+        } else {
+            0
+        };
+        self.last_liveness_ts = Some(now_ts);
+
+        let open = self.store.list_open_local_requests();
+        if open.is_empty() {
+            self.recipient_absent_secs.clear();
+            return;
+        }
+        let live_peers = self
+            .store
+            .load_mac_roster()
+            .map(|(_, peers)| live_local_peer_names(&peers))
+            .unwrap_or_default();
+        let settled = self
+            .connected_at
+            .is_some_and(|at| now_ts - at >= RECONNECT_LIVENESS_SETTLE_SECS);
+
+        let mut open_ids = HashSet::with_capacity(open.len());
+        let mut reaped_any = false;
+        for req in open {
+            open_ids.insert(req.request_id.clone());
+            let target_key = canonical_peer_key(&req.target);
+            if target_key.is_empty() || target_key == "human" || live_peers.contains(&target_key) {
+                self.recipient_absent_secs.remove(&req.request_id);
+                continue;
+            }
+            let absent = self
+                .recipient_absent_secs
+                .entry(req.request_id.clone())
+                .or_insert(0);
+            *absent = absent.saturating_add(dt);
+            if settled
+                && *absent >= RECIPIENT_GONE_GRACE_SECS
+                && self.store.reap_recipient_gone(
+                    &req.request_id,
+                    &req.asker_chat,
+                    &req.target,
+                    &req.preview,
+                    now_ts,
+                )
+            {
+                self.recipient_absent_secs.remove(&req.request_id);
+                self.wake_chat(&req.asker_chat);
+                reaped_any = true;
+            }
+        }
+        self.recipient_absent_secs
+            .retain(|id, _| open_ids.contains(id));
+        if reaped_any {
+            self.push_cancellations();
+            self.maybe_push_hosted_roster(now_ts);
+        }
     }
 
     fn push_cancellations(&mut self) {
@@ -684,6 +839,7 @@ impl State {
 
     fn on_link_ready(&mut self, now_ts: i64) {
         self.sweep_and_flush(now_ts);
+        self.check_recipient_liveness(now_ts, false);
         self.push_hosted_roster(now_ts);
         self.push_notices_and_cancellations();
         self.drain_pending();
@@ -698,13 +854,15 @@ impl State {
         for chat in outcome.wake_chats {
             self.wake_chat(&chat);
         }
-        if outcome.roster_changed {
-            self.push_hosted_roster(now_ts);
-        }
         if outcome.has_notices {
             self.push_notices_and_cancellations();
         } else {
             self.push_cancellations();
+        }
+        if outcome.roster_changed {
+            self.push_hosted_roster(now_ts);
+        } else {
+            self.maybe_push_hosted_roster(now_ts);
         }
         self.drain_pending();
     }
@@ -775,6 +933,10 @@ impl State {
 
     fn drop_connection(&mut self, now_ts: i64) {
         self.connection = None;
+        self.connected_at = None;
+        self.last_liveness_ts = None;
+        self.hosted_roster_pushed = false;
+        self.last_hosted_roster_sig.clear();
         self.checklists = None;
         self.in_flight_pending.clear();
         let calls: Vec<_> = self.calls.drain().collect();
@@ -783,6 +945,7 @@ impl State {
                 deadline,
                 reply,
                 mail,
+                ..
             } = entry
             {
                 if let Some(meta) = mail
@@ -791,6 +954,11 @@ impl State {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
                     let mut receipt = queued_receipt(&pending, meta.missing_key);
                     annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+                    annotate_replace(
+                        &mut receipt,
+                        meta.replaced.as_deref(),
+                        meta.replace_already_closed,
+                    );
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -823,6 +991,7 @@ impl State {
         }
         let msgs = self.store.pop_messages(chat, now_ts);
         if !msgs.is_empty() {
+            self.maybe_push_hosted_roster(now_ts);
             return WaitCheck::Messages(msgs);
         }
         if self.is_v1_connected() {
@@ -879,8 +1048,26 @@ impl State {
         now_ts: i64,
     ) {
         match operation {
-            Operation::ChecklistUpdate { .. } => {
-                self.forward_direct(id, deadline, operation, None, reply, now_ts);
+            Operation::ChecklistUpdate {
+                chat,
+                list,
+                action,
+                item,
+                full,
+            } => {
+                let meta = ChecklistUpdateMeta {
+                    action: action.clone(),
+                    item: item.clone(),
+                    full,
+                };
+                let wire_op = Operation::ChecklistUpdate {
+                    chat,
+                    list,
+                    action,
+                    item,
+                    full: false,
+                };
+                self.forward_direct(id, deadline, wire_op, None, Some(meta), reply, now_ts);
             }
             Operation::MailRead { ref chat } => {
                 let changed = match self.store.touch_inbox(chat, via, now_ts) {
@@ -894,15 +1081,25 @@ impl State {
                     self.push_hosted_roster(now_ts);
                 }
                 let msgs = self.store.pop_messages(chat, now_ts);
+                if !msgs.is_empty() {
+                    self.maybe_push_hosted_roster(now_ts);
+                }
                 if !msgs.is_empty() || !self.is_v1_connected() {
                     self.settle(id, deadline, reply, Ok(Value::Array(msgs)));
                 } else {
-                    self.forward_direct(id, deadline, operation, None, reply, now_ts);
+                    self.forward_direct(id, deadline, operation, None, None, reply, now_ts);
                 }
             }
             Operation::MailWait { .. } => {
                 // Only reached when a v1 link is connected and hosted mailbox is empty.
-                self.forward_direct(id, deadline, operation, None, reply, now_ts);
+                self.forward_direct(id, deadline, operation, None, None, reply, now_ts);
+            }
+            Operation::MailCancel {
+                chat,
+                request_id,
+                reason,
+            } => {
+                self.handle_mail_cancel(id, deadline, via, chat, request_id, reason, reply, now_ts);
             }
             Operation::MailSend {
                 chat,
@@ -912,6 +1109,7 @@ impl State {
                 request_reply,
                 urgent,
                 wake_cold,
+                replaces,
                 ..
             } => {
                 self.handle_mail_send(
@@ -926,6 +1124,7 @@ impl State {
                     request_reply || urgent,
                     urgent,
                     wake_cold,
+                    replaces,
                     reply,
                     now_ts,
                 );
@@ -945,6 +1144,78 @@ impl State {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn handle_mail_cancel(
+        &mut self,
+        call_id: Uuid,
+        deadline: Instant,
+        via: Platform,
+        chat: String,
+        request_id: String,
+        reason: Option<String>,
+        reply: Reply<ToolResult>,
+        now_ts: i64,
+    ) {
+        if let Err(err) = self.store.check_inbox_access(&chat, via, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        if self.store.inbox_exists(&chat, now_ts) {
+            match self.store.touch_inbox(&chat, via, now_ts) {
+                Ok(true) => self.push_hosted_roster(now_ts),
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            }
+        }
+        let effective_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cancelled by sender")
+            .to_owned();
+        let in_flight = self.has_in_flight_request(&chat, &request_id);
+        match self.store.cancel_owned_request(
+            &chat,
+            &request_id,
+            &effective_reason,
+            now_ts,
+            in_flight,
+        ) {
+            Ok(CancelOutcome::Cancelled { needs_mac_cancel }) => {
+                if in_flight {
+                    self.cancelled_in_flight.insert(request_id.clone());
+                }
+                self.recipient_absent_secs.remove(&request_id);
+                if needs_mac_cancel {
+                    self.push_cancellations();
+                }
+                self.maybe_push_hosted_roster(now_ts);
+                let receipt = json!({
+                    "chat": chat,
+                    "requestID": request_id,
+                    "cancelled": true,
+                    "reason": effective_reason,
+                });
+                self.settle(call_id, deadline, reply, Ok(receipt));
+            }
+            Ok(CancelOutcome::AlreadyClosed) => {
+                let receipt = json!({
+                    "chat": chat,
+                    "requestID": request_id,
+                    "cancelled": false,
+                    "state": "alreadyClosed",
+                });
+                self.settle(call_id, deadline, reply, Ok(receipt));
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_mail_send(
         &mut self,
         call_id: Uuid,
@@ -958,6 +1229,7 @@ impl State {
         request_reply: bool,
         urgent: bool,
         wake_cold: bool,
+        replaces: Option<String>,
         reply: Reply<ToolResult>,
         now_ts: i64,
     ) {
@@ -1013,6 +1285,40 @@ impl State {
         }
         let drift_note = (touch.created_new && !recent_same_platform.is_empty())
             .then(|| format_drift_note(&chat, via, &recent_same_platform));
+
+        // Optional supersede of an earlier open request owned by `chat` (checked after idempotency
+        // replay so retries never re-cancel).
+        let mut replaced: Option<String> = None;
+        let mut replace_already_closed = false;
+        if let Some(replace_id) = replaces {
+            let in_flight = self.has_in_flight_request(&chat, &replace_id);
+            match self.store.cancel_owned_request(
+                &chat,
+                &replace_id,
+                "superseded",
+                now_ts,
+                in_flight,
+            ) {
+                Ok(CancelOutcome::Cancelled { needs_mac_cancel }) => {
+                    if in_flight {
+                        self.cancelled_in_flight.insert(replace_id.clone());
+                    }
+                    self.recipient_absent_secs.remove(&replace_id);
+                    if needs_mac_cancel {
+                        self.push_cancellations();
+                    }
+                    self.maybe_push_hosted_roster(now_ts);
+                    replaced = Some(replace_id);
+                }
+                Ok(CancelOutcome::AlreadyClosed) => {
+                    replace_already_closed = true;
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            }
+        }
 
         let (thread, hop) = self.store.next_send_thread(&chat, now_ts);
         if Store::check_hop_limit(hop) {
@@ -1101,6 +1407,7 @@ impl State {
                 );
             }
             self.wake_chat(dest_chat);
+            self.maybe_push_hosted_roster(now_ts);
             let mut receipt = json!({
                 "id": key.hyphenated().to_string(),
                 "state": "parked",
@@ -1116,6 +1423,7 @@ impl State {
                 receipt["warning"] = json!(KEY_WARNING);
             }
             annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
+            annotate_replace(&mut receipt, replaced.as_deref(), replace_already_closed);
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1138,6 +1446,7 @@ impl State {
                     receipt["warning"] = json!(KEY_WARNING);
                 }
                 annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
+                annotate_replace(&mut receipt, replaced.as_deref(), replace_already_closed);
                 self.store
                     .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
                 self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1166,6 +1475,7 @@ impl State {
                 in_reply_to: None,
                 released: None,
                 request_id: None,
+                replaces: None,
             };
             let meta = LiveMailMeta {
                 chat,
@@ -1174,9 +1484,11 @@ impl State {
                 digest,
                 missing_key,
                 drift_note,
+                replaced,
+                replace_already_closed,
                 pending_fallback: None,
             };
-            self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
+            self.forward_direct(call_id, deadline, op, Some(meta), None, reply, now_ts);
             return;
         }
 
@@ -1218,6 +1530,7 @@ impl State {
             }
             let mut receipt = queued_receipt(&pending_item, missing_key);
             annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
+            annotate_replace(&mut receipt, replaced.as_deref(), replace_already_closed);
             self.store
                 .save_delivery(&chat, key, &target, &digest, &receipt, now_ts);
             self.settle(call_id, deadline, reply, Ok(receipt));
@@ -1239,6 +1552,7 @@ impl State {
             in_reply_to: None,
             released: None,
             request_id: pending_item.request_id.clone(),
+            replaces: None,
         };
         let meta = LiveMailMeta {
             chat,
@@ -1247,9 +1561,11 @@ impl State {
             digest,
             missing_key,
             drift_note,
+            replaced,
+            replace_already_closed,
             pending_fallback: self.is_v2_connected().then_some(pending_item),
         };
-        self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
+        self.forward_direct(call_id, deadline, op, Some(meta), None, reply, now_ts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1417,6 +1733,7 @@ impl State {
             // with a new key still reaches the asker.
             self.store.close_request(&reply_id);
             self.wake_chat(&info.asker_chat);
+            self.maybe_push_hosted_roster(now_ts);
             let mut receipt = json!({
                 "id": key.hyphenated().to_string(),
                 "state": "parked",
@@ -1495,17 +1812,21 @@ impl State {
             digest,
             missing_key,
             drift_note,
+            replaced: None,
+            replace_already_closed: false,
             pending_fallback: self.is_v2_connected().then_some(pending_item),
         };
-        self.forward_direct(call_id, deadline, op, Some(meta), reply, now_ts);
+        self.forward_direct(call_id, deadline, op, Some(meta), None, reply, now_ts);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_direct(
         &mut self,
         id: Uuid,
         deadline: Instant,
         operation: Operation,
         mail: Option<LiveMailMeta>,
+        checklist: Option<ChecklistUpdateMeta>,
         reply: Reply<ToolResult>,
         now_ts: i64,
     ) {
@@ -1536,6 +1857,7 @@ impl State {
                         deadline,
                         reply,
                         mail,
+                        checklist,
                     },
                 );
             }
@@ -1550,6 +1872,11 @@ impl State {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
                     let mut receipt = queued_receipt(&pending, meta.missing_key);
                     annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+                    annotate_replace(
+                        &mut receipt,
+                        meta.replaced.as_deref(),
+                        meta.replace_already_closed,
+                    );
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -1572,6 +1899,7 @@ impl State {
             FromMac::Roster { roster } => {
                 let mirrored_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
                 self.store.save_mac_roster(&roster, &mirrored_at);
+                self.check_recipient_liveness(now_ts, true);
             }
             FromMac::Rules { rules } => self.save_rules(&rules),
             FromMac::Result {
@@ -1590,8 +1918,9 @@ impl State {
                         deadline,
                         reply,
                         mail,
+                        checklist,
                     } => {
-                        let answer = self.finalize_direct_result(result, mail, now_ts);
+                        let answer = self.finalize_direct_result(result, mail, checklist, now_ts);
                         self.settle(id, deadline, reply, answer);
                     }
                     InFlight::PendingDrain { item, .. } => {
@@ -1631,8 +1960,9 @@ impl State {
                     },
                     now_ts,
                 );
-                if let Some(chat) = res.wake_chat {
-                    self.wake_chat(&chat);
+                let woke = res.wake_chat;
+                if let Some(ref chat) = woke {
+                    self.wake_chat(chat);
                 }
                 self.send_v2_frame(ToMac::OutboundAck {
                     key,
@@ -1640,6 +1970,9 @@ impl State {
                     error_code: res.error_code,
                     reason: res.reason,
                 });
+                if woke.is_some() {
+                    self.maybe_push_hosted_roster(now_ts);
+                }
             }
             FromMac::SenderRecord {
                 key,
@@ -1649,8 +1982,9 @@ impl State {
                 let res = self
                     .store
                     .accept_sender_record(key, &to_chat, &record, now_ts);
-                if let Some(chat) = res.wake_chat {
-                    self.wake_chat(&chat);
+                let woke = res.wake_chat;
+                if let Some(ref chat) = woke {
+                    self.wake_chat(chat);
                 }
                 self.send_v2_frame(ToMac::OutboundAck {
                     key,
@@ -1658,6 +1992,9 @@ impl State {
                     error_code: res.error_code,
                     reason: res.reason,
                 });
+                if woke.is_some() {
+                    self.maybe_push_hosted_roster(now_ts);
+                }
             }
             FromMac::NoticesAck { notice_ids } => self.store.ack_notices(&notice_ids),
             FromMac::ContinueStopped { message_id, action } => match action {
@@ -1724,6 +2061,8 @@ impl State {
             },
             FromMac::CancelRequest { request_id, .. } => {
                 self.store.close_request(&request_id);
+                self.recipient_absent_secs.remove(&request_id);
+                self.maybe_push_hosted_roster(now_ts);
             }
             FromMac::Snapshot { .. } => self.drop_connection(now_ts),
         }
@@ -1733,13 +2072,24 @@ impl State {
         &mut self,
         result: Outcome,
         mail: Option<LiveMailMeta>,
+        checklist: Option<ChecklistUpdateMeta>,
         now_ts: i64,
     ) -> ToolResult {
         match result {
             Outcome::Ok { mut data } => {
+                if let Some(meta) = checklist
+                    && !meta.full
+                {
+                    return Ok(compact_checklist_receipt(&data, &meta.action, &meta.item));
+                }
                 if let Some(meta) = mail {
                     if self.is_v2_connected() {
                         annotate_receipt(&mut data, &meta.chat, meta.drift_note.as_deref());
+                        annotate_replace(
+                            &mut data,
+                            meta.replaced.as_deref(),
+                            meta.replace_already_closed,
+                        );
                     }
                     let is_refused = data
                         .get("state")
@@ -1773,6 +2123,8 @@ impl State {
                                 .is_some_and(|s| s == "held");
                             if pending.op_kind == "reply" {
                                 self.store.close_request(&pending.target);
+                                self.recipient_absent_secs.remove(&pending.target);
+                                self.maybe_push_hosted_roster(now_ts);
                             } else if pending.request_reply
                                 && !is_held
                                 && let Some(req_id) = data
@@ -1781,17 +2133,28 @@ impl State {
                                     .map(str::to_owned)
                                     .or(pending.request_id)
                             {
-                                self.store.record_request(
-                                    &req_id,
-                                    &pending.chat,
-                                    false,
-                                    &normalize_target(&pending.target),
-                                    true,
-                                    &pending.thread,
-                                    pending.hop,
-                                    &pending.text,
-                                    now_ts,
-                                );
+                                if self.cancelled_in_flight.remove(&req_id) {
+                                    self.push_cancellations();
+                                } else {
+                                    let resolved_target = data
+                                        .get("recipient")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(normalize_target)
+                                        .unwrap_or_else(|| normalize_target(&pending.target));
+                                    self.store.record_request(
+                                        &req_id,
+                                        &pending.chat,
+                                        false,
+                                        &resolved_target,
+                                        true,
+                                        &pending.thread,
+                                        pending.hop,
+                                        &pending.text,
+                                        now_ts,
+                                    );
+                                    self.maybe_push_hosted_roster(now_ts);
+                                }
                             }
                         }
                     }
@@ -1808,6 +2171,11 @@ impl State {
                     let _ = self.store.enqueue_pending(&pending, now_ts);
                     let mut receipt = queued_receipt(&pending, meta.missing_key);
                     annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+                    annotate_replace(
+                        &mut receipt,
+                        meta.replaced.as_deref(),
+                        meta.replace_already_closed,
+                    );
                     self.store.save_delivery(
                         &meta.chat,
                         meta.key,
@@ -1849,6 +2217,7 @@ impl State {
                     );
                     self.wake_chat(&item.chat);
                     self.push_notices_and_cancellations();
+                    self.maybe_push_hosted_roster(now_ts);
                     return;
                 }
                 let is_held = data
@@ -1857,6 +2226,8 @@ impl State {
                     .is_some_and(|s| s == "held");
                 if item.op_kind == "reply" {
                     self.store.close_request(&item.target);
+                    self.recipient_absent_secs.remove(&item.target);
+                    self.maybe_push_hosted_roster(now_ts);
                 } else if item.request_reply
                     && !is_held
                     && let Some(req_id) = data
@@ -1865,17 +2236,28 @@ impl State {
                         .map(str::to_owned)
                         .or(item.request_id)
                 {
-                    self.store.record_request(
-                        &req_id,
-                        &item.chat,
-                        false,
-                        &normalize_target(&item.target),
-                        true,
-                        &item.thread,
-                        item.hop,
-                        &item.text,
-                        now_ts,
-                    );
+                    if self.cancelled_in_flight.remove(&req_id) {
+                        self.push_cancellations();
+                    } else {
+                        let resolved_target = data
+                            .get("recipient")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(normalize_target)
+                            .unwrap_or_else(|| normalize_target(&item.target));
+                        self.store.record_request(
+                            &req_id,
+                            &item.chat,
+                            false,
+                            &resolved_target,
+                            true,
+                            &item.thread,
+                            item.hop,
+                            &item.text,
+                            now_ts,
+                        );
+                        self.maybe_push_hosted_roster(now_ts);
+                    }
                 }
             }
             Outcome::Error {
@@ -2033,15 +2415,22 @@ impl State {
         if let Read::Rules(via) = read {
             return self.read_rules(via);
         }
-        if matches!(read, Read::Roster) {
+        if let Read::Roster { include_stale } = read {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
                 None => (None, Vec::new()),
             };
+            let active_cutoff = now_ts - HOSTED_ACTIVE_WINDOW_SECS;
             let hosted: Vec<Value> = self
                 .store
                 .hosted_roster_detailed(now_ts)
                 .into_iter()
+                .filter(|row| {
+                    include_stale
+                        || row.unread_count > 0
+                        || row.open_requests > 0
+                        || row.last_call_ts >= active_cutoff
+                })
                 .map(|row| {
                     json!({
                         "name": row.entry.name,
@@ -2062,8 +2451,13 @@ impl State {
         }
         let mirror = self.checklists.as_ref().ok_or_else(|| OFFLINE.to_owned())?;
         match read {
-            Read::Summaries => {
-                let mut lists: Vec<_> = mirror.data.iter().map(|list| &list.data).collect();
+            Read::Summaries { include_finished } => {
+                let mut lists: Vec<_> = mirror
+                    .data
+                    .iter()
+                    .map(|list| &list.data)
+                    .filter(|list| include_finished || list.finished_at.is_none())
+                    .collect();
                 lists.sort_by(|a, b| {
                     a.finished_at
                         .is_some()
@@ -2084,15 +2478,127 @@ impl State {
                     .collect();
                 Ok(mirror.answer(summaries))
             }
-            Read::Checklist(id) => {
+            Read::Checklist { id, include_audit } => {
                 let list = find(&mirror.data, id)?;
-                Ok(list.answer(&list.data))
+                if include_audit {
+                    Ok(list.answer(&list.data))
+                } else {
+                    let mut value = serde_json::to_value(&list.data).unwrap_or(Value::Null);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.remove("audit");
+                    }
+                    Ok(list.answer(value))
+                }
             }
             Read::Changes { list, revision } => {
                 let list = find(&mirror.data, list)?;
                 Ok(list.answer(changes(&list.data, revision)?))
             }
-            Read::Roster | Read::Rules(_) | Read::Blob { .. } => unreachable!(),
+            Read::Roster { .. } | Read::Rules(_) | Read::Blob { .. } => unreachable!(),
+        }
+    }
+}
+
+fn hosted_roster_sig(
+    inboxes: &[crate::protocol::HostedInboxEntry],
+) -> Vec<(String, String, i64, i64)> {
+    inboxes
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                entry.via.clone(),
+                entry.unread_count,
+                entry.open_requests,
+            )
+        })
+        .collect()
+}
+
+fn canonical_peer_key(raw: &str) -> String {
+    let bare = normalize_target(raw);
+    let trimmed = if let Some((head, tail)) = bare.rsplit_once(" [")
+        && tail.ends_with(']')
+    {
+        head.trim()
+    } else {
+        bare.as_str()
+    };
+    trimmed.to_ascii_lowercase()
+}
+
+fn live_local_peer_names(peers: &[Value]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for peer in peers {
+        for field in ["address", "name"] {
+            if let Some(val) = peer.get(field).and_then(Value::as_str) {
+                let key = canonical_peer_key(val);
+                if !key.is_empty() {
+                    names.insert(key);
+                }
+            }
+        }
+        if let Some(aliases) = peer.get("aliases").and_then(Value::as_array) {
+            for alias in aliases.iter().filter_map(Value::as_str) {
+                let key = canonical_peer_key(alias);
+                if !key.is_empty() {
+                    names.insert(key);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn compact_checklist_receipt(data: &Value, action: &ChecklistAction, item_arg: &str) -> Value {
+    let items = data.get("items").and_then(Value::as_array);
+    let matched_item = match action {
+        ChecklistAction::Add => items.and_then(|arr| arr.last()),
+        ChecklistAction::Check
+        | ChecklistAction::Uncheck
+        | ChecklistAction::AssignHuman
+        | ChecklistAction::AssignAgents => items.and_then(|arr| {
+            arr.iter().find(|it| {
+                it.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(item_arg))
+            })
+        }),
+    };
+    let mut receipt = serde_json::Map::new();
+    if let Some(id) = data.get("id") {
+        receipt.insert("id".into(), id.clone());
+    }
+    if let Some(rev) = data.get("revision") {
+        receipt.insert("revision".into(), rev.clone());
+    }
+    if let Some(item) = matched_item {
+        if let Some(item_id) = item.get("id") {
+            receipt.insert("itemID".into(), item_id.clone());
+        }
+        if let Some(done) = item.get("done") {
+            receipt.insert("done".into(), done.clone());
+        }
+        if let Some(for_human) = item.get("forHuman") {
+            receipt.insert("forHuman".into(), for_human.clone());
+        }
+    } else if !matches!(action, ChecklistAction::Add) {
+        receipt.insert("itemID".into(), json!(item_arg));
+    }
+    if let Some(finished) = data.get("finishedAt")
+        && !finished.is_null()
+    {
+        receipt.insert("finishedAt".into(), finished.clone());
+    }
+    Value::Object(receipt)
+}
+
+fn annotate_replace(receipt: &mut Value, replaced: Option<&str>, replace_already_closed: bool) {
+    if let Some(obj) = receipt.as_object_mut() {
+        if let Some(req_id) = replaced {
+            obj.insert("replaced".into(), json!(req_id));
+        } else if replace_already_closed {
+            obj.insert("replaceStatus".into(), json!("alreadyClosed"));
         }
     }
 }
@@ -2218,6 +2724,7 @@ fn pending_to_operation(item: &PendingMacItem) -> Operation {
             request_id: item.request_id.clone().filter(|id| {
                 id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             }),
+            replaces: None,
         }
     }
 }
@@ -2288,8 +2795,11 @@ mod tests {
                     digest: Store::digest("slow mac"),
                     missing_key: false,
                     drift_note: None,
+                    replaced: None,
+                    replace_already_closed: false,
                     pending_fallback: Some(pending),
                 }),
+                checklist: None,
             },
         );
         (call, key, answer)
@@ -2380,6 +2890,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             reply,
             Utc::now().timestamp(),
         );
@@ -2425,6 +2936,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             reply,
             now,
         );
@@ -2454,6 +2966,7 @@ mod tests {
                 ask,
                 false,
                 false,
+                None,
                 reply,
                 now,
             );
@@ -2646,6 +3159,7 @@ mod tests {
                             in_reply_to: None,
                             released: None,
                             request_id: None,
+                            replaces: None,
                         },
                     )
                     .await
@@ -2737,6 +3251,7 @@ mod tests {
                             released: None,
                             // A caller's own value is cleared by tools.rs; the relay chooses.
                             request_id: None,
+                            replaces: None,
                         },
                     )
                     .await
@@ -2905,5 +3420,266 @@ mod tests {
             }
             other => panic!("expected CancelRequest after retry, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn recipient_gone_pauses_while_offline_and_respects_aliases_and_human() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let t0 = 1_796_800_000;
+        let (tx, rx) = mpsc::channel(32);
+        let (replaced, _cancel) = oneshot::channel();
+        let link = Connection {
+            id: Uuid::new_v4(),
+            version: VERSION_V2,
+            text_max: BLOB_MAX,
+            output: tx,
+            _replaced: replaced,
+        };
+        state
+            .store
+            .touch_inbox("asker", Platform::GeminiWeb, t0)
+            .unwrap();
+        state.store.record_request(
+            "0123456789abcdef0123456789abcdef",
+            "asker",
+            false,
+            "worker-a",
+            true,
+            "t-1",
+            0,
+            "check worker-a",
+            t0,
+        );
+        state.store.record_request(
+            "fedcba9876543210fedcba9876543210",
+            "asker",
+            false,
+            "neon-old-1234567890",
+            true,
+            "t-2",
+            0,
+            "check renamed",
+            t0,
+        );
+        state.store.record_request(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "asker",
+            false,
+            "human",
+            true,
+            "t-3",
+            0,
+            "check human",
+            t0,
+        );
+        // Connect with worker-a absent, renamed peer present via aliases, human absent.
+        state.store.save_mac_roster(
+            &[json!({
+                "address": "coord1",
+                "name": "neon-old-1234567890",
+                "aliases": ["old-alias"],
+                "harness": "agy",
+                "state": "waiting"
+            })],
+            "2026-12-20T00:00:00Z",
+        );
+        state.connection = Some(link);
+        state.connected_at = Some(t0);
+        state.last_liveness_ts = Some(t0);
+        state.check_recipient_liveness(t0, false);
+
+        // 30s connected absence -> not reaped yet (grace is 60s).
+        state.check_recipient_liveness(t0 + 30, true);
+        assert!(
+            state
+                .store
+                .lookup_request("0123456789abcdef0123456789abcdef")
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .recipient_absent_secs
+                .get("0123456789abcdef0123456789abcdef")
+                .copied(),
+            Some(30)
+        );
+        assert!(
+            !state
+                .recipient_absent_secs
+                .contains_key("fedcba9876543210fedcba9876543210")
+        );
+        assert!(
+            !state
+                .recipient_absent_secs
+                .contains_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Mac disconnects for 10 hours: grace timer MUST stay frozen.
+        state.drop_connection(t0 + 31);
+        state.check_recipient_liveness(t0 + 36_000, true);
+        assert!(
+            state
+                .store
+                .lookup_request("0123456789abcdef0123456789abcdef")
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .recipient_absent_secs
+                .get("0123456789abcdef0123456789abcdef")
+                .copied(),
+            Some(30)
+        );
+
+        // Reconnect 10h later: fresh connect does NOT advance timer or reap during settle window.
+        let t_re = t0 + 36_000;
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let (replaced2, _cancel2) = oneshot::channel();
+        state.connection = Some(Connection {
+            id: Uuid::new_v4(),
+            version: VERSION_V2,
+            text_max: BLOB_MAX,
+            output: tx2,
+            _replaced: replaced2,
+        });
+        state.connected_at = Some(t_re);
+        state.last_liveness_ts = Some(t_re);
+        state.check_recipient_liveness(t_re, false);
+        assert!(
+            state
+                .store
+                .lookup_request("0123456789abcdef0123456789abcdef")
+                .is_some()
+        );
+
+        // +30s connected (total 60s connected absence, past 15s settle) -> reaps worker-a ONLY!
+        state.check_recipient_liveness(t_re + 30, true);
+        assert!(
+            state
+                .store
+                .lookup_request("0123456789abcdef0123456789abcdef")
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .lookup_request("fedcba9876543210fedcba9876543210")
+                .is_some()
+        );
+        assert!(
+            state
+                .store
+                .lookup_request("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .is_some()
+        );
+
+        let msgs = state.store.pop_messages("asker", t_re + 31);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["kind"], "dead_letter");
+        assert_eq!(msgs[0]["dead"], "recipient_gone");
+        assert_eq!(msgs[0]["recipient"], "worker-a");
+        assert_eq!(msgs[0]["request_id"], "0123456789abcdef0123456789abcdef");
+        // No Vitals dead-letter checklist notice for routine recipient_gone.
+        assert!(state.store.pending_notices().is_empty());
+        // CancelRequest pushed to Mac.
+        let mut saw_cancel = false;
+        while let Ok(frame) = rx2.try_recv() {
+            if let ToMac::CancelRequest { request_id, reason } = frame {
+                assert_eq!(request_id, "0123456789abcdef0123456789abcdef");
+                assert_eq!(reason, "recipient_gone");
+                saw_cancel = true;
+            }
+        }
+        assert!(saw_cancel);
+        drop(rx);
+    }
+
+    #[test]
+    fn mail_roster_default_hides_stale_idle_hosted_inboxes_past_two_hours() {
+        let state = State::new(Store::open_memory().unwrap(), false);
+        let t0 = 1_796_800_000;
+        let now = t0 + HOSTED_ACTIVE_WINDOW_SECS + 120;
+        state
+            .store
+            .touch_inbox("stale-idle", Platform::ClaudeAi, t0)
+            .unwrap();
+        state
+            .store
+            .touch_inbox("stale-with-req", Platform::ClaudeAi, t0)
+            .unwrap();
+        state
+            .store
+            .touch_inbox("stale-with-unread", Platform::GeminiWeb, t0)
+            .unwrap();
+        state
+            .store
+            .touch_inbox("fresh-idle", Platform::GeminiWeb, now - 60)
+            .unwrap();
+        state.store.record_request(
+            "11111111111111111111111111111111",
+            "stale-with-req",
+            false,
+            "local-1",
+            true,
+            "t-1",
+            0,
+            "open req",
+            t0,
+        );
+        state
+            .store
+            .insert_message(
+                Uuid::new_v4(),
+                "stale-with-unread",
+                "message",
+                &json!({"text": "unread"}),
+                "t-2",
+                0,
+                t0,
+            )
+            .unwrap();
+
+        let default_roster = state
+            .read(
+                Read::Roster {
+                    include_stale: false,
+                },
+                now,
+            )
+            .unwrap();
+        let default_names: Vec<&str> = default_roster["hosted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            default_names,
+            vec!["fresh-idle", "stale-with-req", "stale-with-unread"]
+        );
+
+        let all_roster = state
+            .read(
+                Read::Roster {
+                    include_stale: true,
+                },
+                now,
+            )
+            .unwrap();
+        let all_names: Vec<&str> = all_roster["hosted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            all_names,
+            vec![
+                "fresh-idle",
+                "stale-idle",
+                "stale-with-req",
+                "stale-with-unread"
+            ]
+        );
     }
 }
