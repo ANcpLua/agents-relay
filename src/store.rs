@@ -2001,8 +2001,8 @@ fn save_blob_in(conn: &Connection, sha256: &str, text: &str, now: i64) -> rusqli
     Ok(())
 }
 
-/// Delete an inbox with its messages, read or not.
-/// Adds a text column (empty by default) to a table created before the column existed.
+/// Adds a column, declared as `decl` (its type and default), to a table created before the
+/// column existed.
 fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
     let present: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
@@ -2015,6 +2015,7 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusql
     Ok(())
 }
 
+/// Delete an inbox with its messages, read or not.
 fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM messages WHERE to_chat = ?1", params![name])?;
     tx.execute("DELETE FROM inboxes WHERE name = ?1", params![name])?;
