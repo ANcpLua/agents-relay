@@ -233,7 +233,9 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay sign-ins`.
    Checked on 2026-12-08 against build `7846cfc`: one `sign-in` line per client (`apps`,
    `platform`, first and last token) and one `inbox cloud-<chat>` line for each hosted inbox a
-   signed-in client used since that build, naming the client. A `@cloud-<chat>` sender leads from its inbox line to its
+   signed-in client used since that build, naming the client. Since 2026-12-21 each `sign-in`
+   line ends with `protocol=<revision> since=<time>`, the `MCP-Protocol-Version` that client
+   last sent on `/mcp` and since when (`protocol=none` until it sends one). A `@cloud-<chat>` sender leads from its inbox line to its
    client and from there to the app. The same app ID is on the passphrase page and in the
    `oauth authorize …` and `oauth token issued …` lines of `railway logs`.
    - To end **every** connector sign-in, rotate `SIGNING_KEY`:

@@ -1609,6 +1609,24 @@ async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
     );
     assert_eq!(queued_claude["state"], "queuedForMac");
 
+    // The claude.ai client moves to 2026-07-28; the Gemini client stays on 2025-11-25.
+    let (status, _, moved) = relay
+        .mcp_2026(
+            claude_access,
+            "tools/call",
+            Some("mail_read"),
+            json!({
+                "name": "mail_read",
+                "arguments": {"chat": "fable-audit"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+
     let bin = env!("CARGO_BIN_EXE_agents-relay");
 
     let sign_ins_out = std::process::Command::new(bin)
@@ -1628,6 +1646,23 @@ async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
     );
     assert!(
         report.contains("apps=claude.ai platform=claude.ai"),
+        "{report}"
+    );
+    let protocol_of = |apps: &str| {
+        report
+            .lines()
+            .find(|line| line.starts_with("sign-in ") && line.contains(&format!("apps={apps} ")))
+            .and_then(|line| line.split_once(" protocol="))
+            .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+    };
+    assert_eq!(
+        protocol_of(GEMINI_APP).as_deref(),
+        Some("2025-11-25"),
+        "{report}"
+    );
+    assert_eq!(
+        protocol_of("claude.ai").as_deref(),
+        Some("2026-07-28"),
         "{report}"
     );
     assert!(

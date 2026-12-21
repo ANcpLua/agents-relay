@@ -108,7 +108,7 @@ pub fn app_with_options(
     };
     Ok(Router::new()
         .route_service("/mcp", transport)
-        .route_layer(middleware::from_fn_with_state(auth, authorize_mcp))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize_mcp))
         .route("/health", get(health))
         .route("/icon.png", get(icon_png))
         .route("/icon.svg", get(icon_svg))
@@ -236,7 +236,11 @@ async fn favicon_ico() -> Response {
         .into_response()
 }
 
-async fn authorize_mcp(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
+async fn authorize_mcp(
+    State(OAuth { auth, broker }): State<OAuth>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let Some(verified) = auth.verify_access(request.headers()) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -244,12 +248,33 @@ async fn authorize_mcp(State(auth): State<Auth>, mut request: Request, next: Nex
         )
             .into_response();
     };
+    // Which MCP revision each client speaks (`agents-relay sign-ins`), noted before rmcp
+    // answers, so a version it refuses shows too. A request without the header (initialize
+    // before 2026-07-28) notes nothing.
+    if let (Some(client), Some(version)) = (verified.client.id, protocol_version(request.headers()))
+    {
+        broker.note_protocol(client, version);
+    }
     request.extensions_mut().insert(verified);
     let mut response = next.run(request).await;
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
+}
+
+/// The `MCP-Protocol-Version` header when it has the form of an MCP revision (`YYYY-MM-DD`).
+fn protocol_version(headers: &HeaderMap) -> Option<&str> {
+    let version = headers.get("mcp-protocol-version")?.to_str().ok()?;
+    let digits = |range: std::ops::Range<usize>| version[range].bytes().all(|b| b.is_ascii_digit());
+    (version.len() == 10
+        && version.is_ascii()
+        && &version[4..5] == "-"
+        && &version[7..8] == "-"
+        && digits(0..4)
+        && digits(5..7)
+        && digits(8..10))
+    .then_some(version)
 }
 
 #[derive(Clone)]
@@ -390,6 +415,28 @@ async fn send(socket: &mut WebSocket, frame: Message) -> bool {
 mod tests {
     use super::*;
     use store::PendingMacItem;
+
+    #[test]
+    fn protocol_version_takes_only_a_dated_revision() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("MCP-Protocol-Version", value.parse().unwrap());
+            protocol_version(&headers).map(str::to_owned)
+        };
+        assert_eq!(with("2026-07-28").as_deref(), Some("2026-07-28"));
+        assert_eq!(with("2025-11-25").as_deref(), Some("2025-11-25"));
+        for refused in [
+            "",
+            "2026-7-28",
+            "2026-07-28 ",
+            "2026/07/28",
+            "latest",
+            "2026-07-280",
+        ] {
+            assert_eq!(with(refused), None, "{refused:?}");
+        }
+        assert_eq!(protocol_version(&HeaderMap::new()), None);
+    }
 
     #[test]
     fn sanitize_build_accepts_short_plain_names_only() {

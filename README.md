@@ -167,7 +167,10 @@ registered is still accepted. Removing an address from `CALLBACKS` or an app ID 
 relay drops its stored sign-in records (`sign_ins`) and any mail it queued for the Mac
 (`pending_for_mac`) before accepting a link, without rotating the signing key or signing out the
 other platform. The relay records each token issue in `sign_ins` and tags inboxes and queued mail
-with the client UUID so `agents-relay sign-ins` traces hosted activity to an app. That the relay
+with the client UUID so `agents-relay sign-ins` traces hosted activity to an app. Since
+2026-12-21 it also keeps the `MCP-Protocol-Version` a client last sent on `/mcp` and since when,
+so the same report shows which MCP revision (for example `2025-11-25` or the stateless
+`2026-07-28`) claude.ai, Cowork, Claude Code or Gemini web actually speak. That the relay
 can't see the model in Gemini web either is a known gap; its allow-listed app ID stays as Neon's
 only way there to the Mac.
 
