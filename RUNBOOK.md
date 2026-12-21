@@ -255,7 +255,8 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
 3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
    variable from stdin and its file in the key registry, then restart Vitals for the link
    token. Alexander reads a new passphrase with Copy relay passphrase.
-4. Wake Alexander with a push notification, then report to your report target.
+4. Wake Alexander with a push notification, then report to your report target, or in the chat
+   Alexander reads when you are that chat.
 
 ## What waits for Alexander
 

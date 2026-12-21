@@ -35,7 +35,7 @@ Baseline commits verified on 2026-12-04:
 | `MAX_TEXT` | `16_000` UTF-8 bytes | Non-empty after trim, no NUL (`\0`). Same across relay, Vitals and `mail.py`. Since 2026-12-11 the limit of a mail body and of a checklist item; a longer mail text is a blob (`BLOB_MAX`). |
 | `BLOB_MAX` | `262_144` UTF-8 bytes (added 2026-12-11) | The longest mail text that crosses the relay. Over `MAX_TEXT` it is stored once under its SHA-256 (relay table `blobs`, agent-mail table `blobs`) and the mail carries the short body of `mail.py`'s `spill()`; hosted chats read the text with `mail_blob`. Announced as `snapshot.blob_max` (Vitals) and `hosted_roster.blob_max` (relay); a peer that leaves it out keeps `MAX_TEXT` (README, "Long messages"). |
 | `MAX_TO` | `256` UTF-8 bytes | Non-empty after trim, no NUL (`\0`). |
-| `MAX_FRAME_BYTES` | `32 * 1024 * 1024` (32 MiB) | Declare in `schema/link-v2.json` and enforce in both `protocol.rs` and `HostedAgentsProtocol.swift`. |
+| `MAX_FRAME_BYTES` | `32 * 1024 * 1024` (32 MiB) | Declare in `schema/link-v2.json` and enforce in both `src/lib.rs` and `HostedAgentsProtocol.swift`. |
 | `MAX_WAIT_SECONDS` | `25` (default `25`, min `1`) | Hosted `mail_wait` long-poll bound. |
 | `CHAT_PATTERN` | `^[a-z0-9][a-z0-9-]{0,31}$` | Lowercase hosted/app inbox name without `cloud-` or `app-` prefix. |
 | `MSG_ID_FORMAT` | Canonical lowercase hyphenated UUID (`36` chars) | Relay keys and cross-link `key` values always use canonical UUIDv4 (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Existing 32-hex `mail.tag` request IDs remain accepted on `reply_id` (`^[a-f0-9]{32}$` or canonical UUID) during cutover. |
@@ -43,6 +43,7 @@ Baseline commits verified on 2026-12-04:
 | `REQUEST_TTL` | `86_400` s (24 h) | Counted from inbox arrival, or from release time for `held` mail. |
 | `THREAD_IDLE_TTL` | `600` s (10 min) | Current-thread expiry for `agy`, `app:*` and `cloud:*`. Claude Code clears on Alexander's prompt instead. |
 | `HOP_LIMIT` | `12` (`6` until 2026-12-15) | Hops `0..=11` deliver; hop `12` stops as `stopped` with exact error `"hop limit: Alexander was told"`. Below, "hop 6" means this limit. |
+| `HOSTED_RECENCY_STEP_SECS` | `900` s (15 min, added 2026-12-21) | A call that moves a hosted inbox's `last_call_at` into a new step pushes `hosted_roster`, so the Mac's copy is at most one step behind (`src/protocol.rs`). |
 | `RETRY_INTERVAL` | `60` s | Relay pending-queue retry and expiry sweep interval while link is up; also triggered immediately on every new link connect, oldest first. |
 
 ### 1.1 Receipt states (`state` enum)
@@ -166,7 +167,7 @@ Rules:
 - Chat-name drift guards (since 2026-12-07, after one Gemini Web chat drifted between `neon-debugtrace-9r4m` and `neon-skillcheck-8r3q`):
   - `mail_wait` on an unknown `chat` name fails immediately (without creating a phantom inbox or sleeping) when another inbox on the same known `via` platform was active within `THREAD_IDLE_TTL` or holds unread mail / open requests, naming those inbox(es).
   - Retrying the same `key`, target and message text under a different `chat` name on the same known `via` platform fails with `"delivery key already used by chat '<original>'; reuse the same chat name on retries instead of inventing a new one"` without creating a phantom inbox (cross-platform callers get generic `KEY_CONFLICT_ERROR`).
-  - `mail_roster`'s `hosted` entries include `unreadCount` and `openRequests` alongside `name`, `address`, `via` and `lastCallAt` (the WebSocket `hosted_roster` frame to Vitals stays unchanged).
+  - `mail_roster`'s `hosted` entries include `unreadCount` and `openRequests` alongside `name`, `address`, `via` and `lastCallAt`; since `4386078` (2026-12-20) the WebSocket `hosted_roster` frame to Vitals carries them too, as `unread_count` and `open_requests`.
 - A call with `via: unknown` on an unbound `X` does **not** bind `X`.
 - Post-step-5 test note: A7 and A8 use `claude.ai` vs `gemini-web`; the unit test `a18_antigravity_callback_and_its_tokens_are_refused` covers pre-issued agy tokens, which are refused.
 
@@ -241,9 +242,12 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
          "name": "opus-web-7k2p",
          "address": "cloud-opus-web-7k2p",
          "via": "claude.ai",
-         "last_call_at": "2026-12-04T17:15:00Z"
+         "last_call_at": "2026-12-04T17:15:00Z",
+         "unread_count": 0,
+         "open_requests": 0
        }
-     ]
+     ],
+     "blob_max": 262144
    }
    ```
 4. **`outbound_ack`** (relay answer to Mac's `outbound_deliver`):
@@ -427,7 +431,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
     "mirroredAt": "2026-12-04T17:10:00Z",
     "peers": [ ... ],
     "hosted": [
-      { "name": "opus-web-7k2p", "address": "cloud-opus-web-7k2p", "via": "claude.ai", "lastCallAt": "2026-12-04T17:15:00Z" }
+      { "name": "opus-web-7k2p", "address": "cloud-opus-web-7k2p", "via": "claude.ai", "lastCallAt": "2026-12-04T17:15:00Z", "unreadCount": 0, "openRequests": 0 }
     ]
   }
   ```
