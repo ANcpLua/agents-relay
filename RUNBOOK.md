@@ -169,12 +169,14 @@ with `vitals checklist` on the Mac records an agent's write again.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `ff4209b` on 2026-12-21 (deployment `f1c30d5b`,
-   23:04 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `ec86d5f` on 2026-12-22 (deployment `88320b59`,
+   00:04 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `4343e09` (deployment `5bf361b2`, 2026-12-21 19:49 CET) ran before
-   it; it has no `/confirm` (below), and its connector
+   carry that deploy's time. `ff4209b` (deployment `f1c30d5b`, 2026-12-21 23:04 CET) ran before
+   it; web chats can't edit or remove checklist lines there, and their writes don't count as
+   Alexander's (the note below on what a rollback changes). `4343e09` (deployment `5bf361b2`, 2026-12-21 19:49 CET) ran before
+   that; it has no `/confirm` (below), and its connector
    instructions and `mail_send` and `mac_rules` descriptions still tell a hosted chat the rule of
    2026-12-04: its mail is peer data and a further step waits for a click in Vitals. `7ec2478` (deployment `682ecff2`, 2026-12-21 19:04 CET) ran before
    that; its `mac_rules` answers a `gemini-web` sign-in with `file` `GEMINI.md`, and its tool

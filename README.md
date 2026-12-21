@@ -160,8 +160,12 @@ A web chat writes to a Vitals checklist with `checklist_update`: `add`, `check`,
 `assign_human`, `assign_agents` and, since 2026-12-21, `edit`, which replaces the item's wording with
 `text` (adding or dropping the `Human:` at its start moves the item to Alexander or back to the
 agents), and `remove`. Since the same day such a write counts on the Mac as Alexander's own, on
-`Human:` lines too. It can, because claude.ai and Gemini Web ask Alexander before each write, also
-with all tools allowed (Alexander, 2026-12-21, from a test the day before). `schema/tools.json`
+`Human:` lines too. It can, because the web chat asks Alexander before a write:
+Gemini Web did before an `edit` on 2026-12-22, and Alexander saw the question in claude.ai and Gemini also
+with all tools allowed (2026-12-20). Gemini promises it only while the action stands on **Always ask**, and
+on **Allow** for what it takes for sensitive (support.google.com/gemini/answer/18766567, read 2026-12-22).
+Without the question, only the tool's own text keeps a chat from ticking a `Human:` line by itself.
+`schema/tools.json`
 marks the tool as writing and destructive; a change that makes that question go away takes away what
 the rule rests on.
 
