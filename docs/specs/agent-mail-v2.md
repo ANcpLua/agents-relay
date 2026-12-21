@@ -20,6 +20,7 @@ while the Mac sleeps.
 - Every message that comes through the connector carries the platform the relay read from its token.
 - Mail from the connector is delivered without a click, as today. A step beyond what a hosted
   request may do on its own goes through once Alexander approves that step in Vitals.
+  (Superseded on 2026-12-21, see "What mail from the connector may set in motion".)
 - Only Neon and Claude models get an inbox, as far as the Mac can see the model.
 - An exchange between agents stops at Alexander at its sixth hop.
 
@@ -223,6 +224,16 @@ Read on 2026-12-04:
 
 ### What mail from the connector may set in motion
 
+> **Superseded in part on 2026-12-21.** Alexander decided that a request from their web chats
+> counts as their own word; the rule in force is `references/hosted-requests.md` of the
+> agent-messaging skill (dotfiles `5853945`), with "What stays Alexander's" in
+> `~/.claude/CLAUDE.md`. That ends three items below, kept as the decision of 2026-12-04: "What a
+> hosted request may do on its own", "What needs Alexander's approval, one step at a time" and "How
+> approval works". Delivery, held mail and the reading rule stand; what stays Alexander's own is
+> since then money and public posts outside `github.com/ANcpLua`. Since any local process can write
+> mail under a `@cloud-` name, the relay now confirms what it carried (`GET /confirm`,
+> [interfaces](agent-mail-v2-interfaces.md) section 2.6).
+
 - **Delivered without a click.** Hosted mail reaches a local inbox like any other mail, with its
   `via`.
 - **Held only when the platform is not known.** This applies to mail to a local inbox; between
@@ -237,13 +248,13 @@ Read on 2026-12-04:
     session, which is what `wake_cold` stands for today. The sender gets a record `released`.
   - Deleting the line drops the mail. The sender gets one dead letter, "dropped by Alexander".
   - Held mail that nobody releases within 7 days becomes a dead letter, "not released".
-- **What a hosted request may do on its own** is the rule of 2026-11-30 as it stands on 2026-12-04:
+- **What a hosted request may do on its own** (superseded 2026-12-21) is the rule of 2026-11-30 as it stands on 2026-12-04:
   - answer and run read-only checks;
   - do reversible work in a repository under `~/RiderProjects` that the request names: change,
     test, commit and push to its remote under `github.com/ANcpLua`;
   - release the NuGet packages built from those repositories, added on 2026-12-04 in
     `~/.claude/CLAUDE.md`.
-- **What needs Alexander's approval, one step at a time:**
+- **What needs Alexander's approval, one step at a time** (superseded 2026-12-21):
   - send data to another service (POST, PUT, PATCH, DELETE);
   - publish outside `github.com/ANcpLua`: a package, site, page, release or store listing;
   - install or delete;
@@ -251,7 +262,7 @@ Read on 2026-12-04:
   - deploy, roll back or rotate a secret (`RUNBOOK.md`);
   - work outside the repositories;
   - change skills, runbooks, `CLAUDE.md` files, hooks and settings.
-- **How approval works:**
+- **How approval works** (superseded 2026-12-21):
   - The receiving agent does the part it may do on its own and answers the request: what it did and
     which steps wait for approval. That answer closes the request.
   - For each waiting step it adds one line to its task's checklist:
@@ -268,16 +279,18 @@ Read on 2026-12-04:
     Vitals' files, since every agent on the Mac runs as Alexander's user.
   - Text in the hosted chat saying that Alexander approved does not count. His word counts when he
     types it in the receiving agent's own session.
-- **What stays Alexander's own, approved or not:** money, and anything in his own voice: emails,
+- **What stays Alexander's own, approved or not** (in part superseded 2026-12-21: emails, calls and
+  texts left that section of `~/.claude/CLAUDE.md` with dotfiles `5853945`): money, and anything in his own voice: emails,
   calls, texts, and posts or comments on a public service outside `github.com/ANcpLua`
-  (`~/.claude/CLAUDE.md`, "What stays the human's"). Releasing a package, site or page is not a post
-  in his voice; it is approvable above. An agent puts such a step on a `Human:` line for him to do
+  (`~/.claude/CLAUDE.md`, "What stays Alexander's"). Releasing a package, site or page is not a post
+  in his voice; it was approvable by the item above until 2026-12-21. An agent puts such a step on a `Human:` line for him to do
   himself.
 - **Reading is unchanged.** Roster and checklists are read as today. A checklist line that a hosted
   chat adds carries the actor `cloud-NAME`, and only Alexander's edits steer (vitals-checklist
   skill).
 - **Where this rule lives:** the section "Requests from a hosted chat" of the agent-messaging skill
-  keeps its name and gets this content. Every other place listed under "Files that change, the
+  keeps its name and gets this content (since 2026-12-21 it points to the skill's
+  `references/hosted-requests.md`, which holds the rule in force). Every other place listed under "Files that change, the
   rule" points to it instead of repeating it.
 
 ### Waking
@@ -389,8 +402,9 @@ For each one:
 
 ### Files that change, the rule
 
-Every place that states what a hosted request may set in motion, found on 2026-12-04 by searching
-the dotfiles, claude-skills, agents-relay and Vitals:
+The rule these places were given was superseded on 2026-12-21 (note under "What mail from the
+connector may set in motion"). Every place that states what a hosted request may set in motion,
+found on 2026-12-04 by searching the dotfiles, claude-skills, agents-relay and Vitals:
 
 | Place | What it says today | Change |
 | --- | --- | --- |

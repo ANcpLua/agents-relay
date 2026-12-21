@@ -26,7 +26,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [] => {}
         ["drop-pending", via] => {
             let dropped = agents_relay::drop_pending_mail(&db_path, via)?;
-            println!("dropped {dropped} item(s) that {via} queued for the Mac");
+            println!(
+                "dropped {dropped} item(s) that {via} queued for the Mac, and the rows that confirm its earlier mail"
+            );
             return Ok(());
         }
         ["drop-rules"] => {

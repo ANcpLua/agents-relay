@@ -23,7 +23,8 @@ use crate::{
         preview_line, spill, thousands,
     },
     store::{
-        ActivePlatformInbox, CancelOutcome, IdempotencyLookup, OutboundInput, PendingMacItem, Store,
+        ActivePlatformInbox, CancelOutcome, Carried, IdempotencyLookup, OutboundInput,
+        PendingMacItem, Store,
     },
 };
 
@@ -1163,6 +1164,91 @@ impl State {
         }
     }
 
+    /// Records a hosted message for `GET /confirm` before it can reach the Mac. A caller that gets
+    /// an error does not pass the message on.
+    #[allow(clippy::too_many_arguments)]
+    fn carry(
+        &self,
+        client: &ClientTag,
+        chat: &str,
+        id: Uuid,
+        text: &str,
+        via: &str,
+        op: &'static str,
+        target: &str,
+        asker: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(), String> {
+        self.store.record_carried(
+            &Carried {
+                chat: chat.to_owned(),
+                id,
+                sha256: Store::digest(text),
+                via: via.to_owned(),
+                client: client.label(),
+                apps: client.apps.clone(),
+                op,
+                target: target.to_owned(),
+                asker: asker.map(str::to_owned),
+            },
+            now_ts,
+        )
+    }
+
+    /// Keeps a message at the hop limit until Alexander continues or dismisses it. One for a local
+    /// inbox is carried now, under the id it goes out with when continued. A `reply` goes out as
+    /// plain mail then, but the chat addressed the request, so its row names the reply ID.
+    #[allow(clippy::too_many_arguments)]
+    fn stop_at_hop_limit(
+        &self,
+        client: &ClientTag,
+        key: Uuid,
+        chat: &str,
+        via: &str,
+        op_kind: &str,
+        target: &str,
+        text: &str,
+        in_reply_to: Option<&str>,
+        now_ts: i64,
+    ) {
+        let release_id = Uuid::new_v4();
+        let stopped = self.store.record_stopped(
+            key,
+            release_id,
+            chat,
+            via,
+            op_kind,
+            target,
+            text,
+            key,
+            None,
+            in_reply_to,
+            now_ts,
+        );
+        if !stopped || hosted_target_chat(target).is_some() {
+            return;
+        }
+        let (op, addressed) = match in_reply_to {
+            Some(reply_id) => ("mail_reply", reply_id),
+            None => ("mail_send", target),
+        };
+        let asker = in_reply_to.and_then(|reply_id| self.store.local_asker(chat, reply_id));
+        if let Err(err) = self.carry(
+            client,
+            chat,
+            release_id,
+            text,
+            via,
+            op,
+            addressed,
+            asker.as_deref(),
+            now_ts,
+        ) {
+            // The message stays stopped and can be continued; the Mac shows it as unconfirmed.
+            eprintln!("agents-relay stopped message not recorded as carried: {err}");
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_mail_cancel(
         &mut self,
@@ -1342,15 +1428,14 @@ impl State {
 
         let (thread, hop) = self.store.next_send_thread(&chat, now_ts);
         if Store::check_hop_limit(hop) {
-            self.store.record_stopped(
+            self.stop_at_hop_limit(
+                client,
                 key,
                 &chat,
                 via.as_str(),
                 "send",
                 &target,
                 &text,
-                key,
-                None,
                 None,
                 now_ts,
             );
@@ -1480,6 +1565,20 @@ impl State {
                 let _ = reply.send(Err(err));
                 return;
             }
+            if let Err(err) = self.carry(
+                client,
+                &chat,
+                key,
+                &text,
+                via.as_str(),
+                "mail_send",
+                "all",
+                None,
+                now_ts,
+            ) {
+                let _ = reply.send(Err(err));
+                return;
+            }
             let op = Operation::MailSend {
                 chat: chat.clone(),
                 to,
@@ -1519,6 +1618,20 @@ impl State {
             return;
         }
         if let Err(err) = self.keep_long_text(&text, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        if let Err(err) = self.carry(
+            client,
+            &chat,
+            key,
+            &text,
+            via.as_str(),
+            "mail_send",
+            &to,
+            None,
+            now_ts,
+        ) {
             let _ = reply.send(Err(err));
             return;
         }
@@ -1670,15 +1783,14 @@ impl State {
             } else {
                 format!("cloud-{}", info.asker_chat)
             };
-            self.store.record_stopped(
+            self.stop_at_hop_limit(
+                client,
                 key,
                 &chat,
                 via.as_str(),
                 "reply",
                 &target_label,
                 &text,
-                key,
-                None,
                 Some(&reply_id),
                 now_ts,
             );
@@ -1779,6 +1891,20 @@ impl State {
             return;
         }
         if let Err(err) = self.keep_long_text(&text, now_ts) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        if let Err(err) = self.carry(
+            client,
+            &chat,
+            key,
+            &text,
+            via.as_str(),
+            "mail_reply",
+            &reply_id,
+            self.store.local_asker(&chat, &reply_id).as_deref(),
+            now_ts,
+        ) {
             let _ = reply.send(Err(err));
             return;
         }
@@ -2020,7 +2146,7 @@ impl State {
             FromMac::ContinueStopped { message_id, action } => match action {
                 StoppedAction::Dismiss => self.store.dismiss_stopped(message_id),
                 StoppedAction::Continue => {
-                    if let Some(item) = self.store.take_stopped(message_id) {
+                    if let Some(item) = self.store.take_stopped(message_id, now_ts) {
                         if let Some(dest_chat) = hosted_target_chat(&item.target) {
                             if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
                                 self.push_hosted_roster(now_ts);
@@ -2435,6 +2561,12 @@ impl State {
         if let Read::Rules(via) = read {
             return self.read_rules(via);
         }
+        if let Read::Confirm { chat, id, sha256 } = &read {
+            return self
+                .store
+                .confirm_carried(chat, *id, sha256, now_ts)
+                .map(Option::unwrap_or_default);
+        }
         if let Read::Roster { include_stale } = read {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
@@ -2514,7 +2646,9 @@ impl State {
                 let list = find(&mirror.data, list)?;
                 Ok(list.answer(changes(&list.data, revision)?))
             }
-            Read::Roster { .. } | Read::Rules(_) | Read::Blob { .. } => unreachable!(),
+            Read::Roster { .. } | Read::Rules(_) | Read::Blob { .. } | Read::Confirm { .. } => {
+                unreachable!()
+            }
         }
     }
 }

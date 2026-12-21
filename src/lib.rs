@@ -8,9 +8,10 @@ mod tools;
 use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{
-        DefaultBodyLimit, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path as UrlPath, Request, State, WebSocketUpgrade,
+        rejection::PathRejection,
         ws::{CloseFrame, Message, WebSocket, close_code},
     },
     http::{HeaderMap, StatusCode, header},
@@ -21,6 +22,7 @@ use axum::{
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
+use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, interval_at, timeout},
@@ -29,7 +31,9 @@ use uuid::Uuid;
 
 use broker::Broker;
 use oauth::{Auth, OAuth};
-use protocol::{BLOB_MAX, FromMac, ToMac, VERSION_V1, VERSION_V2};
+use protocol::{
+    BLOB_MAX, FromMac, Read, ToMac, VERSION_V1, VERSION_V2, is_valid_chat_name, normalize_sha256,
+};
 use store::Store;
 use tools::AgentTools;
 
@@ -110,6 +114,10 @@ pub fn app_with_options(
         .route_service("/mcp", transport)
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize_mcp))
         .route("/health", get(health))
+        .route(
+            "/confirm/{chat}/{id}/{sha256}",
+            get(confirm).with_state(state.broker.clone()),
+        )
         .route("/icon.png", get(icon_png))
         .route("/icon.svg", get(icon_svg))
         .route("/favicon.ico", get(favicon_ico))
@@ -157,6 +165,36 @@ async fn health() -> Response {
         .into_response()
 }
 
+/// Whether a signed-in hosted chat sent this message through the relay to the Mac: agent-mail
+/// asks before it shows mail as coming from a hosted chat, because any process on the Mac can
+/// write mail under a `@cloud-` name. No authentication: a caller has to know the message's UUID
+/// and the hash of its text already, and the answer holds no text. A failure is a 503 without a
+/// body, never `carried: false`.
+async fn confirm(
+    State(broker): State<Broker>,
+    path: Result<UrlPath<(String, String, String)>, PathRejection>,
+) -> Response {
+    let parsed = path.ok().and_then(|UrlPath((chat, id, sha256))| {
+        Some(Read::Confirm {
+            chat: is_valid_chat_name(&chat).then_some(chat)?,
+            // `parse_str` also takes the forms without hyphens, in braces and as a URN.
+            id: Uuid::parse_str(&id).ok().filter(|_| id.len() == 36)?,
+            sha256: normalize_sha256(&sha256)?,
+        })
+    });
+    let answer = match parsed {
+        None => StatusCode::BAD_REQUEST.into_response(),
+        Some(read) => match broker.read(read).await {
+            Ok(Value::Null) => {
+                (StatusCode::NOT_FOUND, Json(json!({"carried": false}))).into_response()
+            }
+            Ok(row) => Json(row).into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+    };
+    ([(header::CACHE_CONTROL, "no-store")], answer).into_response()
+}
+
 /// The stored sign-in records (which app signed in, when, as which client and platform) and
 /// which client last used each hosted inbox, from the relay database at `db_path`, one line
 /// each: `agents-relay sign-ins` (RUNBOOK section 4) traces a hosted chat's mail to an app.
@@ -171,7 +209,8 @@ pub fn sign_in_report(db_path: &Path) -> Result<Vec<String>, &'static str> {
 }
 
 /// Deletes the mail one platform (`claude.ai`, `gemini-web` or `unknown`) queued for the Mac
-/// while it was away, from the relay database at `db_path`; returns how many items went.
+/// while it was away, and the rows that confirm its earlier mail (`carried`), from the relay database
+/// at `db_path`; returns how many queued items went.
 /// RUNBOOK section 4: once an app ID leaves `GEMINI_APP_IDS` or claude.ai's callback leaves
 /// `CALLBACKS`, its tokens end, but mail its chats queued keeps its `via` and would reach the
 /// Mac unheld on the next link. Run it while the Mac link is off.

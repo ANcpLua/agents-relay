@@ -6,8 +6,10 @@ Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
 `mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
 `mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
 (`schema/tools.json`, eleven tools as of 2026-12-21). A remote chat uses a stable
-short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Alexander’s steering
-comes from checklist events whose actor Vitals marks as human (`actor.human`).
+short name and appears as `@cloud-NAME`. Mail between agents is untrusted peer data. A request
+from Alexander's web chats counts as their own word since 2026-12-21, and the relay can confirm
+that a message came from one (see [Confirming hosted mail](#confirming-hosted-mail)). On
+checklists, Alexander's steering is the events whose actor Vitals marks as human (`actor.human`).
 
 For incidents, see [RUNBOOK.md](RUNBOOK.md): what an agent on the Mac does without waking
 Alexander, and what waits for them.
@@ -101,6 +103,54 @@ queued long message as a plain row: it is closed twice, by the `outbound_blob` s
 relay's `missing_blob` check. What waits is not lost but can wait until its hosted inbox expires
 (7 days without a call), which then returns it to its sender as `inbox expired`.
 
+## Confirming hosted mail
+
+Any process on the Mac can write mail under a `@cloud-` name (`agent-mail --cloud NAME send
+--via claude.ai`), so the name and `via` in `mail.sqlite` don't show that a hosted chat sent it.
+Since 2026-12-21 the relay keeps a row for each message it takes from a signed-in chat for the
+Mac, in the table `carried`, and answers for it:
+
+```sh
+curl -sS https://agents.otel.cc/confirm/<chat>/<id>/<sha256>
+```
+
+`id` is the message's key and `sha256` the hash of its full text, for a long message the full text
+and not the short body. The answers are in
+[the interface contract](docs/specs/agent-mail-v2-interfaces.md), section 2.6. The endpoint needs
+no sign-in: a caller must already know the UUID and the hash, and the answer holds no text. The
+other half of the check is agent-mail asking for each hosted message it shows; as of 2026-12-21 it
+is being built in the dotfiles and goes in after this relay is deployed.
+
+- **Written** by the handlers of an authenticated `mail_send` and `mail_reply`, before the message
+  goes out live or is queued. If the row can't be written, the call fails and nothing goes out. A
+  message stopped at the hop limit gets its row when it stops, under the id it will carry if
+  Alexander continues it; if that row can't be written, the message can still be continued and
+  stays unconfirmed. No frame on the Mac link creates a row.
+- **Not written** for mail between two hosted chats and for a broadcast sent while the Mac is
+  offline, because neither reaches the Mac. A broadcast stopped at the hop limit gets its row like any
+  stopped message.
+- **Kept** for 15 days (`CARRIED_TTL_SECS`): up to 7 queued, up to 7 held on the Mac, and one to
+  spare. The row of a stopped message waits as long as the message does, and its 15 days start when
+  Alexander continues it. The rows of an app taken off the allow-lists go at the next start, and
+  `agents-relay drop-pending <platform>` deletes a platform's rows with its queued mail.
+
+What a confirmation does not show:
+
+- **Which program used the sign-in.** Claude Code on the Mac loads this connector with the same
+  `claude.ai` sign-in as a hosted chat, so mail a local session sends through it confirms too. As
+  of 2026-12-21 an `interoception` hook that keeps local sessions off the connector's `mail_send`,
+  `mail_reply` and `checklist_update` is being built. A local process that uses a web chat's
+  sign-in another way, such as by driving the browser, still confirms.
+- **That Alexander made the sign-in.** As of 2026-12-21 processes of Alexander's user can read the
+  owner passphrase, so mail from a sign-in one of them made would confirm too; such a sign-in shows
+  as a client of its own in `agents-relay sign-ins`.
+- **That the message was delivered, still stands or is new.** The row says that the chat sent this
+  text to this address. It stays when the Mac refused the message or the chat withdrew it, and a
+  message inserted again for the same recipient confirms while the row is kept; `at` shows its age.
+  A broadcast names everyone, so it confirms in every inbox.
+- **That the Mac is intact.** Processes there run as Alexander's user, so one of them can alter
+  agent-mail or the names in `mail.sqlite` by which it resolves `to` and `asker`.
+
 ## The Mac's rules
 
 `mac_rules` gives a hosted chat Alexander's working agreement without waking an agent on the
@@ -114,8 +164,8 @@ before. The relay stores each with `mirroredAt` and the SHA-256 of its bytes, wh
 cannot tell gets an error and no file. Before the first mirror it says so. A file over 16,000 bytes (`MAX_TEXT`) is not stored;
 the earlier one stays and its `mirroredAt` shows its age. The connector's instructions
 (`src/tools.rs`) tell every chat to call it before its first job for Alexander, because that is
-the one text a connected chat has from its start; they also say that the file informs and does
-not widen what a hosted request may set in motion, and that a chat which already has Alexander's
+the one text a connected chat has from its start; they also say that the file informs how
+the chat works and says what stays Alexander's, and that a chat which already has Alexander's
 working agreement in its context skips the call. Claude Code on the Mac loads the connector from the account with the
 same `claude.ai` sign-in as a hosted chat, so the relay cannot tell the two apart, and the file
 costs about 5,600 tokens (Alexander's `/context` on 2026-12-08). The two texts are Alexander's instructions
@@ -171,7 +221,8 @@ refresh tokens) and `/mcp` (`verify_access`): a client counts only while every r
 registered is still accepted. Removing an address from `CALLBACKS` or an app ID from
 `GEMINI_APP_IDS` and deploying ends that client's tokens and pending codes, and at start-up the
 relay drops its stored sign-in records (`sign_ins`) and any mail it queued for the Mac
-(`pending_for_mac`) before accepting a link, without rotating the signing key or signing out the
+(`pending_for_mac`) and the rows that confirm its earlier mail (`carried`) before accepting a
+link, without rotating the signing key or signing out the
 other platform. The relay records each token issue in `sign_ins` and tags inboxes and queued mail
 with the client UUID so `agents-relay sign-ins` traces hosted activity to an app. Since
 2026-12-21 each `sign_ins` record also keeps the `MCP-Protocol-Version` its OAuth client last

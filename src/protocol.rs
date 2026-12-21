@@ -22,6 +22,9 @@ pub const BLOB_FIRST_LINE: usize = 1_000;
 pub const MAX_TO: usize = 256;
 pub const MAX_WAIT_SECONDS: u8 = 25;
 pub const PENDING_TTL_SECS: i64 = 7 * 86_400;
+/// How long the relay can confirm a hosted message (`carried`, `GET /confirm`): up to 7 days
+/// queued here, up to 7 held on the Mac, and a day to spare.
+pub const CARRIED_TTL_SECS: i64 = 15 * 86_400;
 pub const REQUEST_TTL_SECS: i64 = 86_400;
 pub const THREAD_IDLE_TTL_SECS: i64 = 600;
 /// Default recency window for `mail_roster`'s `hosted` list when an inbox has no unread mail and
@@ -699,6 +702,13 @@ pub enum Read {
         client: ClientTag,
         sha256: String,
         offset: usize,
+    },
+    /// Whether the relay took this message from a signed-in hosted chat for a local inbox
+    /// (`GET /confirm`). Answers JSON null when it did not.
+    Confirm {
+        chat: String,
+        id: Uuid,
+        sha256: String,
     },
 }
 

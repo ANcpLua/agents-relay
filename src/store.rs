@@ -9,10 +9,10 @@ use uuid::Uuid;
 use crate::{
     oauth::Platform,
     protocol::{
-        HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry, KEY_CONFLICT_ERROR,
-        OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS, RELEASED_NOTE, REQUEST_TTL_SECS,
-        RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name, named_blob, normalize_target,
-        preview_line,
+        CARRIED_TTL_SECS, HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry,
+        KEY_CONFLICT_ERROR, OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS, RELEASED_NOTE,
+        REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name, named_blob,
+        normalize_target, preview_line,
     },
 };
 
@@ -84,6 +84,28 @@ pub struct OpenLocalRequest {
     pub asker_chat: String,
     pub target: String,
     pub preview: String,
+}
+
+/// What the relay recorded about one hosted message it took for a local inbox (`carried`), so
+/// agent-mail can ask whether mail that claims to come from a hosted chat came through here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    pub chat: String,
+    /// The key the relay passes to the Mac for this message.
+    pub id: Uuid,
+    /// SHA-256 of the full text as passed to the Mac.
+    pub sha256: String,
+    pub via: String,
+    pub client: String,
+    pub apps: String,
+    /// `mail_send` or `mail_reply`: the tool the chat called.
+    pub op: &'static str,
+    /// The address of a send, `all` for a broadcast, the reply ID for a reply.
+    pub target: String,
+    /// For a reply, the local inbox whose request it answers (`local_asker`): a reply ID names no
+    /// recipient, so without it a genuine reply could be shown again in another inbox. `None`
+    /// when the chat's inbox holds no such request.
+    pub asker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +304,19 @@ impl Store {
                 text TEXT NOT NULL,
                 bytes INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS carried (
+                chat TEXT NOT NULL,
+                id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                via TEXT NOT NULL,
+                client TEXT NOT NULL,
+                apps TEXT NOT NULL,
+                op TEXT NOT NULL,
+                target TEXT NOT NULL,
+                asker TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat, id, sha256)
             );",
         )?;
         // Columns added on 2026-12-08: which client queued an item, which client used an inbox.
@@ -300,6 +335,9 @@ impl Store {
             "protocol_since",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // Added on 2026-12-21: the id a stopped message gets if Alexander continues it, chosen
+        // when it stops (`record_stopped`). Empty for one stopped by an earlier build.
+        add_column(&conn, "stopped", "release_id", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self { conn })
     }
 
@@ -630,6 +668,95 @@ impl Store {
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// Records a hosted message before it can reach the Mac. Only the handlers of an authenticated
+    /// `mail_send` or `mail_reply` call this; no frame from the Mac link does. A retry of a
+    /// refused send may name another recipient with the same key and text: the last one counts.
+    pub fn record_carried(&self, row: &Carried, now: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO carried(chat, id, sha256, via, client, apps, op, target, asker, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(chat, id, sha256) DO UPDATE SET
+                    via = excluded.via, client = excluded.client, apps = excluded.apps,
+                    op = excluded.op, target = excluded.target, asker = excluded.asker,
+                    created_at = excluded.created_at",
+                params![
+                    row.chat,
+                    row.id.hyphenated().to_string(),
+                    row.sha256,
+                    row.via,
+                    row.client,
+                    row.apps,
+                    row.op,
+                    row.target,
+                    row.asker,
+                    now
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("store error: {e}"))
+    }
+
+    /// The local sender of the first mail in `chat`'s inbox that asked for a reply under
+    /// `reply_id`. Read from the mail the chat was given, not from `requests`: a frame on the Mac
+    /// link can remove a request and register its ID again under another sender, but it can't
+    /// remove or change a stored message.
+    pub fn local_asker(&self, chat: &str, reply_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT json_extract(record_json, '$.from') FROM messages
+                 WHERE to_chat = ?1 AND kind = 'message'
+                   AND json_extract(record_json, '$.reply_id') = ?2
+                 ORDER BY seq LIMIT 1",
+                params![chat, reply_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|from| crate::protocol::hosted_target_chat(from).is_none())
+    }
+
+    /// The `GET /confirm` answer for one message, or `None` when the relay never took it for the
+    /// Mac or its row expired. A store failure is an error, not a "no".
+    pub fn confirm_carried(
+        &self,
+        chat: &str,
+        id: Uuid,
+        sha256: &str,
+        now: i64,
+    ) -> Result<Option<Value>, String> {
+        let id = id.hyphenated().to_string();
+        self.conn
+            .query_row(
+                "SELECT op, target, via, client, apps, created_at, asker FROM carried
+                 WHERE chat = ?1 AND id = ?2 AND sha256 = ?3 AND created_at >= ?4",
+                params![chat, id, sha256, now - CARRIED_TTL_SECS],
+                |r| {
+                    let op: String = r.get(0)?;
+                    let mut answer = json!({
+                        "carried": true,
+                        "chat": chat,
+                        "id": id,
+                        "sha256": sha256,
+                        "op": op,
+                        "to": r.get::<_, String>(1)?,
+                        "via": r.get::<_, String>(2)?,
+                        "client": r.get::<_, String>(3)?,
+                        "apps": r.get::<_, String>(4)?,
+                        "at": Self::fmt_ts(r.get(5)?),
+                    });
+                    if op == "mail_reply" {
+                        answer["asker"] = json!(r.get::<_, Option<String>>(6)?);
+                    }
+                    Ok(answer)
+                },
+            )
+            .optional()
+            .map_err(|e| format!("store error: {e}"))
     }
 
     pub fn next_send_thread(&self, chat: &str, now: i64) -> (String, u8) {
@@ -1087,11 +1214,17 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes every item one platform queued for the Mac; returns how many went.
+    /// Deletes every item one platform queued for the Mac and its `carried` rows, so that mail of
+    /// that platform the Mac has already no longer confirms; returns how many queued items went.
     pub fn delete_pending_via(&self, via: &str) -> Result<usize, String> {
-        self.conn
-            .execute("DELETE FROM pending_for_mac WHERE via = ?1", params![via])
-            .map_err(|e| format!("store error: {e}"))
+        let drop = || -> rusqlite::Result<usize> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM carried WHERE via = ?1", params![via])?;
+            let queued = tx.execute("DELETE FROM pending_for_mac WHERE via = ?1", params![via])?;
+            tx.commit()?;
+            Ok(queued)
+        };
+        drop().map_err(|e| format!("store error: {e}"))
     }
 
     pub fn list_pending(&self) -> Vec<PendingMacItem> {
@@ -1197,8 +1330,9 @@ impl Store {
         );
     }
 
-    /// Ends what clients of apps no longer listed left behind: their sign-in records and the
-    /// mail they queued for the Mac, which would otherwise reach it unheld on the next link.
+    /// Ends what clients of apps no longer listed left behind: their sign-in records, the mail
+    /// they queued for the Mac, which would otherwise reach it unheld on the next link, and the
+    /// `carried` rows that confirm mail they sent before.
     /// `listed` says whether one app label (`claude.ai` or a Gemini app ID) is still accepted;
     /// a record counts only while every app it names is. Mail queued before 2026-12-08 names no
     /// app and stays. Returns (queued items dropped, sign-in records dropped).
@@ -1216,7 +1350,12 @@ impl Store {
         let sign_ins = ended("SELECT client, apps FROM sign_ins").map_err(store_error)?;
         let pending =
             ended("SELECT id, apps FROM pending_for_mac WHERE apps != ''").map_err(store_error)?;
+        let carried = ended("SELECT DISTINCT apps, apps FROM carried").map_err(store_error)?;
         let tx = self.conn.unchecked_transaction().map_err(store_error)?;
+        for (apps, _) in &carried {
+            tx.execute("DELETE FROM carried WHERE apps = ?1", params![apps])
+                .map_err(store_error)?;
+        }
         for (client, _) in &sign_ins {
             tx.execute("DELETE FROM sign_ins WHERE client = ?1", params![client])
                 .map_err(store_error)?;
@@ -1289,10 +1428,14 @@ impl Store {
         );
     }
 
+    /// Keeps a message the hop limit stopped. `release_id` is the id it goes out under if
+    /// Alexander continues it, fixed here so that `carried` is written by the hosted call and not
+    /// by the Mac's `continue_stopped` frame. False when this key is stopped already.
     #[allow(clippy::too_many_arguments)]
     pub fn record_stopped(
         &self,
         id: Uuid,
+        release_id: Uuid,
         chat: &str,
         via: &str,
         op_kind: &str,
@@ -1320,9 +1463,9 @@ impl Store {
         let preview = preview_line(text);
         let id_s = id.hyphenated().to_string();
         let _ = self.conn.execute(
-            "INSERT OR IGNORE INTO stopped(id, chat, via, op_kind, target, text, key_id, request_id, in_reply_to, preview, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![id_s, chat, via, op_kind, target, text, key_s, request_id, in_reply_to, preview, now],
+            "INSERT OR IGNORE INTO stopped(id, chat, via, op_kind, target, text, key_id, request_id, in_reply_to, preview, created_at, release_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![id_s, chat, via, op_kind, target, text, key_s, request_id, in_reply_to, preview, now, release_id.hyphenated().to_string()],
         );
         self.add_notice(
             "hop_limit",
@@ -1338,12 +1481,14 @@ impl Store {
         true
     }
 
-    pub fn take_stopped(&self, id: Uuid) -> Option<PendingMacItem> {
+    /// Takes a stopped message to send it on. Its `carried` row, written when it stopped, starts
+    /// its 15 days now; nothing is created here.
+    pub fn take_stopped(&self, id: Uuid, now: i64) -> Option<PendingMacItem> {
         let id_s = id.hyphenated().to_string();
         let row = self
             .conn
             .query_row(
-                "SELECT chat, via, op_kind, target, text, in_reply_to FROM stopped WHERE id = ?1",
+                "SELECT chat, via, op_kind, target, text, in_reply_to, release_id FROM stopped WHERE id = ?1",
                 params![id_s],
                 |r| {
                     Ok((
@@ -1353,6 +1498,7 @@ impl Store {
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
@@ -1362,7 +1508,11 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM stopped WHERE id = ?1", params![id_s]);
-        let fresh = Uuid::new_v4();
+        let _ = self.conn.execute(
+            "UPDATE carried SET created_at = ?2 WHERE id = ?1",
+            params![row.6, now],
+        );
+        let fresh = Uuid::parse_str(&row.6).unwrap_or_else(|_| Uuid::new_v4());
         Some(PendingMacItem {
             id: fresh,
             chat: row.0,
@@ -1925,6 +2075,12 @@ impl Store {
         let _ = self.conn.execute(
             "DELETE FROM notices WHERE acked = 1 AND created_at < ?1",
             params![cutoff_7d],
+        );
+        let _ = self.conn.execute(
+            // A stopped message waits for Alexander without a limit, and its row with it.
+            "DELETE FROM carried WHERE created_at < ?1
+               AND id NOT IN (SELECT release_id FROM stopped)",
+            params![now - CARRIED_TTL_SECS],
         );
         // A long message lives as long as hosted inbox mail: 7 days, and longer while a mail
         // that names it is still stored (an unread one in a live inbox).

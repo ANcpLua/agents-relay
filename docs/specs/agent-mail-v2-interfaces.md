@@ -40,6 +40,7 @@ Baseline commits verified on 2026-12-04:
 | `CHAT_PATTERN` | `^[a-z0-9][a-z0-9-]{0,31}$` | Lowercase hosted/app inbox name without `cloud-` or `app-` prefix. |
 | `MSG_ID_FORMAT` | Canonical lowercase hyphenated UUID (`36` chars) | Relay keys and cross-link `key` values always use canonical UUIDv4 (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Existing 32-hex `mail.tag` request IDs remain accepted on `reply_id` (`^[a-f0-9]{32}$` or canonical UUID) during cutover. |
 | `PENDING_TTL` | `7 * 86_400` s (`604_800` s) | Retention for relay pending queue, idempotency `deliveries` table, hosted inbox lifetime since last call, and `held` mail on Mac. |
+| `CARRIED_TTL_SECS` | `15 * 86_400` s (`1_296_000` s, added 2026-12-21) | How long `GET /confirm` answers for a message (section 2.6). |
 | `REQUEST_TTL` | `86_400` s (24 h) | Counted from inbox arrival, or from release time for `held` mail. |
 | `THREAD_IDLE_TTL` | `600` s (10 min) | Current-thread expiry for `agy`, `app:*` and `cloud:*`. Claude Code clears on Alexander's prompt instead. |
 | `HOP_LIMIT` | `12` (`6` until 2026-12-15) | Hops `0..=11` deliver; hop `12` stops as `stopped` with exact error `"hop limit: Alexander was told"`. Below, "hop 6" means this limit. |
@@ -159,7 +160,7 @@ Allow-lists in `agents-relay/src/oauth.rs` (`CALLBACKS` and `GEMINI_APP_IDS`, up
 
 Rules:
 - `Auth::verify_access` (invoked in the `authorize_mcp` layer, never in handlers) returns `Option<VerifiedAccess>` carrying `via: Platform` (`claude.ai | gemini-web | unknown`; `antigravity` until 2026-12-05) and `client: ClientTag` (client UUID and comma-separated app labels).
-- One rule (`client_allowed`) governs registration, `/authorize`, `/token` (authorization code and refresh grants) and `/mcp`: a client counts only while every redirect URI it registered is still accepted by `CALLBACKS` or `GEMINI_APP_IDS`. Removing an app or callback and deploying also drops its stored sign-in records (`sign_ins`) and queued mail (`pending_for_mac`) at start-up (`Store::end_unlisted`) before any Mac link connects.
+- One rule (`client_allowed`) governs registration, `/authorize`, `/token` (authorization code and refresh grants) and `/mcp`: a client counts only while every redirect URI it registered is still accepted by `CALLBACKS` or `GEMINI_APP_IDS`. Removing an app or callback and deploying also drops its stored sign-in records (`sign_ins`), queued mail (`pending_for_mac`) and, since 2026-12-21, the rows that confirm its earlier mail (`carried`) at start-up (`Store::end_unlisted`) before any Mac link connects.
 - Pre-change tokens lacking a `via` claim inherit `via` from their signed `Client` registration's callback list when all callbacks map to the same platform; otherwise `unknown`.
 - No HMAC signature on top of `via` (Q1 settled; TLS + `LINK_TOKEN` protects the link).
 - Chat-name binding: the first non-`unknown` platform that uses hosted name `X` owns `X` for the 7-day lifetime of inbox `cloud-X` (refreshed on each call from that platform). A call for `X` from a different platform (including `unknown` calling an already-bound `X`) is rejected with HTTP/MCP error:
@@ -377,6 +378,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
    }
    ```
    - `action: "continue"`: relay releases the `stopped` message as plain mail at `hop: 0`, new `thread`, `released: "released by Alexander"`, and closed request's ID in `in_reply_to` (if it was a reply).
+     Since 2026-12-21 its new `key` is chosen when the message stops, so its `carried` row (section 2.6) is written by the hosted call and not by this frame.
    - `action: "dismiss"`: relay discards the `stopped` message (when Alexander deletes the line).
 9. **`cancel_request`** (asker was local; `agent-mail` expired the request after 24 h so relay removes its copy):
    ```json
@@ -445,6 +447,52 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
   - Same `(chat, key, target, digest)` -> return stored first receipt verbatim.
   - Same `(chat, key)` with different `target` or `digest` -> error `"delivery key already used for a different target or message"`.
   - A `state == "refused"` result inserts **no** row in the idempotency table.
+
+### 2.6 `GET /confirm/{chat}/{id}/{sha256}` and the table `carried` (added 2026-12-21)
+
+Answers whether a signed-in hosted chat sent a message through the relay to the Mac (README,
+"Confirming hosted mail"). No authentication, no text in the answer, `Cache-Control: no-store` on
+every answer of the endpoint.
+
+- `chat`: `CHAT_PATTERN`, without `cloud-`. `id`: the `key` the relay passes to the Mac, a UUID with
+  hyphens. `sha256`: 64 hex digits, over the UTF-8 bytes of the full text as passed to the Mac.
+- `200`:
+  ```json
+  {
+    "carried": true,
+    "chat": "opus-web-7k2p",
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "sha256": "<64 lowercase hex>",
+    "op": "mail_reply",
+    "to": "0123456789abcdef0123456789abcdef",
+    "asker": "ancplua-fprog-6f",
+    "via": "claude.ai",
+    "client": "<client UUID>",
+    "apps": "claude.ai",
+    "at": "2026-12-21T21:00:00Z"
+  }
+  ```
+  - `op`: the tool the chat called. A stopped reply that Alexander continues reaches the Mac as a
+    `mail_send` with `in_reply_to`; its row keeps `mail_reply`.
+  - `to`: for `mail_send` the address as passed to the Mac, usually with `@`, so resolve it instead
+    of comparing strings; `"all"` for a broadcast; for `mail_reply` the reply ID.
+  - `asker`: only for `mail_reply`: the local inbox whose request it answers: the sender of the first
+    mail in this chat's inbox on the relay that asked under that reply ID, or `null` when there is
+    none or a hosted chat sent it. It is not read from `requests`, which a frame on the Mac link can
+    change. A reply ID names no recipient, so without `asker` a genuine reply could be
+    shown again in another inbox.
+  - `via` may be `"unknown"`; the caller decides what that is worth.
+- `404` with `{"carried": false}`: no such row, or one older than `CARRIED_TTL_SECS` (15 days). `404`
+  without that body: a relay from before this change.
+- `400` without a body: a malformed part. `503` without a body: the database failed, which says
+  nothing about the message.
+
+Table `carried`: `chat`, `id`, `sha256` (together the primary key), `via`, `client`, `apps`, `op`,
+`target` (`to`), `asker` (nullable), `created_at` (`at`; for a stopped message the time Alexander
+continued it). A send that was refused and is retried
+under the same key adds a row for a changed text; for the same text and another recipient it
+replaces the row, so the last recipient counts. A v1 link receives no `key`, so mail it delivers
+cannot be confirmed.
 
 ---
 
@@ -639,7 +687,7 @@ Both lists are normal Vitals checklists whose items start with `Human:` (so they
    - Keep a small owner-only (`0600`) JSON map in `~/Library/Application Support/Vitals/agent-mail-links.json`:
      `{ "<checklist-item-uuid>": { "kind": "held" | "hop_local" | "hop_hosted" | "dead_letter", "messageId": "<uuid>", "noticeId": "<uuid>", "senderChat": "<optional>" } }`.
    - Keeps checklist item text clean (no ugly UUID tails for Alexander) and deduplicates re-delivered `notice_id`s across reconnects.
-4. **Step-by-step approval line (on a task checklist, added by receiving agent)**:
+4. **Step-by-step approval line (on a task checklist, added by receiving agent)**, superseded on 2026-12-21: a request from Alexander's web chats counts as their own word (`agent-mail-v2.md`, "What mail from the connector may set in motion"):
    - Format: `Human: approve for @cloud-<NAME> (<via>, <request_id>): <the one step>`
    - Checked in Vitals menu (`actor.human == true`) -> approves; removed/deleted -> declines. No link frame needed.
 
