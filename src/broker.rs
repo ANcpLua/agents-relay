@@ -123,6 +123,10 @@ enum Event {
         platform: Platform,
         reply: Reply<bool>,
     },
+    Protocol {
+        client: Uuid,
+        version: String,
+    },
     PopHosted {
         chat: String,
         reply: Reply<Vec<Value>>,
@@ -316,6 +320,16 @@ impl Broker {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// Notes the `MCP-Protocol-Version` a signed-in client sent (`Store::note_protocol`). It
+    /// waits for nothing and is dropped while the queue is full: a `/mcp` request never waits
+    /// for this record.
+    pub fn note_protocol(&self, client: Uuid, version: &str) {
+        let _ = self.0.try_send(Event::Protocol {
+            client,
+            version: version.to_owned(),
+        });
     }
 
     pub async fn allow_login_attempt(&self) -> bool {
@@ -512,6 +526,10 @@ impl State {
                     now_ts,
                 );
                 let _ = reply.send(recorded.is_ok());
+            }
+            Event::Protocol { client, version } => {
+                self.store
+                    .note_protocol(&client.to_string(), &version, now_ts);
             }
             Event::PopHosted { chat, reply } => {
                 let msgs = self.store.pop_messages(&chat, now_ts);

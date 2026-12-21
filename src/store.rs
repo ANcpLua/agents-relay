@@ -290,8 +290,16 @@ impl Store {
             ("pending_for_mac", "apps"),
             ("inboxes", "client"),
         ] {
-            add_text_column(&conn, table, column)?;
+            add_column(&conn, table, column, "TEXT NOT NULL DEFAULT ''")?;
         }
+        // Columns added on 2026-12-21: the MCP protocol version a client last sent, and since when.
+        add_column(&conn, "sign_ins", "protocol", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(
+            &conn,
+            "sign_ins",
+            "protocol_since",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Self { conn })
     }
 
@@ -1169,6 +1177,17 @@ impl Store {
             .map_err(|e| format!("store error: {e}"))
     }
 
+    /// Notes the `MCP-Protocol-Version` a signed-in client sent on `/mcp`, and since when it sends
+    /// it: the row changes only when the version does, so a steady client costs no write. A
+    /// client without a sign-in record changes nothing.
+    pub fn note_protocol(&self, client: &str, version: &str, now: i64) {
+        let _ = self.conn.execute(
+            "UPDATE sign_ins SET protocol = ?2, protocol_since = ?3
+             WHERE client = ?1 AND protocol != ?2",
+            params![client, version, now],
+        );
+    }
+
     /// Notes the client behind a call on the inbox it used, when that inbox belongs to the
     /// caller's platform (a refused caller changes nothing).
     pub fn note_inbox_client(&self, chat: &str, via: &str, client: &str) {
@@ -1218,14 +1237,20 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT client, apps, platform, signed_in_at, last_token_at
+                "SELECT client, apps, platform, signed_in_at, last_token_at, protocol, protocol_since
                  FROM sign_ins ORDER BY last_token_at DESC",
             )
             .map_err(store_error)?;
         let rows = stmt
             .query_map([], |r| {
+                let protocol: String = r.get(5)?;
+                let protocol = if protocol.is_empty() {
+                    "protocol=none".to_owned()
+                } else {
+                    format!("protocol={protocol} since={}", Self::fmt_ts(r.get(6)?))
+                };
                 Ok(format!(
-                    "sign-in client={} apps={} platform={} first={} last={}",
+                    "sign-in client={} apps={} platform={} first={} last={} {protocol}",
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
@@ -1976,22 +2001,21 @@ fn save_blob_in(conn: &Connection, sha256: &str, text: &str, now: i64) -> rusqli
     Ok(())
 }
 
-/// Delete an inbox with its messages, read or not.
-/// Adds a text column (empty by default) to a table created before the column existed.
-fn add_text_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<()> {
+/// Adds a column, declared as `decl` (its type and default), to a table created before the
+/// column existed.
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
     let present: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
         params![table, column],
         |row| row.get(0),
     )?;
     if !present {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
-        ))?;
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
 }
 
+/// Delete an inbox with its messages, read or not.
 fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM messages WHERE to_chat = ?1", params![name])?;
     tx.execute("DELETE FROM inboxes WHERE name = ?1", params![name])?;
@@ -2598,6 +2622,35 @@ mod tests {
             kept_line.contains(&format!("first={}", Store::fmt_ts(t0)))
                 && kept_line.contains(&format!("last={}", Store::fmt_ts(t1))),
             "refresh must keep signed_in_at and advance last_token_at: {kept_line}"
+        );
+        assert!(kept_line.ends_with(" protocol=none"), "{kept_line}");
+
+        // The protocol version changes the row only when it changes; unknown clients are ignored.
+        store.note_protocol("c-kept", "2025-11-25", t0);
+        store.note_protocol("c-kept", "2025-11-25", t1);
+        store.note_protocol("c-unknown", "2026-07-28", t1);
+        let protocol_line = |report: &[String]| {
+            report
+                .iter()
+                .find(|line| line.contains("client=c-kept") && line.starts_with("sign-in "))
+                .cloned()
+                .unwrap()
+        };
+        let line = protocol_line(&store.sign_in_report().unwrap());
+        assert!(
+            line.ends_with(&format!(" protocol=2025-11-25 since={}", Store::fmt_ts(t0))),
+            "{line}"
+        );
+        store.note_protocol("c-kept", "2026-07-28", t1);
+        let report = store.sign_in_report().unwrap();
+        let line = protocol_line(&report);
+        assert!(
+            line.ends_with(&format!(" protocol=2026-07-28 since={}", Store::fmt_ts(t1))),
+            "{line}"
+        );
+        assert!(
+            !report.iter().any(|line| line.contains("c-unknown")),
+            "{report:?}"
         );
         assert!(
             report

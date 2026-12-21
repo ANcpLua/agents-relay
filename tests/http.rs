@@ -187,6 +187,44 @@ impl Relay {
             .unwrap()
     }
 
+    /// One MCP 2026-07-28 request: no initialize, no session; the version and client
+    /// capabilities travel in `_meta`, and `MCP-Protocol-Version`, `Mcp-Method` and, for
+    /// `tools/call`, `Mcp-Name` repeat them as HTTP headers (SEP-2567, SEP-2243).
+    async fn mcp_2026(
+        &self,
+        token: &str,
+        method: &str,
+        name: Option<&str>,
+        params: Value,
+    ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
+        let mut request = self
+            .client
+            .post(self.resource())
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", method);
+        if let Some(name) = name {
+            request = request.header("Mcp-Name", name);
+        }
+        let response = request
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.text().await.unwrap();
+        let value = serde_json::from_str(&body).unwrap_or_else(|_| {
+            let line = body
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap_or_else(|| panic!("{body}"));
+            serde_json::from_str(line).unwrap()
+        });
+        (status, headers, value)
+    }
+
     async fn rpc_result(&self, token: &str, method: &str, params: Value) -> Value {
         let response = self
             .mcp(
@@ -1571,6 +1609,24 @@ async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
     );
     assert_eq!(queued_claude["state"], "queuedForMac");
 
+    // The claude.ai client moves to 2026-07-28; the Gemini client stays on 2025-11-25.
+    let (status, _, moved) = relay
+        .mcp_2026(
+            claude_access,
+            "tools/call",
+            Some("mail_read"),
+            json!({
+                "name": "mail_read",
+                "arguments": {"chat": "fable-audit"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+
     let bin = env!("CARGO_BIN_EXE_agents-relay");
 
     let sign_ins_out = std::process::Command::new(bin)
@@ -1590,6 +1646,23 @@ async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
     );
     assert!(
         report.contains("apps=claude.ai platform=claude.ai"),
+        "{report}"
+    );
+    let protocol_of = |apps: &str| {
+        report
+            .lines()
+            .find(|line| line.starts_with("sign-in ") && line.contains(&format!("apps={apps} ")))
+            .and_then(|line| line.split_once(" protocol="))
+            .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+    };
+    assert_eq!(
+        protocol_of(GEMINI_APP).as_deref(),
+        Some("2025-11-25"),
+        "{report}"
+    );
+    assert_eq!(
+        protocol_of("claude.ai").as_deref(),
+        Some("2026-07-28"),
         "{report}"
     );
     assert!(
@@ -1638,4 +1711,74 @@ async fn sign_in_records_and_cli_subcommands_trace_and_drop_pending_mail() {
 
     drop(relay);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MCP 2026-07-28 (stateless) against the relay as it is configured for production:
+/// server/discover, tools/list and tools/call without initialize or Mcp-Session-Id, and the
+/// rejections a client sees when its `_meta` or its routing headers are wrong.
+#[tokio::test]
+async fn protocol_2026_07_28_works_without_initialize_or_session() {
+    let relay = Relay::start().await;
+    let (_, tokens) = relay.tokens().await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "fixture", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+
+    let (status, headers, discover) = relay
+        .mcp_2026(access, "server/discover", None, json!({"_meta": meta}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{discover}");
+    assert!(headers.get("mcp-session-id").is_none());
+    let versions = discover["result"]["supportedVersions"].as_array().unwrap();
+    assert!(versions.contains(&json!("2026-07-28")), "{discover}");
+    assert!(versions.contains(&json!("2025-11-25")), "{discover}");
+    assert_eq!(
+        discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "agents-relay"
+    );
+
+    let (status, headers, list) = relay
+        .mcp_2026(access, "tools/list", None, json!({"_meta": meta}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(headers.get("mcp-session-id").is_none());
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+
+    let (status, _, call) = relay
+        .mcp_2026(
+            access,
+            "tools/call",
+            Some("mail_read"),
+            json!({"name": "mail_read", "arguments": {"chat": "fixture"}, "_meta": meta}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{call}");
+    assert_eq!(payload(call["result"].clone()), json!([]));
+
+    // A 2026-07-28 request without per-request metadata is malformed (-32602, HTTP 400).
+    let (status, _, missing_meta) = relay
+        .mcp_2026(
+            access,
+            "tools/call",
+            Some("mail_read"),
+            json!({"name": "mail_read", "arguments": {"chat": "fixture"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_meta}");
+    assert_eq!(missing_meta["error"]["code"], -32602);
+
+    // Mcp-Name has to name the tool in the body: middleboxes route on the header.
+    let (status, _, wrong_name) = relay
+        .mcp_2026(
+            access,
+            "tools/call",
+            Some("mail_send"),
+            json!({"name": "mail_read", "arguments": {"chat": "fixture"}, "_meta": meta}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong_name}");
+    assert_eq!(wrong_name["error"]["code"], -32020, "{wrong_name}");
 }
