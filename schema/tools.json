@@ -1,7 +1,7 @@
 [
   {
     "name": "checklist_show",
-    "description": "List open shared Vitals checklists (pass include_finished: true for finished ones), or show one with its items and revision (pass include_audit: true for activity history; use checklist_changes for Alexander's edits). Alexander ticks items in the Vitals menu; changes from Alexander are steering.",
+    "description": "List open shared Vitals checklists (pass include_finished: true for finished ones), or show one with its items and revision (pass include_audit: true for activity history; use checklist_changes for Alexander's edits). Changes from Alexander are steering: in the history they have actor.human true. With actor.via (claude.ai or gemini-web) a web chat, named in actor.name, wrote it for Alexander; without actor.via it was Alexander's own click in Vitals.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -31,7 +31,7 @@
   },
   {
     "name": "checklist_update",
-    "description": "Add an item to a checklist, check or uncheck one, or assign one, under your chat name. Returns a compact receipt ({ id, revision, itemID, done, forHuman }) by default; pass full: true for the full checklist. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
+    "description": "Add an item to a checklist, or check, uncheck, edit, remove or assign one, under your chat name. Your writes count on the Mac as Alexander's own, and the checklist's history names your chat and its platform: write what Alexander asked for, and tick, edit, remove or hand back (assign_agents) a \"Human:\" line only when Alexander said so in this chat. edit replaces the item's wording with text; remove takes the item off the list, and only the history keeps its wording. Returns a compact receipt ({ id, revision, itemID, done, forHuman }, after remove { id, revision, itemID, removed }) by default; pass full: true for the full checklist. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -51,13 +51,20 @@
             "check",
             "uncheck",
             "assign_human",
-            "assign_agents"
+            "assign_agents",
+            "edit",
+            "remove"
           ]
         },
         "item": {
           "type": "string",
           "minLength": 1,
           "description": "Text for add; item ID for every other action."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Only for edit, and required there: the item's whole new wording, up to 16,000 UTF-8 bytes. An edit that adds or drops the \"Human:\" at the start also moves the item to Alexander or back to the agents."
         },
         "full": {
           "type": "boolean",
@@ -74,14 +81,14 @@
     },
     "annotations": {
       "readOnlyHint": false,
-      "destructiveHint": false,
+      "destructiveHint": true,
       "openWorldHint": false
     },
     "title": "Update checklist"
   },
   {
     "name": "checklist_changes",
-    "description": "What Alexander changed on a checklist since a revision.",
+    "description": "What Alexander changed on a checklist since a revision, in Vitals or through a web chat. An event with actor.via (claude.ai or gemini-web) was written by the chat in actor.name (cloud-<chat>), your own writes included; one without it was Alexander's own click in Vitals.",
     "inputSchema": {
       "type": "object",
       "properties": {

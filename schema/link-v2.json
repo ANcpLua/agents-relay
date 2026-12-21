@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agents.otel.cc/schema/link-v2.json",
   "title": "agents-relay /link protocol v2",
-  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit.",
+  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit. Since 2026-12-21 a checklist_update call carries via and, to a Vitals that says snapshot.checklist_edit, the actions edit and remove.",
   "x-max-frame-bytes": 33554432,
   "$defs": {
     "uuid": {
@@ -66,6 +66,37 @@
         "created_at": { "type": "string", "format": "date-time" }
       }
     },
+    "checklistUpdate": {
+      "type": "object",
+      "required": ["name", "arguments"],
+      "description": "A hosted chat's write to a checklist, answered by a result whose data and checklist are the whole list after it.",
+      "properties": {
+        "name": { "const": "checklist_update" },
+        "arguments": {
+          "type": "object",
+          "required": ["chat", "list", "action", "item"],
+          "properties": {
+            "chat": { "$ref": "#/$defs/chatName", "description": "Belongs to the platform in via: since 2026-12-21 the relay refuses a name bound to another one." },
+            "list": { "$ref": "#/$defs/uuid" },
+            "action": {
+              "type": "string",
+              "enum": ["add", "check", "uncheck", "assign_human", "assign_agents", "edit", "remove"],
+              "description": "edit and remove since 2026-12-21, sent only after a snapshot with checklist_edit true: an older Vitals cannot decode them and drops the link."
+            },
+            "item": { "type": "string", "minLength": 1, "description": "The wording for add, the item ID for every other action." },
+            "text": { "type": "string", "minLength": 1, "description": "The item's new wording, at most 16000 UTF-8 bytes; present with edit and with no other action." },
+            "via": {
+              "type": "string",
+              "enum": ["claude.ai", "gemini-web", "unknown"],
+              "description": "Since 2026-12-21: the platform of the caller's token, stamped by the relay; a caller cannot set it. Vitals records a write from claude.ai or gemini-web as {name: cloud-<chat>, human: true, via}, and one with another value or without via (an older relay) as human: false."
+            }
+          },
+          "if": { "properties": { "action": { "const": "edit" } } },
+          "then": { "required": ["text"] },
+          "else": { "properties": { "text": false } }
+        }
+      }
+    },
     "outcome": {
       "oneOf": [
         {
@@ -115,7 +146,12 @@
             "type": { "const": "call" },
             "id": { "$ref": "#/$defs/uuid" },
             "deadline_ms": { "type": "integer" },
-            "operation": { "type": "object" }
+            "operation": {
+              "type": "object",
+              "required": ["name"],
+              "if": { "properties": { "name": { "const": "checklist_update" } } },
+              "then": { "$ref": "#/$defs/checklistUpdate" }
+            }
           }
         },
         {
@@ -169,7 +205,10 @@
           "properties": {
             "type": { "const": "snapshot" },
             "version": { "type": "integer", "enum": [1, 2] },
-            "checklists": { "type": "array" },
+            "checklists": {
+              "type": "array",
+              "description": "Lists as $defs/checklist of link-v1.json, here and in the frames checklists and result. Since 2026-12-21 the actor of an audit event may carry via, the platform of the web chat that wrote for Alexander; the relay passes it on as it came."
+            },
             "roster": { "type": "array" },
             "rules": {
               "type": "array",
@@ -180,6 +219,10 @@
               "type": "integer",
               "minimum": 0,
               "description": "Since 2026-12-11: the longest mail text this Vitals takes in a mail_send or mail_reply call (262144). Absent: 16000, and the relay refuses a longer hosted send itself."
+            },
+            "checklist_edit": {
+              "type": "boolean",
+              "description": "Since 2026-12-21: true when this Vitals takes edit and remove in checklist_update. Absent or false: the relay refuses both itself."
             }
           }
         },

@@ -29,7 +29,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use broker::Broker;
+use broker::{Broker, VitalsBuild};
 use oauth::{Auth, OAuth};
 use protocol::{
     BLOB_MAX, FromMac, Read, ToMac, VERSION_V1, VERSION_V2, is_valid_chat_name, normalize_sha256,
@@ -357,6 +357,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         roster,
         rules,
         blob_max,
+        checklist_edit,
     }) = serde_json::from_str(&text)
     else {
         return;
@@ -366,10 +367,12 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
     }
     let (sender, mut outgoing) = mpsc::channel(64);
     let id = Uuid::new_v4();
-    let Some(mut replaced) = broker
-        .connect(id, version, blob_max, sender, checklists, roster)
-        .await
-    else {
+    let vitals = VitalsBuild {
+        version,
+        blob_max,
+        checklist_edit,
+    };
+    let Some(mut replaced) = broker.connect(id, vitals, sender, checklists, roster).await else {
         return;
     };
 

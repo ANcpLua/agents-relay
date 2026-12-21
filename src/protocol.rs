@@ -264,6 +264,13 @@ pub enum Operation {
         list: Uuid,
         action: ChecklistAction,
         item: String,
+        /// The new wording, with `edit` only (`validate`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// The platform of the caller's token, stamped by the relay as for mail. Vitals counts a
+        /// write from `claude.ai` or `gemini-web` as Alexander's own (since 2026-12-21).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
         /// Relay-only projection flag: when false (default), return a compact receipt matching
         /// `vitals checklist` CLI defaults while still merging the full checklist into the mirror.
         #[serde(default, skip_serializing)]
@@ -345,6 +352,18 @@ pub enum ChecklistAction {
     AssignHuman,
     /// The item is an agent's again.
     AssignAgents,
+    /// Replace the item's wording with `text`; its ID stays.
+    Edit,
+    /// Take the item off the list.
+    Remove,
+}
+
+impl ChecklistAction {
+    /// Whether only a Vitals whose snapshot says `checklist_edit` knows this action. An older
+    /// one can't decode the call and drops the link.
+    pub fn needs_checklist_edit(&self) -> bool {
+        matches!(self, Self::Edit | Self::Remove)
+    }
 }
 
 impl Operation {
@@ -381,7 +400,8 @@ impl Operation {
                 *hop = None;
                 *queued = false;
             }
-            _ => {}
+            Self::ChecklistUpdate { via, .. } => *via = None,
+            Self::MailCancel { .. } | Self::MailRead { .. } | Self::MailWait { .. } => {}
         }
     }
 
@@ -423,10 +443,24 @@ impl Operation {
                     ChecklistAction::Check
                     | ChecklistAction::Uncheck
                     | ChecklistAction::AssignHuman
-                    | ChecklistAction::AssignAgents,
+                    | ChecklistAction::AssignAgents
+                    | ChecklistAction::Edit
+                    | ChecklistAction::Remove,
                 item,
                 ..
             } if Uuid::parse_str(item).is_err() => Err("item must be a UUID"),
+            Self::ChecklistUpdate {
+                action: ChecklistAction::Edit,
+                text,
+                ..
+            } => match text {
+                None => Err("edit needs text, the item's new wording"),
+                Some(text) if !is_valid_text(text) => Err("invalid checklist item text"),
+                Some(_) => Ok(()),
+            },
+            Self::ChecklistUpdate { text: Some(_), .. } => {
+                Err("text goes with edit only; add takes the wording in item")
+            }
             Self::MailSend {
                 to, urgent: true, ..
             } if is_broadcast(to) => Err("urgent needs one address, not all"),
@@ -574,6 +608,10 @@ pub enum FromMac {
         /// longer hosted send itself instead of passing it on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blob_max: Option<usize>,
+        /// Whether this Vitals takes `edit` and `remove` in `checklist_update`. Absent from a
+        /// Vitals older than 2026-12-21; the relay then refuses both itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checklist_edit: bool,
     },
     /// The Mac's rules again, after one of the two files changed on disk.
     Rules {

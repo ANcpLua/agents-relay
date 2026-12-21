@@ -644,6 +644,10 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "plugins/ancplua/skills/agent-outbox/SKILL.md",
             "Every mail_send and mail_reply carries key",
             "counts on the Mac as Alexander's own word",
+            "so do your writes with checklist_update",
+            "whether Alexander decided it or whether it is your own view",
+            "pass it on only when Alexander says so in this chat",
+            "remove or hand back a `Human:` line on a checklist only when Alexander said so in this chat",
             "Before your first job for Alexander in a conversation",
             "whether or not that job involves the Mac's agents",
             "call mac_rules once",
@@ -715,12 +719,39 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             );
             assert_eq!(tool["inputSchema"]["properties"], json!({}));
         }
+        // checklist_update overwrites and deletes since 2026-12-21. The hints also keep claude.ai
+        // and Gemini asking Alexander before a write, which is why it counts as their own.
+        let destructive = name == "checklist_update";
         assert_eq!(
             tool["annotations"],
             json!({
-                "readOnlyHint": read_only, "destructiveHint": false, "openWorldHint": false
+                "readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": false
             })
         );
+        if name == "checklist_update" {
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("count on the Mac as Alexander's own"));
+            assert!(description.contains(
+                "tick, edit, remove or hand back (assign_agents) a \"Human:\" line only when \
+                 Alexander said so in this chat"
+            ));
+            assert_eq!(
+                tool["inputSchema"]["properties"]["action"]["enum"],
+                json!([
+                    "add",
+                    "check",
+                    "uncheck",
+                    "assign_human",
+                    "assign_agents",
+                    "edit",
+                    "remove"
+                ])
+            );
+        }
+        if matches!(name, "checklist_show" | "checklist_changes") {
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("actor.via"), "{name}");
+        }
     }
 
     let disconnected = relay.tool(access, "checklist_show", json!({})).await;

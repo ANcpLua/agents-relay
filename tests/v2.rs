@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, HOP_LIMIT, spill};
+use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, HOP_LIMIT, MAX_TEXT, spill};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, redirect::Policy};
@@ -141,6 +141,12 @@ impl Relay {
     /// A Vitals link whose snapshot names `blob_max` (since 2026-12-11) or, with `None`, one
     /// from before that leaves it out.
     async fn connect_v2_with(&self, blob_max: Option<usize>) -> Link {
+        self.connect_v2_naming(blob_max.map_or(json!({}), |max| json!({"blob_max": max})))
+            .await
+    }
+
+    /// A Vitals link whose snapshot also holds the fields of `extra`.
+    async fn connect_v2_naming(&self, extra: Value) -> Link {
         let ws_url = self.base.replacen("http://", "ws://", 1) + "/link";
         let mut req = ws_url.into_client_request().unwrap();
         req.headers_mut()
@@ -152,8 +158,8 @@ impl Relay {
             "checklists": [],
             "roster": [{"address": "onboarding", "live": true}]
         });
-        if let Some(max) = blob_max {
-            snapshot["blob_max"] = json!(max);
+        for (field, value) in extra.as_object().unwrap() {
+            snapshot[field] = value.clone();
         }
         write_frame(&mut ws, snapshot).await;
         ws
@@ -2253,4 +2259,392 @@ async fn v21_checklist_read_diet_filters_finished_omits_audit_and_compacts_updat
     );
     assert_eq!(mirrored["data"]["revision"], 3);
     assert_eq!(mirrored["data"]["audit"].as_array().unwrap().len(), 3);
+}
+
+const LIST: &str = "0d0a2e9c-5f0b-4d53-9a35-8a1c1b0a7e11";
+const ITEM: &str = "7f2b6a51-3c1e-4d2a-9b77-2d1f0c9e4a10";
+
+/// The list as Vitals sends it back after a write, with `items` left on it.
+fn list_after(revision: u64, items: Value) -> Value {
+    json!({
+        "formatVersion": 1, "id": LIST, "title": "Release", "workspace": "/work",
+        "createdAt": "2026-12-21T20:00:00Z", "updatedAt": "2026-12-21T21:00:00Z",
+        "finishedAt": null, "revision": revision, "items": items, "audit": []
+    })
+}
+
+/// Calls checklist_update and answers it on the Mac link with `after`. Returns the operation the
+/// Mac saw and the tool's result.
+async fn update_through(
+    relay: &Relay,
+    ws: &mut Link,
+    token: &str,
+    arguments: Value,
+    after: &Value,
+) -> (Value, Value) {
+    let mac = async {
+        let call = next_of_type(ws, "call").await;
+        write_frame(
+            ws,
+            json!({
+                "type": "result", "id": call["id"], "checklist": after,
+                "result": {"status": "ok", "data": after}
+            }),
+        )
+        .await;
+        call["operation"].clone()
+    };
+    let (result, operation) = tokio::join!(relay.tool(token, "checklist_update", arguments), mac);
+    (operation, result)
+}
+
+#[tokio::test]
+async fn a_web_chat_edits_and_removes_a_line_under_the_platform_of_its_sign_in() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    let line = |done: bool| json!([{"id": ITEM, "text": "Human: tick me", "done": done, "forHuman": true}]);
+    let edited =
+        json!([{"id": ITEM, "text": "Human: tick me today", "done": false, "forHuman": true}]);
+    for (token, chat, platform, forged) in [
+        (&claude, "opus-7k2p", "claude.ai", "gemini-web"),
+        (&gemini, "neon-7k2p", "gemini-web", "claude.ai"),
+    ] {
+        // Every action carries the platform of the token. What the caller claims about itself,
+        // under the relay's field name or another, never reaches the Mac.
+        for (action, item, wording, after) in [
+            ("add", "Human: tick me", None, line(false)),
+            ("check", ITEM, None, line(true)),
+            ("uncheck", ITEM, None, line(false)),
+            ("assign_human", ITEM, None, line(false)),
+            ("assign_agents", ITEM, None, line(false)),
+            ("edit", ITEM, Some("Human: tick me today"), edited.clone()),
+            ("remove", ITEM, None, json!([])),
+        ] {
+            let mut sent = json!({"chat": chat, "list": LIST, "action": action, "item": item});
+            if let Some(wording) = wording {
+                sent["text"] = json!(wording);
+            }
+            let mut arrives = sent.clone();
+            arrives["via"] = json!(platform);
+            for claim in ["via", "platform", "Via"] {
+                sent[claim] = json!(forged);
+            }
+            sent["human"] = json!(true);
+            sent["actor"] = json!({"name": "You", "human": true});
+            let (operation, result) =
+                update_through(&relay, &mut ws, token, sent, &list_after(4, after)).await;
+            assert_eq!(
+                operation,
+                json!({"name": "checklist_update", "arguments": arrives}),
+                "{action}"
+            );
+            let receipt = payload(&result);
+            if action == "remove" {
+                assert_eq!(
+                    receipt,
+                    json!({"id": LIST, "revision": 4, "itemID": ITEM, "removed": true})
+                );
+            } else {
+                assert_eq!(
+                    receipt,
+                    json!({"id": LIST, "revision": 4, "itemID": ITEM,
+                           "done": action == "check", "forHuman": true}),
+                    "{action}"
+                );
+            }
+        }
+    }
+
+    // A caller that claims no platform is not asked for one: the token still decides.
+    let (operation, result) = update_through(
+        &relay,
+        &mut ws,
+        &gemini,
+        json!({"chat": "neon-7k2p", "list": LIST, "action": "remove", "item": ITEM, "full": true}),
+        &list_after(5, json!([])),
+    )
+    .await;
+    assert_eq!(operation["arguments"]["via"], "gemini-web");
+    assert_eq!(payload(&result), list_after(5, json!([])));
+}
+
+#[tokio::test]
+async fn a_checklist_write_under_another_platforms_chat_name_is_refused() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+    let write = |chat: &str, action: &str| {
+        let mut call = json!({"chat": chat, "list": LIST, "action": action, "item": ITEM});
+        if action == "edit" {
+            call["text"] = json!("changed");
+        }
+        call
+    };
+
+    // Mail binds a name to its platform, and so does a checklist write.
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "by-mail"}))
+            .await,
+    );
+    let after = list_after(2, json!([{"id": ITEM, "text": "x", "done": true}]));
+    let (_, first) =
+        update_through(&relay, &mut ws, &claude, write("by-write", "check"), &after).await;
+    // The receipt says that this new name stands beside the chat's other inbox.
+    let note = payload(&first)["note"].as_str().unwrap().to_owned();
+    assert!(note.contains("by-mail"), "{note}");
+
+    for chat in ["by-mail", "by-write"] {
+        for action in ["check", "edit", "remove"] {
+            let refused = relay
+                .tool(&gemini, "checklist_update", write(chat, action))
+                .await;
+            assert_eq!(refused["isError"], true, "{chat} {action}");
+            assert_eq!(
+                text(&refused),
+                format!(
+                    "chat name '{chat}' is bound to platform 'claude.ai'; pick another chat name"
+                )
+            );
+        }
+    }
+    let mail = relay
+        .tool(&gemini, "mail_read", json!({"chat": "by-write"}))
+        .await;
+    assert_eq!(mail["isError"], true);
+
+    // The refused calls never reached the Mac: the next call it sees is the owner's.
+    let (operation, second) =
+        update_through(&relay, &mut ws, &claude, write("by-write", "check"), &after).await;
+    assert_eq!(operation["arguments"]["chat"], "by-write");
+    assert_eq!(operation["arguments"]["via"], "claude.ai");
+    assert!(payload(&second).get("note").is_none());
+}
+
+#[tokio::test]
+async fn a_checklist_write_the_mac_refuses_leaves_the_guard_against_switched_names_on() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+    let _ = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "first"}))
+            .await,
+    );
+    let write = json!({"chat": "second", "list": LIST, "action": "remove", "item": ITEM});
+
+    let mac = async {
+        let call = next_of_type(&mut ws, "call").await;
+        write_frame(
+            &mut ws,
+            json!({"type": "result", "id": call["id"],
+                   "result": {"status": "error", "message": "The checklist item could not be found."}}),
+        )
+        .await;
+    };
+    let (failed, ()) = tokio::join!(relay.tool(&claude, "checklist_update", write.clone()), mac);
+    assert_eq!(failed["isError"], true);
+    assert_eq!(text(&failed), "The checklist item could not be found.");
+    let wait = relay
+        .tool(
+            &claude,
+            "mail_wait",
+            json!({"chat": "second", "seconds": 1}),
+        )
+        .await;
+    assert_eq!(wait["isError"], true, "{wait}");
+    assert!(text(&wait).contains("unknown chat 'second'"));
+
+    // The write that goes through names the other inbox in its receipt.
+    let after = list_after(4, json!([]));
+    let (_, done) = update_through(&relay, &mut ws, &claude, write, &after).await;
+    let note = payload(&done)["note"].as_str().unwrap().to_owned();
+    assert!(note.contains("first"), "{note}");
+}
+
+#[tokio::test]
+async fn a_link_replaced_during_an_edit_says_the_change_may_have_been_made() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+    let edit =
+        json!({"chat": "alpha", "list": LIST, "action": "edit", "item": ITEM, "text": "new"});
+    let replace = async {
+        let _ = next_of_type(&mut ws, "call").await;
+        // An older Vitals takes over while the first link is still open.
+        relay.connect_v2().await
+    };
+    let (lost, mut older) = tokio::join!(
+        relay.tool(&claude, "checklist_update", edit.clone()),
+        replace
+    );
+    assert_eq!(lost["isError"], true);
+    assert!(
+        text(&lost).contains("may have been made"),
+        "{}",
+        text(&lost)
+    );
+
+    let refused = relay.tool(&claude, "checklist_update", edit).await;
+    assert!(text(&refused).contains("too old"), "{}", text(&refused));
+    let check = json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM});
+    let after = list_after(2, json!([{"id": ITEM, "text": "x", "done": true}]));
+    let (operation, _) = update_through(&relay, &mut older, &claude, check, &after).await;
+    assert_eq!(operation["arguments"]["action"], "check");
+}
+
+#[tokio::test]
+async fn a_vitals_without_checklist_edit_never_sees_edit_or_remove() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let edit =
+        json!({"chat": "alpha", "list": LIST, "action": "edit", "item": ITEM, "text": "new"});
+    let remove = json!({"chat": "alpha", "list": LIST, "action": "remove", "item": ITEM});
+    let check = json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM});
+    let after = list_after(2, json!([{"id": ITEM, "text": "x", "done": true}]));
+
+    let offline = relay.tool(&claude, "checklist_update", edit.clone()).await;
+    assert_eq!(offline["isError"], true);
+    assert_eq!(text(&offline), "the Mac is offline");
+
+    // A new Vitals, then one that was rolled back: each connect counts for itself.
+    for (snapshot, knows) in [
+        (json!({}), false),
+        (json!({"checklist_edit": false}), false),
+        (json!({"checklist_edit": true}), true),
+        (json!({"blob_max": BLOB_MAX}), false),
+    ] {
+        let mut ws = relay.connect_v2_naming(snapshot.clone()).await;
+        let _ = next_of_type(&mut ws, "hosted_roster").await;
+        for call in [&edit, &remove] {
+            if knows {
+                let (operation, _) =
+                    update_through(&relay, &mut ws, &claude, call.clone(), &after).await;
+                assert_eq!(operation["arguments"]["action"], call["action"]);
+                continue;
+            }
+            let refused = relay.tool(&claude, "checklist_update", call.clone()).await;
+            assert_eq!(refused["isError"], true, "{snapshot}");
+            assert!(text(&refused).contains("too old"), "{}", text(&refused));
+        }
+        // The first call an older Vitals sees is one it knows, on the same link.
+        let (operation, result) =
+            update_through(&relay, &mut ws, &claude, check.clone(), &after).await;
+        assert_eq!(operation["arguments"]["action"], "check", "{snapshot}");
+        assert_eq!(payload(&result)["done"], true);
+    }
+}
+
+#[tokio::test]
+async fn text_goes_with_edit_only_and_a_bad_edit_never_reaches_the_mac() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+    let call = |action: &str, item: &str, wording: Option<&str>| {
+        let mut call = json!({"chat": "alpha", "list": LIST, "action": action, "item": item});
+        if let Some(wording) = wording {
+            call["text"] = json!(wording);
+        }
+        call
+    };
+    let too_long = "x".repeat(MAX_TEXT + 1);
+    let only_edit = "text goes with edit only; add takes the wording in item";
+    let bad_wording = "invalid checklist item text";
+    for (arguments, error) in [
+        (
+            call("edit", ITEM, None),
+            "edit needs text, the item's new wording",
+        ),
+        (call("edit", ITEM, Some(" \n")), bad_wording),
+        (call("edit", ITEM, Some("a\0b")), bad_wording),
+        (call("edit", ITEM, Some(&too_long)), bad_wording),
+        (
+            call("edit", "Human: old", Some("new")),
+            "item must be a UUID",
+        ),
+        (call("remove", "Human: old", None), "item must be a UUID"),
+        (call("add", "a line", Some("new")), only_edit),
+        (call("check", ITEM, Some("new")), only_edit),
+        (call("uncheck", ITEM, Some("new")), only_edit),
+        (call("assign_human", ITEM, Some("new")), only_edit),
+        (call("assign_agents", ITEM, Some("new")), only_edit),
+        (call("remove", ITEM, Some("")), only_edit),
+        (call("delete", ITEM, None), "invalid tool arguments"),
+    ] {
+        let refused = relay
+            .tool(&claude, "checklist_update", arguments.clone())
+            .await;
+        assert_eq!(refused["isError"], true, "{arguments}");
+        assert_eq!(text(&refused), error, "{}", arguments["action"]);
+    }
+    let longest = "x".repeat(MAX_TEXT);
+    let after = list_after(3, json!([{"id": ITEM, "text": longest, "done": false}]));
+    let (operation, _) = update_through(
+        &relay,
+        &mut ws,
+        &claude,
+        call("edit", ITEM, Some(&longest)),
+        &after,
+    )
+    .await;
+    assert_eq!(operation["arguments"]["text"], longest.as_str());
+}
+
+#[tokio::test]
+async fn changes_and_history_name_the_platform_a_web_chat_wrote_from() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut list = list_after(3, json!([{"id": ITEM, "text": "x", "done": true}]));
+    let event = |revision: u64, actor: Value| json!({"revision": revision, "date": "2026-12-21T21:00:00Z", "actor": actor, "action": "checked", "itemID": ITEM});
+    let click = event(1, json!({"name": "You", "human": true}));
+    let web = event(
+        2,
+        json!({"name": "cloud-neon-7k2p", "human": true, "via": "gemini-web"}),
+    );
+    let agent = event(3, json!({"name": "worker8", "human": false}));
+    list["audit"] = json!([click, web, agent]);
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklists": [list], "checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    let changes = payload(
+        &relay
+            .tool(
+                &claude,
+                "checklist_changes",
+                json!({"list": LIST, "revision": 0}),
+            )
+            .await,
+    );
+    assert_eq!(changes["data"]["events"], json!([click, web]));
+    let shown = payload(
+        &relay
+            .tool(
+                &claude,
+                "checklist_show",
+                json!({"list": LIST, "include_audit": true}),
+            )
+            .await,
+    );
+    assert_eq!(shown["data"]["audit"], json!([click, web, agent]));
 }

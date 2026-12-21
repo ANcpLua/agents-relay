@@ -36,6 +36,13 @@ pub const RULES_NOT_MIRRORED: &str = "The Mac has not sent its rules to the rela
     nothing to read. Go on with the rules in this connector's instructions, say that you could not \
     read the Mac's rules, and call mac_rules again before your next job.";
 const TIMEOUT: &str = "the Mac did not answer before the deadline";
+/// The answer to a checklist write that was on its way when the link ended: unlike with
+/// `OFFLINE`, the Mac may have made it.
+const LINK_LOST_DURING_WRITE: &str = "the link to the Mac ended before it answered, so the change \
+    may have been made; look at the list before you repeat it";
+/// The answer to `edit` and `remove` while the connected Vitals doesn't know them.
+pub const VITALS_WITHOUT_EDIT: &str = "the Mac's Vitals is too old to edit or remove a checklist \
+    item, so nothing was changed; add, check, uncheck and assign work";
 /// Why a long message queued for the Mac went back to its sender: the Vitals that connected takes
 /// at most `max` bytes in a call, as its snapshot said (`MAX_TEXT` when it said nothing).
 fn too_long_for_vitals(max: usize) -> String {
@@ -138,6 +145,17 @@ enum Event {
     ConsumeCode(Uuid, Reply<bool>),
 }
 
+/// What a snapshot says about the Vitals that sent it. An older Vitals leaves out what it
+/// doesn't know.
+#[derive(Default)]
+pub struct VitalsBuild {
+    pub version: u8,
+    /// The longest mail text it takes in a call; without it (before 2026-12-11) `MAX_TEXT`.
+    pub blob_max: Option<usize>,
+    /// It takes the checklist actions `edit` and `remove` (since 2026-12-21).
+    pub checklist_edit: bool,
+}
+
 #[derive(Clone)]
 pub struct Broker(mpsc::Sender<Event>);
 
@@ -180,13 +198,10 @@ impl Broker {
         answer.await.ok()
     }
 
-    /// `blob_max` is what the snapshot named: the longest mail text that Vitals takes in a
-    /// call. A Vitals from before 2026-12-11 names none and takes `MAX_TEXT`.
     pub async fn connect(
         &self,
         id: Uuid,
-        version: u8,
-        blob_max: Option<usize>,
+        vitals: VitalsBuild,
         output: mpsc::Sender<ToMac>,
         checklists: Vec<Checklist>,
         roster: Vec<Value>,
@@ -194,8 +209,12 @@ impl Broker {
         let (replaced, cancel) = oneshot::channel();
         let link = Connection {
             id,
-            version,
-            text_max: blob_max.unwrap_or(MAX_TEXT).clamp(MAX_TEXT, BLOB_MAX),
+            version: vitals.version,
+            text_max: vitals
+                .blob_max
+                .unwrap_or(MAX_TEXT)
+                .clamp(MAX_TEXT, BLOB_MAX),
+            checklist_edit: vitals.checklist_edit,
             output,
             _replaced: replaced,
         };
@@ -363,6 +382,9 @@ struct LiveMailMeta {
 }
 
 struct ChecklistUpdateMeta {
+    chat: String,
+    via: Platform,
+    client: ClientTag,
     action: ChecklistAction,
     item: String,
     full: bool,
@@ -373,7 +395,7 @@ enum InFlight {
         deadline: Instant,
         reply: Reply<ToolResult>,
         mail: Option<LiveMailMeta>,
-        checklist: Option<ChecklistUpdateMeta>,
+        checklist: Option<Box<ChecklistUpdateMeta>>,
     },
     PendingDrain {
         deadline: Instant,
@@ -421,6 +443,8 @@ struct Connection {
     version: u8,
     /// The longest mail text this Vitals takes in a call (`MAX_TEXT` before 2026-12-11).
     text_max: usize,
+    /// It knows `edit` and `remove`; the relay sends them to no other.
+    checklist_edit: bool,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
 }
@@ -966,7 +990,7 @@ impl State {
                 deadline,
                 reply,
                 mail,
-                ..
+                checklist,
             } = entry
             {
                 if let Some(meta) = mail
@@ -990,7 +1014,11 @@ impl State {
                     );
                     self.settle(id, deadline, reply, Ok(receipt));
                 } else {
-                    let _ = reply.send(Err(OFFLINE.into()));
+                    let error = match checklist {
+                        Some(_) => LINK_LOST_DURING_WRITE,
+                        None => OFFLINE,
+                    };
+                    let _ = reply.send(Err(error.into()));
                 }
             }
         }
@@ -1074,18 +1102,29 @@ impl State {
                 list,
                 action,
                 item,
+                text,
                 full,
+                ..
             } => {
-                let meta = ChecklistUpdateMeta {
+                if let Err(err) = self.admit_checklist_update(&chat, via, &action, now_ts) {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+                let meta = Box::new(ChecklistUpdateMeta {
+                    chat: chat.clone(),
+                    via,
+                    client: client.clone(),
                     action: action.clone(),
                     item: item.clone(),
                     full,
-                };
+                });
                 let wire_op = Operation::ChecklistUpdate {
                     chat,
                     list,
                     action,
                     item,
+                    text,
+                    via: Some(via.as_str().into()),
                     full: false,
                 };
                 self.forward_direct(id, deadline, wire_op, None, Some(meta), reply, now_ts);
@@ -1162,6 +1201,50 @@ impl State {
                 );
             }
         }
+    }
+
+    /// Opens or refreshes the hosted inbox `chat` for a write from `via`, which binds the name to
+    /// that platform, and tells the Mac when its roster changed. The note names other active inboxes
+    /// of the platform when this one is new: one conversation may have switched names.
+    fn use_inbox(
+        &mut self,
+        chat: &str,
+        via: Platform,
+        now_ts: i64,
+    ) -> Result<Option<String>, String> {
+        let recent = if via.is_known() && !self.store.inbox_exists(chat, now_ts) {
+            self.store.recent_platform_inboxes(via, chat, now_ts)
+        } else {
+            Vec::new()
+        };
+        let touch = self.store.touch_inbox_status(chat, via, now_ts)?;
+        if touch.roster_changed {
+            self.push_hosted_roster(now_ts);
+        }
+        Ok(
+            (touch.created_new && !recent.is_empty())
+                .then(|| format_drift_note(chat, via, &recent)),
+        )
+    }
+
+    /// Whether a checklist write may go to the Mac: no other platform uses the chat name, as for
+    /// mail, because Vitals records the write under that name as Alexander's own, and the connected
+    /// Vitals knows the action. The write takes the name only once the Mac made it
+    /// (`finalize_direct_result`): a failed one must not open an inbox, or `mail_wait` would no
+    /// longer warn a chat that switched names.
+    fn admit_checklist_update(
+        &self,
+        chat: &str,
+        via: Platform,
+        action: &ChecklistAction,
+        now_ts: i64,
+    ) -> Result<(), String> {
+        self.store.check_inbox_access(chat, via, now_ts)?;
+        let link = self.connection.as_ref().ok_or(OFFLINE)?;
+        if action.needs_checklist_edit() && !link.checklist_edit {
+            return Err(VITALS_WITHOUT_EDIT.into());
+        }
+        Ok(())
     }
 
     /// Records a hosted message for `GET /confirm` before it can reach the Mac. A caller that gets
@@ -1374,23 +1457,13 @@ impl State {
             }
         }
 
-        let recent_same_platform = if via.is_known() && !self.store.inbox_exists(&chat, now_ts) {
-            self.store.recent_platform_inboxes(via, &chat, now_ts)
-        } else {
-            Vec::new()
-        };
-        let touch = match self.store.touch_inbox_status(&chat, via, now_ts) {
-            Ok(outcome) => outcome,
+        let drift_note = match self.use_inbox(&chat, via, now_ts) {
+            Ok(note) => note,
             Err(err) => {
                 let _ = reply.send(Err(err));
                 return;
             }
         };
-        if touch.roster_changed {
-            self.push_hosted_roster(now_ts);
-        }
-        let drift_note = (touch.created_new && !recent_same_platform.is_empty())
-            .then(|| format_drift_note(&chat, via, &recent_same_platform));
 
         // Optional supersede of an earlier open request owned by `chat` (checked after idempotency
         // replay so retries never re-cancel).
@@ -1749,23 +1822,13 @@ impl State {
             }
         }
 
-        let recent_same_platform = if via.is_known() && !self.store.inbox_exists(&chat, now_ts) {
-            self.store.recent_platform_inboxes(via, &chat, now_ts)
-        } else {
-            Vec::new()
-        };
-        let touch = match self.store.touch_inbox_status(&chat, via, now_ts) {
-            Ok(outcome) => outcome,
+        let drift_note = match self.use_inbox(&chat, via, now_ts) {
+            Ok(note) => note,
             Err(err) => {
                 let _ = reply.send(Err(err));
                 return;
             }
         };
-        if touch.roster_changed {
-            self.push_hosted_roster(now_ts);
-        }
-        let drift_note = (touch.created_new && !recent_same_platform.is_empty())
-            .then(|| format_drift_note(&chat, via, &recent_same_platform));
 
         let req_info = self.store.lookup_request(&reply_id);
         let (thread_opt, hop_opt) = match &req_info {
@@ -1972,7 +2035,7 @@ impl State {
         deadline: Instant,
         operation: Operation,
         mail: Option<LiveMailMeta>,
-        checklist: Option<ChecklistUpdateMeta>,
+        checklist: Option<Box<ChecklistUpdateMeta>>,
         reply: Reply<ToolResult>,
         now_ts: i64,
     ) {
@@ -2218,15 +2281,27 @@ impl State {
         &mut self,
         result: Outcome,
         mail: Option<LiveMailMeta>,
-        checklist: Option<ChecklistUpdateMeta>,
+        checklist: Option<Box<ChecklistUpdateMeta>>,
         now_ts: i64,
     ) -> ToolResult {
         match result {
             Outcome::Ok { mut data } => {
-                if let Some(meta) = checklist
-                    && !meta.full
-                {
-                    return Ok(compact_checklist_receipt(&data, &meta.action, &meta.item));
+                if let Some(meta) = checklist {
+                    if !meta.full {
+                        data = compact_checklist_receipt(&data, &meta.action, &meta.item);
+                    }
+                    // Another platform can have taken the name since the write went out. The write
+                    // stands, so the receipt says it instead of an error.
+                    let note = self
+                        .use_inbox(&meta.chat, meta.via, now_ts)
+                        .unwrap_or_else(Some);
+                    self.note_client(&meta.chat, meta.via, &meta.client);
+                    if let Some(note) = note
+                        && let Some(obj) = data.as_object_mut()
+                    {
+                        obj.insert("note".into(), json!(note));
+                    }
+                    return Ok(data);
                 }
                 if let Some(meta) = mail {
                     if self.is_v2_connected() {
@@ -2714,7 +2789,9 @@ fn compact_checklist_receipt(data: &Value, action: &ChecklistAction, item_arg: &
         ChecklistAction::Check
         | ChecklistAction::Uncheck
         | ChecklistAction::AssignHuman
-        | ChecklistAction::AssignAgents => items.and_then(|arr| {
+        | ChecklistAction::AssignAgents
+        | ChecklistAction::Edit
+        | ChecklistAction::Remove => items.and_then(|arr| {
             arr.iter().find(|it| {
                 it.get("id")
                     .and_then(Value::as_str)
@@ -2741,6 +2818,11 @@ fn compact_checklist_receipt(data: &Value, action: &ChecklistAction, item_arg: &
         }
     } else if !matches!(action, ChecklistAction::Add) {
         receipt.insert("itemID".into(), json!(item_arg));
+    }
+    if matches!(action, ChecklistAction::Remove) {
+        // Said from the list the Mac sent back, not from the call.
+        let gone = items.is_some() && matched_item.is_none();
+        receipt.insert("removed".into(), json!(gone));
     }
     if let Some(finished) = data.get("finishedAt")
         && !finished.is_null()
@@ -2912,6 +2994,65 @@ fn changes(list: &Checklist, cursor: u64) -> ToolResult {
 mod tests {
     use super::*;
     use crate::protocol::HOP_LIMIT;
+
+    /// A Vitals whose snapshot names its version and nothing else.
+    fn vitals(version: u8) -> VitalsBuild {
+        VitalsBuild {
+            version,
+            ..VitalsBuild::default()
+        }
+    }
+
+    /// The checklist call that `via` makes, as a Vitals of `build` gets it.
+    async fn checklist_call(build: VitalsBuild, via: Platform) -> Value {
+        let broker = Broker::start();
+        let (output, mut mailbox) = mpsc::channel(16);
+        let _replaced = broker
+            .connect(Uuid::new_v4(), build, output, vec![], vec![])
+            .await
+            .unwrap();
+        let operation = Operation::ChecklistUpdate {
+            chat: "alpha".into(),
+            list: Uuid::new_v4(),
+            action: ChecklistAction::Remove,
+            item: Uuid::new_v4().to_string(),
+            text: None,
+            via: None,
+            full: false,
+        };
+        tokio::spawn(async move { broker.call_as(via, operation).await });
+        loop {
+            if let ToMac::Call { operation, .. } = mailbox.recv().await.unwrap() {
+                return serde_json::to_value(operation).unwrap()["arguments"].clone();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checklist_write_from_an_unknown_platform_says_so_and_a_v1_link_gets_no_platform() {
+        let build = |version| VitalsBuild {
+            checklist_edit: true,
+            ..vitals(version)
+        };
+        let unknown = checklist_call(build(VERSION_V2), Platform::Unknown).await;
+        assert_eq!(unknown["via"], "unknown");
+        let v1 = checklist_call(build(VERSION_V1), Platform::ClaudeAi).await;
+        assert!(v1.get("via").is_none());
+    }
+
+    #[test]
+    fn a_remove_receipt_says_gone_only_when_the_macs_list_no_longer_holds_the_item() {
+        let item = Uuid::new_v4().to_string();
+        let receipt = |data: Value| {
+            compact_checklist_receipt(&data, &ChecklistAction::Remove, &item)["removed"].clone()
+        };
+        assert_eq!(receipt(json!({"items": []})), true);
+        assert_eq!(
+            receipt(json!({"items": [{"id": item, "done": false}]})),
+            false
+        );
+        assert_eq!(receipt(json!({"revision": 3})), false);
+    }
 
     /// A live v2 send whose call is in flight, as `handle_mail_send` leaves it.
     fn in_flight_send(
@@ -3242,7 +3383,7 @@ mod tests {
         let old = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let replaced = broker
-            .connect(old, VERSION_V1, None, output, vec![], vec![])
+            .connect(old, vitals(VERSION_V1), output, vec![], vec![])
             .await
             .unwrap();
         let request = tokio::spawn({
@@ -3263,7 +3404,7 @@ mod tests {
         let replacement = Uuid::new_v4();
         let (output, mut new_mailbox) = mpsc::channel(16);
         let _replacement = broker
-            .connect(replacement, VERSION_V1, None, output, vec![], vec![])
+            .connect(replacement, vitals(VERSION_V1), output, vec![], vec![])
             .await
             .unwrap();
         assert!(replaced.await.is_err());
@@ -3288,7 +3429,7 @@ mod tests {
         let conn_id = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(conn_id, VERSION_V2, None, output, vec![], vec![])
+            .connect(conn_id, vitals(VERSION_V2), output, vec![], vec![])
             .await
             .unwrap();
         // Drain initial hosted_roster frame.
@@ -3383,7 +3524,7 @@ mod tests {
         let broker = Broker::start();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(Uuid::new_v4(), VERSION_V2, None, output, vec![], vec![])
+            .connect(Uuid::new_v4(), vitals(VERSION_V2), output, vec![], vec![])
             .await
             .unwrap();
         let req = tokio::spawn({
@@ -3501,7 +3642,7 @@ mod tests {
         // Capacity 1 so we can deterministically fill the outgoing link buffer.
         let (output, mut mailbox) = mpsc::channel(1);
         let _replaced = broker
-            .connect(conn_id, VERSION_V2, None, output.clone(), vec![], vec![])
+            .connect(conn_id, vitals(VERSION_V2), output.clone(), vec![], vec![])
             .await
             .unwrap();
         // Drain initial hosted_roster.
@@ -3589,6 +3730,7 @@ mod tests {
             id: Uuid::new_v4(),
             version: VERSION_V2,
             text_max: BLOB_MAX,
+            checklist_edit: true,
             output: tx,
             _replaced: replaced,
         };
@@ -3696,6 +3838,7 @@ mod tests {
             id: Uuid::new_v4(),
             version: VERSION_V2,
             text_max: BLOB_MAX,
+            checklist_edit: true,
             output: tx2,
             _replaced: replaced2,
         });
@@ -3761,6 +3904,7 @@ mod tests {
             id: Uuid::new_v4(),
             version: VERSION_V2,
             text_max: BLOB_MAX,
+            checklist_edit: true,
             output: tx,
             _replaced: replaced,
         });

@@ -780,7 +780,8 @@ fn passphrase_page(redirect: &str, status: StatusCode, notice: Option<&str>) -> 
         Html(format!(
             "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
              <title>Agents Relay</title><h1>Connect to Agents Relay</h1>{notice}\
-             <p>{app} asks to read Vitals checklists, edit items and use agent mail. \
+             <p>{app} asks to read Vitals checklists, add, edit and remove their items and use agent mail. \
+             What it writes counts on your Mac as your own word. \
              After you authorize, the browser returns to <code>{address}</code>.</p>\
              <p><strong>Type the passphrase only if you started this connection yourself, just now, in {product}.</strong> \
              If a link someone sent you opened this page, close it.</p>\
