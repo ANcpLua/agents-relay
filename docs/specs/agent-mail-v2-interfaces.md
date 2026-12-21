@@ -231,7 +231,8 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
        }
      }
      ```
-3. **`hosted_roster`** (sent on every v2 connect and on every hosted inbox create/update/expire):
+3. **`hosted_roster`** (sent on every v2 connect, when a hosted inbox is created, bound to a platform or expires, when its unread count or open
+   requests change, and when a call moves its `last_call_at` into a new 15-minute step, `HOSTED_RECENCY_STEP_SECS`, since 2026-12-21):
    ```json
    {
      "type": "hosted_roster",

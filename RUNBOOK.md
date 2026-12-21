@@ -111,12 +111,14 @@ old build closes it on the `rules` frame, and reconnects within seconds.
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `4386078` on 2026-12-20 (deployment `4bec9613`,
-   03:29 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `8c66eef` on 2026-12-21 (deployment `2ef3d114`,
+   17:10 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `2f8ead1` (deployment `b23ee4bb`, 2026-12-15 22:00 CET) ran before
-   it and predates v2.1 (`mail_cancel`, `mail_send.replaces`, `macOnline`-paused `recipient_gone`
+   carry that deploy's time. `4386078` (deployment `4bec9613`, 2026-12-20 03:29 CET) ran before
+   it; it pushes no `hosted_roster` when a hosted chat calls again after two idle hours with
+   nothing unread or open, so Vitals keeps that chat hidden. `2f8ead1` (deployment `b23ee4bb`,
+   2026-12-15 22:00 CET) ran before that and predates v2.1 (`mail_cancel`, `mail_send.replaces`, `macOnline`-paused `recipient_gone`
    reaping, read-diet projections on `mail_roster`/`checklist_show`/`checklist_update`, and
    `unread_count`/`open_requests` in `hosted_roster`). `b3996e1` (deployment `e94b0096`, 2026-12-15 17:42 CET) ran before
    it and differs in one sentence of the connector instructions, which points to the Outbox spec.
