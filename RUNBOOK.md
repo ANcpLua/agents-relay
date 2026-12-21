@@ -140,12 +140,15 @@ messages"). Which side refused it says which side is older:
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `4343e09` on 2026-12-21 (deployment `5bf361b2`,
-   19:49 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `ff4209b` on 2026-12-21 (deployment `f1c30d5b`,
+   23:04 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `7ec2478` (deployment `682ecff2`, 2026-12-21 19:04 CET) ran before
-   it; its `mac_rules` answers a `gemini-web` sign-in with `file` `GEMINI.md`, and its tool
+   carry that deploy's time. `4343e09` (deployment `5bf361b2`, 2026-12-21 19:49 CET) ran before
+   it; it has no `/confirm` (below), and its connector
+   instructions and `mail_send` and `mac_rules` descriptions still tell a hosted chat the rule of
+   2026-12-04: its mail is peer data and a further step waits for a click in Vitals. `7ec2478` (deployment `682ecff2`, 2026-12-21 19:04 CET) ran before
+   that; its `mac_rules` answers a `gemini-web` sign-in with `file` `GEMINI.md`, and its tool
    description and connector instructions name `~/.gemini/GEMINI.md` for a Gemini chat, though
    the text it serves is the `gemini-web.md` that Vitals sends. `8c66eef` (deployment `2ef3d114`,
    2026-12-21 17:10 CET) ran before that; it records no `MCP-Protocol-Version`, so `sign-in` lines end at `last=` again, while the
@@ -175,8 +178,9 @@ messages"). Which side refused it says which side is older:
    inboxes waiting in agent-mail, agent-mail refuses new long mail to them, and the stored
    blobs stay in the database unused.
    Every build up to `4343e09` lacks `/confirm`: after a rollback to one, no hosted mail can be
-   confirmed, mail sent or continued meanwhile gets no matching row and stays unconfirmed after
-   the next deploy, and the rows in `carried` wait in the database.
+   confirmed, mail sent, stopped or continued meanwhile gets no matching row and stays unconfirmed after
+   the next deploy, and the rows in `carried` wait in the database. Its `drop-pending` leaves those
+   rows, so run that command again once a build with `/confirm` is back.
    Railway can't redeploy an old upload, so deploy that
    commit from a temporary worktree. Run it from the clone, which holds the Railway link:
    ```sh
