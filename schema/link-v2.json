@@ -21,6 +21,15 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "rulesFile": {
+      "type": "object",
+      "required": ["platform", "text"],
+      "description": "Since 2026-12-08: one of the Mac's two instruction files as Vitals read it, served by mac_rules (RulesFile in src/protocol.rs). The relay stores it only for platform claude.ai or gemini-web and a text that is not blank, holds no NUL and has at most 16000 bytes (is_valid_text); otherwise it keeps the earlier one.",
+      "properties": {
+        "platform": { "type": "string", "description": "claude.ai for ~/.claude/CLAUDE.md; gemini-web for ~/.config/hosted-rules/gemini-web.md since Vitals 2d8de40 (2026-12-16), agy's ~/.gemini/GEMINI.md before; the relay ignores any other value." },
+        "text": { "type": "string" }
+      }
+    },
     "hostedInbox": {
       "type": "object",
       "required": ["name", "address", "via", "last_call_at"],
@@ -162,11 +171,25 @@
             "version": { "type": "integer", "enum": [1, 2] },
             "checklists": { "type": "array" },
             "roster": { "type": "array" },
+            "rules": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/rulesFile" },
+              "description": "Absent from a Vitals older than 2026-12-08, which leaves the stored rules as they are."
+            },
             "blob_max": {
               "type": "integer",
               "minimum": 0,
               "description": "Since 2026-12-11: the longest mail text this Vitals takes in a mail_send or mail_reply call (262144). Absent: 16000, and the relay refuses a longer hosted send itself."
             }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "rules"],
+          "description": "The Mac's rules again, after one of the two files changed on disk. A build before 2026-12-08 closes the link on this frame.",
+          "properties": {
+            "type": { "const": "rules" },
+            "rules": { "type": "array", "items": { "$ref": "#/$defs/rulesFile" } }
           }
         },
         {
