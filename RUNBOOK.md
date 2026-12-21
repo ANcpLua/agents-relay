@@ -61,18 +61,23 @@ The relay has no live link from Vitals.
 
 ### `mac_rules` returns no file or an old one
 
-`mac_rules` serves `~/.claude/CLAUDE.md` and `~/.gemini/GEMINI.md` from the relay's database
-(README, "The Mac's rules"). Its `mirroredAt` is the time Vitals last sent the file, at connect
-or after a change on disk.
+`mac_rules` serves `~/.claude/CLAUDE.md` and `~/.config/hosted-rules/gemini-web.md` from the
+relay's database (README, "The Mac's rules"); Vitals sends the second since `2d8de40`
+(2026-12-16), agy's `~/.gemini/GEMINI.md` before. Its `mirroredAt` is the time Vitals last sent
+the file, at connect or after a change on disk.
 
-1. Compare its `sha256` with `shasum -a 256 ~/.claude/CLAUDE.md` (or `~/.gemini/GEMINI.md`).
+1. Compare its `sha256` with `shasum -a 256 ~/.claude/CLAUDE.md` (or
+   `~/.config/hosted-rules/gemini-web.md`).
    Equal hashes with an old `mirroredAt` only mean that the link has been up since then.
 2. Different hashes, or "The Mac has not sent its rules": the Vitals log (quick checks) names a
-   file it did not push, because it is missing, not UTF-8 or over 16,000 bytes, and the
+   file it did not push, because it is missing or unreadable, not a regular file, empty, not
+   UTF-8 (a NUL counts as that) or over 16,000 bytes (`HostedRules.swift` in Vitals), and the
    **Hosted agents** menu shows the same. The dotfiles hold both files under that limit
    (`tests/test_instruction_budget.py`); fix the file there, not here.
 3. Nothing in the log: the installed Vitals predates the push (before 2026-12-08). Run
-   `./install.sh` in `~/RiderProjects/vitals`.
+   `./install.sh` in `~/RiderProjects/vitals`. The same fix holds when the log's
+   `Rules pushed to the relay:` line names `~/.gemini/GEMINI.md`: that Vitals predates `2d8de40`
+   (2026-12-16) and sends agy's file to Gemini chats.
 
 A rollback to a build before `mac_rules` (section 2, step 3) removes it from the connector.
 Vitals then loses the link once each time one of the two files changes, because the old build
@@ -218,8 +223,9 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `mail_roster` and `mac_rules` keep answering from the last stored mirror (read in the code
    on 2026-12-08). Turning it on again waits for Alexander. Cutting the link therefore does
    not take the two rules files back: every signed-in connector still reads the last copy of
-   `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`, which hold Alexander's name, paths and
-   working agreement and no secret (scanned 2026-12-08). A sign-out (step 2)
+   `~/.claude/CLAUDE.md` or `~/.config/hosted-rules/gemini-web.md`, which hold Alexander's
+   name, paths and working agreement and no secret (scanned 2026-12-08; `gemini-web.md`, sent
+   since 2026-12-16, scanned 2026-12-21). A sign-out (step 2)
    ends that access for a connector. To take the files back from the relay itself, run this
    once the link is off, or Vitals sends them again at its next connect:
    `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-rules`.

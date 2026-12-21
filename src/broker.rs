@@ -2362,7 +2362,7 @@ impl State {
     fn read_rules(&self, via: Platform) -> ToolResult {
         let file = match via {
             Platform::ClaudeAi => "CLAUDE.md",
-            Platform::GeminiWeb => "GEMINI.md",
+            Platform::GeminiWeb => "gemini-web.md",
             Platform::Unknown => return Err(RULES_UNKNOWN_PLATFORM.into()),
         };
         let rules = self
@@ -3056,7 +3056,7 @@ mod tests {
         assert_eq!(claude["text"], "for Claude");
         assert_eq!(claude["macOnline"], false);
         let gemini = read(Platform::GeminiWeb).unwrap();
-        assert_eq!(gemini["file"], "GEMINI.md");
+        assert_eq!(gemini["file"], "gemini-web.md");
         assert_eq!(gemini["text"], "for Gemini");
         assert_eq!(read(Platform::Unknown).unwrap_err(), RULES_UNKNOWN_PLATFORM);
         assert!(state.store.load_mac_rules("unknown").is_none());

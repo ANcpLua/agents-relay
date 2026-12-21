@@ -548,7 +548,8 @@ pub struct ChecklistActor {
 }
 
 /// One of the Mac's two instruction files as Vitals read it from its installed path:
-/// `~/.claude/CLAUDE.md` for platform `claude.ai`, `~/.gemini/GEMINI.md` for `gemini-web`.
+/// `~/.claude/CLAUDE.md` for platform `claude.ai`, `~/.config/hosted-rules/gemini-web.md` for
+/// `gemini-web` (since Vitals 2d8de40, 2026-12-16; agy's `~/.gemini/GEMINI.md` before).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RulesFile {
     pub platform: String,

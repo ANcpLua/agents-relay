@@ -778,14 +778,14 @@ async fn mac_rules_serves_the_callers_file_offline_and_keeps_it_when_a_push_is_t
                 .tool(
                     &claude,
                     "mac_rules",
-                    json!({"platform": "gemini-web", "file": "GEMINI.md", "path": "/etc/passwd"}),
+                    json!({"platform": "gemini-web", "file": "gemini-web.md", "path": "/etc/passwd"}),
                 )
                 .await,
         );
         assert_eq!(asked_for_other["file"], "CLAUDE.md");
         assert_eq!(asked_for_other["text"], claude_rules);
         let theirs = payload(&relay.tool(&gemini, "mac_rules", json!({})).await);
-        assert_eq!(theirs["file"], "GEMINI.md");
+        assert_eq!(theirs["file"], "gemini-web.md");
         assert_eq!(theirs["platform"], "gemini-web");
         assert_eq!(theirs["text"], gemini_rules);
         assert_eq!(theirs["sha256"], sha256_hex(gemini_rules));

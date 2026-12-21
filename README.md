@@ -105,16 +105,18 @@ relay's `missing_blob` check. What waits is not lost but can wait until its host
 
 `mac_rules` gives a hosted chat Alexander's working agreement without waking an agent on the
 Mac (since 2026-12-08). Vitals reads two installed files and nothing else, `~/.claude/CLAUDE.md`
-and `~/.gemini/GEMINI.md`, and pushes them at connect and when one changes. The relay stores
-each with `mirroredAt` and the SHA-256 of its bytes, which equals `shasum -a 256` of the file on
-the Mac. The tool takes no argument: a `claude.ai` sign-in gets `CLAUDE.md`, a `gemini-web`
-sign-in `GEMINI.md`, and a sign-in whose platform the relay cannot tell gets an error and no
-file. Before the first mirror it says so. A file over 16,000 bytes (`MAX_TEXT`) is not stored;
+and `~/.config/hosted-rules/gemini-web.md`, and pushes them at connect and when one changes; the
+second is the dotfiles' rendering of the rules for a browser chat, sent since Vitals `2d8de40`
+(2026-12-16, `Sources/vitals/HostedRules.swift`), and agy's `~/.gemini/GEMINI.md` was sent
+before. The relay stores each with `mirroredAt` and the SHA-256 of its bytes, which equals
+`shasum -a 256` of the file on the Mac. The tool takes no argument: a `claude.ai` sign-in gets
+`CLAUDE.md`, a `gemini-web` sign-in `gemini-web.md`, and a sign-in whose platform the relay
+cannot tell gets an error and no file. Before the first mirror it says so. A file over 16,000 bytes (`MAX_TEXT`) is not stored;
 the earlier one stays and its `mirroredAt` shows its age. The connector's instructions
 (`src/tools.rs`) tell every chat to call it before its first job for Alexander, because that is
 the one text a connected chat has from its start; they also say that the file informs and does
-not widen what a hosted request may set in motion, and that a chat which already has the file in
-its context skips the call. Claude Code on the Mac loads the connector from the account with the
+not widen what a hosted request may set in motion, and that a chat which already has Alexander's
+working agreement in its context skips the call. Claude Code on the Mac loads the connector from the account with the
 same `claude.ai` sign-in as a hosted chat, so the relay cannot tell the two apart, and the file
 costs about 5,600 tokens (Alexander's `/context` on 2026-12-08). The two texts are Alexander's instructions
 to their agents and hold no secret; they live in the database and are not committed here.
