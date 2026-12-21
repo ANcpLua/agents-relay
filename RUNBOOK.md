@@ -74,6 +74,10 @@ or after a change on disk.
 3. Nothing in the log: the installed Vitals predates the push (before 2026-12-08). Run
    `./install.sh` in `~/RiderProjects/vitals`.
 
+A rollback to a build before `mac_rules` (section 2, step 3) removes it from the connector.
+Vitals then loses the link once each time one of the two files changes, because the old build
+closes it on the `rules` frame, and reconnects within seconds.
+
 ### A long message does not arrive or `mail_blob` finds nothing
 
 Since 2026-12-11 a text over 16,000 UTF-8 bytes crosses the relay as a blob (README, "Long
@@ -97,10 +101,6 @@ messages"). Which side refused it says which side is older:
    and no stored mail names it any more, or it went between agents on the Mac only, where
    `agent-mail blob <sha256>` prints it. "has no inbox on the relay" means the chat name is not
    one of that conversation's inboxes: pass the name its `mail_read` uses.
-
-A rollback to a build before this tool (section 2, step 3) removes `mac_rules` from the
-connector. Vitals then loses the link once each time one of the two files changes, because the
-old build closes it on the `rules` frame, and reconnects within seconds.
 
 ## 2. The relay is down or failing
 
@@ -235,7 +235,11 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
    `platform`, first and last token) and one `inbox cloud-<chat>` line for each hosted inbox a
    signed-in client used since that build, naming the client. Since 2026-12-21 each `sign-in`
    line ends with `protocol=<revision> since=<time>`, the `MCP-Protocol-Version` that client
-   last sent on `/mcp` and since when (`protocol=none` until it sends one). A `@cloud-<chat>` sender leads from its inbox line to its
+   last sent on `/mcp` and since when (`protocol=none` until it sends one). Only a value of
+   the form `YYYY-MM-DD` counts; the relay notes it before it answers, so a revision it refuses
+   shows too, and it skips the note while its event queue is full. One line stands for one
+   client UUID, and claude.ai chats, Cowork and Claude Code share the `claude.ai` sign-in
+   (README, "OAuth"). A `@cloud-<chat>` sender leads from its inbox line to its
    client and from there to the app. The same app ID is on the passphrase page and in the
    `oauth authorize …` and `oauth token issued …` lines of `railway logs`.
    - To end **every** connector sign-in, rotate `SIGNING_KEY`:

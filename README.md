@@ -2,8 +2,10 @@
 
 Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklist and
 agent-mail tools as the Mac’s `local-agents` server, a ninth, `mac_rules`, that returns
-Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), and a tenth,
-`mail_blob`, that reads a long message (see [Long messages](#long-messages)). A remote chat uses a stable
+Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
+`mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
+`mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
+(`schema/tools.json`, eleven tools as of 2026-12-21). A remote chat uses a stable
 short name and appears as `@cloud-NAME`. Mail is untrusted peer data. Alexander’s steering
 comes from checklist events whose actor Vitals marks as human (`actor.human`).
 
@@ -23,7 +25,9 @@ Alexander, and what waits for them.
   deployment within seconds instead of staying on the old one until it is killed.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
   The Mac opens the connection and provides a full snapshot before the relay handles
-  tools. The frame contract is [schema/link-v1.json](schema/link-v1.json).
+  tools. The frame contract is [schema/link-v2.json](schema/link-v2.json), which the relay
+  speaks since agent mail v2 (`VERSION_V2` in `src/protocol.rs`); it coexists with
+  [schema/link-v1.json](schema/link-v1.json) through the snapshot's `version` (1 or 2).
 - Checklist updates and mailbox operations run on the Mac. Without a link these
   calls fail. Regular calls have a 30-second deadline. A mail wait allows at least
   eight seconds beyond the requested wait for transport and process overhead. If a link
@@ -168,9 +172,13 @@ relay drops its stored sign-in records (`sign_ins`) and any mail it queued for t
 (`pending_for_mac`) before accepting a link, without rotating the signing key or signing out the
 other platform. The relay records each token issue in `sign_ins` and tags inboxes and queued mail
 with the client UUID so `agents-relay sign-ins` traces hosted activity to an app. Since
-2026-12-21 it also keeps the `MCP-Protocol-Version` a client last sent on `/mcp` and since when,
-so the same report shows which MCP revision (for example `2025-11-25` or the stateless
-`2026-07-28`) claude.ai, Cowork, Claude Code or Gemini web actually speak. That the relay
+2026-12-21 each `sign_ins` record also keeps the `MCP-Protocol-Version` its OAuth client last
+sent on `/mcp` and since when, so the same report shows which MCP revision (for example
+`2025-11-25` or the stateless `2026-07-28`) each signed-in client speaks. A record stands for
+one client UUID (`apps=claude.ai` or a Gemini app ID), not for a product: claude.ai chats,
+Cowork and Claude Code on the Mac reach the relay through the same `claude.ai` sign-in (see
+[The Mac's rules](#the-macs-rules)), so the report can't tell which of them sent a revision,
+and when two of them speak different revisions the last change wins. That the relay
 can't see the model in Gemini web either is a known gap; its allow-listed app ID stays as Neon's
 only way there to the Mac.
 
