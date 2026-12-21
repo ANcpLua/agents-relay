@@ -118,12 +118,15 @@ messages"). Which side refused it says which side is older:
    old deployment before the new one starts, and a new build that fails its health check leaves
    the relay down instead of falling back. When hosted chats report "the Mac is offline" or
    server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `7ec2478` on 2026-12-21 (deployment `682ecff2`,
-   19:04 CET). Whoever deploys writes the new commit into this line once its quick checks
+   the one that ran before the failed deploy: `4343e09` on 2026-12-21 (deployment `5bf361b2`,
+   19:49 CET). Whoever deploys writes the new commit into this line once its quick checks
    pass, so the line names the running build when a later deploy fails. Before you use it,
    compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `8c66eef` (deployment `2ef3d114`, 2026-12-21 17:10 CET) ran before
-   it; it records no `MCP-Protocol-Version`, so `sign-in` lines end at `last=` again, while the
+   carry that deploy's time. `7ec2478` (deployment `682ecff2`, 2026-12-21 19:04 CET) ran before
+   it; its `mac_rules` answers a `gemini-web` sign-in with `file` `GEMINI.md`, and its tool
+   description and connector instructions name `~/.gemini/GEMINI.md` for a Gemini chat, though
+   the text it serves is the `gemini-web.md` that Vitals sends. `8c66eef` (deployment `2ef3d114`,
+   2026-12-21 17:10 CET) ran before that; it records no `MCP-Protocol-Version`, so `sign-in` lines end at `last=` again, while the
    `protocol` and `protocol_since` columns it doesn't know stay in the database. `4386078` (deployment `4bec9613`,
    2026-12-20 03:29 CET) ran before that; it pushes no `hosted_roster` when a hosted chat calls again after two idle hours with
    nothing unread or open, so Vitals keeps that chat hidden. `2f8ead1` (deployment `b23ee4bb`,
