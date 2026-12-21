@@ -390,7 +390,7 @@ struct State {
     recipient_absent_secs: HashMap<String, i64>,
     cancelled_in_flight: HashSet<String>,
     hosted_roster_pushed: bool,
-    last_hosted_roster_sig: Vec<(String, String, i64, i64)>,
+    last_hosted_roster_sig: Vec<HostedRosterSig>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
     calls: HashMap<Uuid, InFlight>,
     /// Ok answers of calls that ended at or after their deadline, kept for the caller's Cancel.
@@ -696,8 +696,9 @@ impl State {
         if !self.is_v2_connected() {
             return;
         }
-        let inboxes = self.store.hosted_roster(now_ts);
-        let sig = hosted_roster_sig(&inboxes);
+        let rows = self.store.hosted_roster_detailed(now_ts);
+        let sig = hosted_roster_sig(&rows);
+        let inboxes = rows.into_iter().map(|row| row.entry).collect();
         if self.send_v2_frame(ToMac::HostedRoster {
             inboxes,
             blob_max: BLOB_MAX,
@@ -711,11 +712,12 @@ impl State {
         if !self.is_v2_connected() || !self.hosted_roster_pushed {
             return;
         }
-        let inboxes = self.store.hosted_roster(now_ts);
-        let sig = hosted_roster_sig(&inboxes);
+        let rows = self.store.hosted_roster_detailed(now_ts);
+        let sig = hosted_roster_sig(&rows);
         if sig == self.last_hosted_roster_sig {
             return;
         }
+        let inboxes = rows.into_iter().map(|row| row.entry).collect();
         if self.send_v2_frame(ToMac::HostedRoster {
             inboxes,
             blob_max: BLOB_MAX,
@@ -2499,17 +2501,20 @@ impl State {
     }
 }
 
-fn hosted_roster_sig(
-    inboxes: &[crate::protocol::HostedInboxEntry],
-) -> Vec<(String, String, i64, i64)> {
-    inboxes
-        .iter()
-        .map(|entry| {
+/// Name, platform, unread count, open requests and recency step of each hosted inbox: what Vitals
+/// shows or hides a hosted row by. Without the step a chat that called again after two idle hours
+/// with nothing unread or open stayed hidden in Vitals (2026-12-21).
+type HostedRosterSig = (String, String, i64, i64, i64);
+
+fn hosted_roster_sig(rows: &[crate::store::HostedRosterRow]) -> Vec<HostedRosterSig> {
+    rows.iter()
+        .map(|row| {
             (
-                entry.name.clone(),
-                entry.via.clone(),
-                entry.unread_count,
-                entry.open_requests,
+                row.entry.name.clone(),
+                row.entry.via.clone(),
+                row.unread_count,
+                row.open_requests,
+                crate::store::recency_step(row.last_call_ts),
             )
         })
         .collect()
@@ -3592,6 +3597,55 @@ mod tests {
         }
         assert!(saw_cancel);
         drop(rx);
+    }
+
+    #[tokio::test]
+    async fn hosted_chat_calling_again_after_idle_hours_reaches_the_mac() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let t0 = 1_796_800_000;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (replaced, _cancel) = oneshot::channel();
+        state.connection = Some(Connection {
+            id: Uuid::new_v4(),
+            version: VERSION_V2,
+            text_max: BLOB_MAX,
+            output: tx,
+            _replaced: replaced,
+        });
+        state
+            .store
+            .touch_inbox("idle-chat", Platform::ClaudeAi, t0)
+            .unwrap();
+        state.push_hosted_roster(t0);
+        assert!(matches!(rx.try_recv(), Ok(ToMac::HostedRoster { .. })));
+
+        // Nothing unread, nothing open: before 2026-12-21 the touch and the signature both ignored
+        // the new last_call_at, and Vitals kept the row hidden as idle.
+        let back = t0 + HOSTED_ACTIVE_WINDOW_SECS + 600;
+        assert!(matches!(
+            state.handle_wait_start("idle-chat", Platform::ClaudeAi, back),
+            WaitCheck::Wait(_)
+        ));
+        let Ok(ToMac::HostedRoster { inboxes, .. }) = rx.try_recv() else {
+            panic!("expected a hosted_roster frame after the chat called again");
+        };
+        assert_eq!(inboxes[0].last_call_at, Store::fmt_ts(back));
+        assert_eq!((inboxes[0].unread_count, inboxes[0].open_requests), (0, 0));
+
+        // A new step that no touch pushed (a full queue, here a direct store touch) leaves the
+        // old signature, so the next maybe_push sends it.
+        let later = back + crate::protocol::HOSTED_RECENCY_STEP_SECS;
+        state
+            .store
+            .touch_inbox("idle-chat", Platform::ClaudeAi, later)
+            .unwrap();
+        state.maybe_push_hosted_roster(later);
+        let Ok(ToMac::HostedRoster { inboxes, .. }) = rx.try_recv() else {
+            panic!("expected maybe_push_hosted_roster to send the new recency step");
+        };
+        assert_eq!(inboxes[0].last_call_at, Store::fmt_ts(later));
+        state.maybe_push_hosted_roster(later + 60);
+        assert!(rx.try_recv().is_err(), "no push within one step");
     }
 
     #[test]

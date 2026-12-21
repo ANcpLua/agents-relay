@@ -9,9 +9,10 @@ use uuid::Uuid;
 use crate::{
     oauth::Platform,
     protocol::{
-        HOP_LIMIT, HostedInboxEntry, KEY_CONFLICT_ERROR, OutboundAckStatus, OutboundBlob,
-        PENDING_TTL_SECS, RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS,
-        is_valid_chat_name, named_blob, normalize_target, preview_line,
+        HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry, KEY_CONFLICT_ERROR,
+        OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS, RELEASED_NOTE, REQUEST_TTL_SECS,
+        RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name, named_blob, normalize_target,
+        preview_line,
     },
 };
 
@@ -377,7 +378,7 @@ impl Store {
                     created_new: true,
                 })
             }
-            Some((owner, _)) if owner.is_empty() => {
+            Some((owner, last)) if owner.is_empty() => {
                 let bound = if via.is_known() { via.as_str() } else { "" };
                 self.conn
                     .execute(
@@ -386,11 +387,11 @@ impl Store {
                     )
                     .map_err(|e| format!("store error: {e}"))?;
                 Ok(TouchOutcome {
-                    roster_changed: !bound.is_empty(),
+                    roster_changed: !bound.is_empty() || new_recency_step(last, now),
                     created_new: false,
                 })
             }
-            Some((owner, _)) if via.is_known() && owner == via.as_str() => {
+            Some((owner, last)) if via.is_known() && owner == via.as_str() => {
                 self.conn
                     .execute(
                         "UPDATE inboxes SET last_call_at = ?2 WHERE name = ?1",
@@ -398,7 +399,7 @@ impl Store {
                     )
                     .map_err(|e| format!("store error: {e}"))?;
                 Ok(TouchOutcome {
-                    roster_changed: false,
+                    roster_changed: new_recency_step(last, now),
                     created_new: false,
                 })
             }
@@ -502,13 +503,6 @@ impl Store {
             .ok()
             .flatten()
             .is_some_and(|last| now - last <= PENDING_TTL_SECS)
-    }
-
-    pub fn hosted_roster(&self, now: i64) -> Vec<HostedInboxEntry> {
-        self.hosted_roster_detailed(now)
-            .into_iter()
-            .map(|row| row.entry)
-            .collect()
     }
 
     pub fn hosted_roster_detailed(&self, now: i64) -> Vec<HostedRosterRow> {
@@ -1963,6 +1957,16 @@ impl Store {
     }
 }
 
+/// The `HOSTED_RECENCY_STEP_SECS` step a hosted chat's last call falls in; the hosted roster is
+/// pushed again when it changes.
+pub fn recency_step(ts: i64) -> i64 {
+    ts.div_euclid(HOSTED_RECENCY_STEP_SECS)
+}
+
+fn new_recency_step(last: i64, now: i64) -> bool {
+    recency_step(last) != recency_step(now)
+}
+
 fn save_blob_in(conn: &Connection, sha256: &str, text: &str, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO blobs(sha256, text, bytes, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -2423,6 +2427,22 @@ mod tests {
         assert!(swept.failures.is_empty());
         assert_eq!(message_count(&store, "alpha"), 0);
         assert!(!store.inbox_exists("alpha", after));
+    }
+
+    #[test]
+    fn touch_reports_a_roster_change_once_per_recency_step() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_796_800_500; // 200 s into a 15-minute step
+        let changed = |now| store.touch_inbox("beta", Platform::ClaudeAi, now).unwrap();
+        assert!(changed(t0), "a new inbox changes the roster");
+        assert!(!changed(t0 + 60), "a call in the same step does not");
+        assert!(changed(t0 + HOSTED_RECENCY_STEP_SECS), "the next step does");
+        let back = t0 + crate::protocol::HOSTED_ACTIVE_WINDOW_SECS + 2 * HOSTED_RECENCY_STEP_SECS;
+        assert!(
+            changed(back),
+            "a chat calling again after two idle hours does"
+        );
+        assert!(!changed(back + 30));
     }
 
     fn offer(key: Uuid, text: &str) -> OutboundInput {

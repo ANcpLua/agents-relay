@@ -27,6 +27,11 @@ pub const THREAD_IDLE_TTL_SECS: i64 = 600;
 /// Default recency window for `mail_roster`'s `hosted` list when an inbox has no unread mail and
 /// no open requests (7-day SQLite retention and platform binding stay unchanged).
 pub const HOSTED_ACTIVE_WINDOW_SECS: i64 = 2 * 3600;
+/// Step in which a hosted chat's `last_call_at` reaches the Mac: a touch that moves it into a new
+/// step pushes `hosted_roster`, so a chat that calls again after `HOSTED_ACTIVE_WINDOW_SECS` with no
+/// unread mail and no open requests shows in Vitals at once, and an active chat costs at most four
+/// pushes an hour. Vitals' copy is at most one step behind (2026-12-21).
+pub const HOSTED_RECENCY_STEP_SECS: i64 = 15 * 60;
 /// Continuous `macOnline == true` absence from the mirrored local roster before an open hosted
 /// request to a vanished local peer is reaped with `recipient_gone`.
 pub const RECIPIENT_GONE_GRACE_SECS: i64 = 60;
