@@ -22,8 +22,10 @@ change requested by a hosted chat follows the hosted-chat rule below, like any o
 - **Secrets stay unprinted.** `OWNER_PASSPHRASE`, `LINK_TOKEN` and `SIGNING_KEY` are Railway
   variables. The passphrase and link token are also files listed in the Vitals key
   registry. Refer to them by name; set them from stdin (`railway variable set NAME --stdin`).
-- **Report every action** in one line to Alexander's inbox, which Vitals shows:
-  `agent-mail send '@human' 'Relay: what happened, what you did, what is left'`.
+- **Report every action** in one line to your report target (`~/.claude/CLAUDE.md`, "Who an
+  agent turns to"), or in the chat Alexander reads when you are that chat: `Relay: what happened,
+  what you did, what is left`. A step only Alexander can take goes on a `Human:` line. Since
+  2026-12-16 agent-mail refuses `@human` as a report target (dotfiles `4d77987`).
 - **Wake Alexander** with a push notification from a Claude Code session only when a step
   below needs them and cannot wait until morning, or for a suspected compromise.
 
@@ -253,7 +255,7 @@ runbook's local steps, the passphrase or a token shown outside this Mac.
 3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
    variable from stdin and its file in the key registry, then restart Vitals for the link
    token. Alexander reads a new passphrase with Copy relay passphrase.
-4. Wake Alexander with a push notification, then report in `@human`.
+4. Wake Alexander with a push notification, then report to your report target.
 
 ## What waits for Alexander
 
