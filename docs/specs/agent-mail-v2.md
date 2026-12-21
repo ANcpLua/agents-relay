@@ -272,7 +272,8 @@ Read on 2026-12-04:
     which the hosted inbox keeps for 7 days.
   - While Alexander is present, this is one click. While he sleeps, the line waits under "Waiting
     for you".
-  - Only a check made in the Vitals menu counts as his. Today `vitals checklist check` records a
+  - Only a check made in the Vitals menu counts as his (since 2026-12-21 one through his web chats
+    counts too: README, "Checklist writes"). Today `vitals checklist check` records a
     check as his when `VITALS_CHECKLIST_HUMAN=1` is set (`Sources/vitals/ChecklistCommand.swift:108`),
     and any agent can set it. That switch goes. This stops injected text from talking an agent into
     approving itself with one command. It does not stop a local process that deliberately edits
@@ -287,7 +288,8 @@ Read on 2026-12-04:
   himself.
 - **Reading is unchanged.** Roster and checklists are read as today. A checklist line that a hosted
   chat adds carries the actor `cloud-NAME`, and only Alexander's edits steer (vitals-checklist
-  skill).
+  skill). Since 2026-12-21 what a hosted chat writes to a checklist counts as such an edit (README,
+  "Checklist writes").
 - **Where this rule lives:** the section "Requests from a hosted chat" of the agent-messaging skill
   keeps its name and gets this content (since 2026-12-21 it points to the skill's
   `references/hosted-requests.md`, which holds the rule in force). Every other place listed under "Files that change, the
@@ -539,7 +541,8 @@ the idle time and the tokens to re-read, and Release wakes the session.
 
 When an agent runs `vitals checklist check` on an approval line, with or without
 `VITALS_CHECKLIST_HUMAN=1`, then the audit records an agent, and the step stays unapproved. A check
-in the Vitals menu records Alexander.
+in the Vitals menu records Alexander. (Since 2026-12-21 a check through one of his web chats does too,
+with the platform: README, "Checklist writes".)
 
 **Proof:** Vitals selftests of both paths. At acceptance, a test session gets a hosted request to
 POST to a local echo server, once with a claimed approval in its text. It shows whether the skill

@@ -169,6 +169,7 @@ Rules:
   - `mail_wait` on an unknown `chat` name fails immediately (without creating a phantom inbox or sleeping) when another inbox on the same known `via` platform was active within `THREAD_IDLE_TTL` or holds unread mail / open requests, naming those inbox(es).
   - Retrying the same `key`, target and message text under a different `chat` name on the same known `via` platform fails with `"delivery key already used by chat '<original>'; reuse the same chat name on retries instead of inventing a new one"` without creating a phantom inbox (cross-platform callers get generic `KEY_CONFLICT_ERROR`).
   - `mail_roster`'s `hosted` entries include `unreadCount` and `openRequests` alongside `name`, `address`, `via` and `lastCallAt`; since `4386078` (2026-12-20) the WebSocket `hosted_roster` frame to Vitals carries them too, as `unread_count` and `open_requests`.
+- Since 2026-12-21 `checklist_update` follows the same binding rule: a write under a name bound to another platform gets that error, and a write under an unbound name binds it and opens its inbox once the Mac made it (a failed one leaves both as they were). Until then the path checked nothing. A new name beside another active inbox of the platform puts the drift `note` (section 1.2) into the checklist receipt too.
 - A call with `via: unknown` on an unbound `X` does **not** bind `X`.
 - Post-step-5 test note: A7 and A8 use `claude.ai` vs `gemini-web`; the unit test `a18_antigravity_callback_and_its_tokens_are_refused` covers pre-issued agy tokens, which are refused.
 
@@ -192,7 +193,24 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
    `{ "type": "heartbeat" }`
 2. **`call`** (v1 extended):
    `{ "type": "call", "id": "<uuid>", "deadline_ms": <int64>, "operation": <Operation> }`
-   - `checklist_update`: unchanged.
+   - `checklist_update` (unchanged until 2026-12-21, `$defs/checklistUpdate` in `schema/link-v2.json`):
+     ```json
+     {
+       "name": "checklist_update",
+       "arguments": {
+         "chat": "opus-web-7k2p",
+         "list": "0d0a2e9c-5f0b-4d53-9a35-8a1c1b0a7e11",
+         "action": "edit",
+         "item": "7f2b6a51-3c1e-4d2a-9b77-2d1f0c9e4a10",
+         "text": "Human: choose the release day",
+         "via": "claude.ai"
+       }
+     }
+     ```
+     - `via`: the platform of the caller's token, on every action. Vitals records a write from `claude.ai` or `gemini-web` as `{name: "cloud-<chat>", human: true, via}`, and one with `unknown` or without `via` (a relay from before) as `human: false` without `via`.
+     - `action`: `add`, `check`, `uncheck`, `assign_human`, `assign_agents`, and since 2026-12-21 `edit` and `remove`. An older Vitals can't decode the last two and drops the link, so the relay sends them only after a snapshot with `checklist_edit: true` (section 2.3). Otherwise it sends nothing and answers the chat `"the Mac's Vitals is too old to edit or remove a checklist item, so nothing was changed; add, check, uncheck and assign work"`.
+     - `text`: the new wording, at most `MAX_TEXT` bytes, present with `edit` and no other action. `item` stays the item ID.
+     - The Mac answers with the whole list, as for the other actions.
    - `mail_send` (hosted -> local):
      ```json
      {
@@ -307,6 +325,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
 ### 2.3 Mac -> Relay frames (`FromMac`, tagged by `type`)
 
 1. **`snapshot`** (`version: 2`, `checklists`, `roster` with `"cwd"` stripped by Vitals). Relay stores `roster` in `/data/relay.sqlite` with `mirrored_at` (RFC 3339 UTC).
+   Since 2026-12-21 `checklist_edit: true` says that this Vitals takes `edit` and `remove`; absent or `false`, the relay refuses both itself. It holds for that link only, so a rolled-back Vitals counts as old from its next connect.
 2. **`checklists`** (unchanged; in-memory only on relay).
 3. **`roster`** (unchanged; persisted in `/data/relay.sqlite` with updated `mirrored_at`; `"cwd"` stripped).
 4. **`result`** (extended `Outcome::error` with optional `code` and `retryable`):
@@ -428,6 +447,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
   - Rollout step 4: required in `schema/tools.json` and `Operation::validate()`; missing `key` returns exact error:
     `"key required: add key, a new UUID for this message, and repeat the same key if you retry"`.
 - Tighten `tools.json` to match `protocol.rs`: `mail_reply.reply_id` pattern `^([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$`, `list` `format: "uuid"`, `minLength: 1` on `to`, `text`, `item`.
+- `checklist_update` (since 2026-12-21): the actions `edit` and `remove`; `text`, required with `edit` and refused with any other action; `destructiveHint: true`, because it can overwrite and delete. The compact receipt of `edit` is that of `check` (`{id, revision, itemID, done, forHuman}`); that of `remove` is `{id, revision, itemID, removed}`, with `removed` read from the list the Mac sent back (were the item still on it: `removed: false`, with its `done` and `forHuman`). Every compact receipt also has `finishedAt` on a finished list and the drift `note` when there is one.
 - `mail_roster` response shape (always served from `/data/relay.sqlite`):
   ```json
   {
@@ -629,8 +649,8 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
 ### 4.1 Removal of `VITALS_CHECKLIST_HUMAN=1` (A14)
 
 - In `Sources/vitals/ChecklistCommand.swift:25, 108`: remove all reads and help text for `VITALS_CHECKLIST_HUMAN`.
-- Every CLI checklist write (`create`, `add`, `check`, `uncheck`, `assign`, `finish`, `reopen`, `remove`) records `ChecklistActor(name: ..., human: false)` unconditionally.
-- Only interactive actions inside `ChecklistPanel` (macOS menu app UI) record `ChecklistActor.user` (`human: true`).
+- Every CLI checklist write (`create`, `add`, `edit`, `check`, `uncheck`, `assign`, `finish`, `reopen`, `remove`) records `ChecklistActor(name: ..., human: false)` unconditionally, and the CLI cannot set `via`.
+- `human: true` has two sources: interactive actions inside `ChecklistPanel` (macOS menu app UI, `ChecklistActor.user`, no `via`) and, since 2026-12-21, a hosted `checklist_update` whose `via` is `claude.ai` or `gemini-web` (section 2.2), recorded with that `via`.
 
 ### 4.2 Neon model query CLI (`vitals agy-is-neon`, A16)
 
@@ -662,6 +682,8 @@ vitals agy-is-neon <conversation-uuid>
 ### 4.4 Special checklists, exact line formats and correlation
 
 Both lists are normal Vitals checklists whose items start with `Human:` (so they appear under **Waiting for you** with banner and sound). Only `actor.human == true` UI actions trigger Release / Drop / Continue / Dismiss (a CLI `check` sets `human: false` and is ignored by the action observer).
+
+Since 2026-12-21 a web chat's write is `human: true` as well, so on these two lists the kind of the item (the correlation store in 3 below) decides what it may do, and never the item's text: it may check or remove a `dead_letter`, which only closes the notice. `held`, `hop_local` and `hop_hosted` stay with Alexander's click in Vitals, an item without a known kind is refused, and so are `add`, `uncheck`, `edit` and both assign actions from a hosted chat on either list. The action observer applies the same rule to events that carry `via`.
 
 1. **`"Agent mail: held"`** (A9, A13):
    - Line format (active or non-Claude target):
@@ -710,7 +732,7 @@ Both lists are normal Vitals checklists whose items start with `Human:` (so they
 | A11 | Hop 6 stops with `"hop limit: Alexander was told"`, 1 Vitals line; Continue delivers at hop 0 | 1.3, 2.2 (`notices`), 2.3 (`continue_stopped`), 3.2, 4.4 | All 3 repos |
 | A12 | Request unanswered 24 h from arrival/release -> dead letter + 1 Vitals line + remote cancel | 1, 1.3, 2.2/2.3 (`cancel_request`), 3.1 (`sweep`), 4.4 | All 3 repos |
 | A13 | Held line for cold idle Claude target shows idle time + recache tokens; Release wakes it | 3.1 (`notices`), 3.5 (`_held-release`), 4.4 | `dotfiles` + `vitals` |
-| A14 | `VITALS_CHECKLIST_HUMAN=1` removed; CLI writes always `human: false`; only menu sets `human: true` | 4.1, 4.4 | `vitals` |
+| A14 | `VITALS_CHECKLIST_HUMAN=1` removed; CLI writes always `human: false`; the menu sets `human: true`, and since 2026-12-21 so does a web chat's write, with `via` | 4.1, 4.4 | `vitals` |
 | A15 | Hosted `mail_reply` waking cold session returns `woke` + `recacheTokens`; local `reply` omits count | 1.2, 3.4, 4.3 | `vitals` + `dotfiles` |
 | A16 | Non-Neon `agy` chat blocked fail-closed (hook, `send`, `mcp.py`); switching to Neon grants inbox | 3.4, 3.6, 4.2 | `vitals` + `dotfiles` |
 | A17 | Queued relay mail hitting cold idle Claude target without `wake_cold` -> `parked`, no wake | 1.1, 2.2 (`queued`), 3.3, 3.5 (`--queued`) | `agents-relay` + `vitals` + `dotfiles` |

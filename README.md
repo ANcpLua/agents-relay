@@ -1,7 +1,8 @@
 # Agents Relay
 
 Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklist and
-agent-mail tools as the Mac’s `local-agents` server, a ninth, `mac_rules`, that returns
+agent-mail tools as the Mac’s `local-agents` server (whose `checklist_update` only adds, checks
+and unchecks), a ninth, `mac_rules`, that returns
 Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
 `mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
 `mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
@@ -9,7 +10,9 @@ Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
 short name and appears as `@cloud-NAME`. Mail between agents is untrusted peer data. A request
 from Alexander's web chats counts as their own word since 2026-12-21, and the relay can confirm
 that a message came from one (see [Confirming hosted mail](#confirming-hosted-mail)). On
-checklists, Alexander's steering is the events whose actor Vitals marks as human (`actor.human`).
+checklists, Alexander's steering is the events whose actor Vitals marks as human (`actor.human`):
+their clicks in Vitals and, with `actor.via`, what their web chats write (see
+[Checklist writes](#checklist-writes)).
 
 For incidents, see [RUNBOOK.md](RUNBOOK.md): what an agent on the Mac does without waking
 Alexander, and what waits for them.
@@ -118,8 +121,8 @@ curl -sS https://agents.otel.cc/confirm/<chat>/<id>/<sha256>
 and not the short body. The answers are in
 [the interface contract](docs/specs/agent-mail-v2-interfaces.md), section 2.6. The endpoint needs
 no sign-in: a caller must already know the UUID and the hash, and the answer holds no text. The
-other half of the check is agent-mail asking for each hosted message it shows; as of 2026-12-21 it
-is being built in the dotfiles and goes in after this relay is deployed.
+other half of the check is agent-mail on the Mac: since 2026-12-21 (dotfiles `85d4981`) it asks for
+each hosted message it shows an agent and puts the answer into the record's `relay` field.
 
 - **Written** by the handlers of an authenticated `mail_send` and `mail_reply`, before the message
   goes out live or is queued. If the row can't be written, the call fails and nothing goes out. A
@@ -137,10 +140,10 @@ is being built in the dotfiles and goes in after this relay is deployed.
 What a confirmation does not show:
 
 - **Which program used the sign-in.** Claude Code on the Mac loads this connector with the same
-  `claude.ai` sign-in as a hosted chat, so mail a local session sends through it confirms too. As
-  of 2026-12-21 an `interoception` hook that keeps local sessions off the connector's `mail_send`,
-  `mail_reply` and `checklist_update` is being built. A local process that uses a web chat's
-  sign-in another way, such as by driving the browser, still confirms.
+  `claude.ai` sign-in as a hosted chat, so mail a local session sends through it would confirm too.
+  Since 2026-12-21 the `relay` guard of `interoception` (dotfiles `bfe51c5`) stops local Claude Code
+  sessions from calling the connector's `mail_send`, `mail_reply` and `checklist_update`. A local
+  process that uses a web chat's sign-in another way, such as by driving the browser, still confirms.
 - **That Alexander made the sign-in.** As of 2026-12-21 processes of Alexander's user can read the
   owner passphrase, so mail from a sign-in one of them made would confirm too; such a sign-in shows
   as a client of its own in `agents-relay sign-ins`.
@@ -150,6 +153,47 @@ What a confirmation does not show:
   A broadcast names everyone, so it confirms in every inbox.
 - **That the Mac is intact.** Processes there run as Alexander's user, so one of them can alter
   agent-mail or the names in `mail.sqlite` by which it resolves `to` and `asker`.
+
+## Checklist writes
+
+A web chat writes to a Vitals checklist with `checklist_update`: `add`, `check`, `uncheck`,
+`assign_human`, `assign_agents` and, since 2026-12-21, `edit`, which replaces the item's wording with
+`text` (adding or dropping the `Human:` at its start moves the item to Alexander or back to the
+agents), and `remove`. Since the same day such a write counts on the Mac as Alexander's own, on
+`Human:` lines too. It can, because claude.ai and Gemini Web ask Alexander before each write, also
+with all tools allowed (Alexander, 2026-12-21, from a test the day before). `schema/tools.json`
+marks the tool as writing and destructive; a change that makes that question go away takes away what
+the rule rests on.
+
+- **Platform:** the relay stamps `via` on the call from the signed token, as for mail, and drops what
+  a caller sends under that name. Vitals records a write from `claude.ai` or `gemini-web` as
+  `{name: cloud-<chat>, human: true, via}` and any other as `human: false` without `via`. An event
+  with `human: true` and no `via` is Alexander's click in Vitals.
+- **Chat name:** a name belongs to the platform that first used it, until 7 days after its last call.
+  Since 2026-12-21 that holds for a checklist write as for mail: a write under another platform's name
+  is refused. A write that the Mac made takes the name and opens the chat's inbox, so the chat then
+  shows in `mail_roster`; when it opens a new one beside another active inbox of the platform, the
+  receipt has a `note` that names it.
+- **Receipt:** `edit` answers like `check`. `remove` answers `{id, revision, itemID, removed}`, and
+  `finishedAt` or a `note` where the others do, with `removed: true` when the list the Mac sent back no longer holds the item. When the link ends before
+  the Mac answered, the error says that the change may have been made: read the list before a retry.
+- **Older Vitals:** one that doesn't know `edit` and `remove` can't decode them and drops the link. The
+  relay passes them on only to a Vitals whose snapshot says `checklist_edit: true`, and otherwise
+  answers that the Mac's Vitals is too old.
+- **The two lists Vitals keeps for agent mail:** Vitals decides there by the kind of line. A web chat
+  may check or remove a dead letter, which only closes a notice. Held mail and mail stopped at the hop
+  limit wait for Alexander's click in Vitals.
+
+What a web chat's write doesn't show:
+
+- **That a chat with that question made it.** A Claude Code cloud session shares the `claude.ai`
+  sign-in, runs in auto mode without the question, and an orchestrator on the Mac can wake it. The
+  relay can't tell it from a claude.ai chat (`clientInfo` is optional and self-reported), so its
+  writes count too. A session that started its turn treats them as its own work.
+- **That nothing on the Mac made it.** A process that uses a web chat's sign-in or drives the browser
+  writes as that chat. Processes there run as Alexander's user and could also edit the checklist
+  files directly.
+- **That the chat understood Alexander.** The list's history says which chat did what.
 
 ## The Mac's rules
 
