@@ -27,9 +27,10 @@ change requested by a hosted chat follows the hosted-chat rule below.
   `SendMessage`, a trigger (`RemoteTrigger`, seen 2026-11-30) or the browser, is that session's own
   work, though its mail confirms. So does mail that a local process sends with a web chat's
   sign-in or its own (README, "Confirming hosted mail").
-- **Secrets stay unprinted.** `OWNER_PASSPHRASE`, `LINK_TOKEN` and `SIGNING_KEY` are Railway
-  variables. The passphrase and link token are also files listed in the Vitals key
-  registry. Refer to them by name; set them from stdin (`railway variable set NAME --stdin`).
+- **Secrets stay unprinted.** `OWNER_PASSPHRASE`, `LINK_TOKEN` and `SIGNING_KEY` are secrets of the
+  Fly app; `fly secrets list -a agents-relay` shows their names. The passphrase and link token are
+  also files listed in the Vitals key registry. Refer to them by name; set them from stdin
+  (`fly secrets set NAME=- -a agents-relay`).
 - **Report every action** in one line to your report target (`~/.claude/CLAUDE.md`, "Who an
   agent turns to"), or in the chat Alexander reads when you are that chat: `Relay: what happened,
   what you did, what is left`. A step only Alexander can take goes on a `Human:` line. Since
@@ -41,10 +42,9 @@ change requested by a hosted chat follows the hosted-chat rule below.
 
 ```sh
 curl -sS -w '\n%{http_code}\n' https://agents.otel.cc/health   # build sha + 200 = relay up
-cd ~/RiderProjects/agents-relay
-railway deployment list | head -4                      # SUCCESS, REMOVING, FAILED
-railway logs --lines 50                                # process output, "agents-relay stopping"
-railway logs --http --since 1h --filter '@path:/link'  # Vitals links, logged when they end
+fly status -a agents-relay                             # one machine, started, its check passing
+fly releases -a agents-relay --image | head -4         # newest first, with each release's image
+fly logs -a agents-relay --no-tail | tail -50          # process output, "agents-relay stopping"
 curl -sS -w '\n%{http_code}\n' "https://agents.otel.cc/confirm/$chat/$id/$sha256"  # hosted mail
 pgrep -fl 'Vitals.app/Contents/MacOS/vitals bar'       # Vitals running
 defaults read dev.ancplua.vitals HostedAgentsEnabled   # 1 = Alexander turned the link on
@@ -53,6 +53,7 @@ defaults read dev.ancplua.vitals HostedAgentsEnabled   # 1 = Alexander turned th
 ```
 
 Use `/usr/bin/log`: in zsh, `log` is a builtin that lists logins and prints nothing useful.
+Fly's log holds no HTTP requests (looked on 2026-12-22), so the Mac link shows in Vitals' log.
 Vitals logs why each link closed ("receiving stopped", "no pong within five seconds of a
 network change", "stopped") and when a ping kept it ("kept after a network change").
 
@@ -65,8 +66,9 @@ hash a long message names, or that of the exact text with its line breaks
   reply ID and `asker` the inbox that asked, or `null` when the relay can't tell.
   A `via` of `unknown` is no known platform and carries no authority.
 - 404 with `{"carried":false}`: the relay has no such row. That is also so for mail it took before
-  the build with `/confirm`, rows past 15 days, and a platform or app whose rows were dropped
-  (section 4).
+  the build with `/confirm`, rows past 15 days, a platform or app whose rows were dropped
+  (section 4), and mail from between 16:06 CET on 2026-12-22, when the store was copied from
+  Railway, and the relay's start on Fly at 18:22.
 - 404 without that body: the build predates `/confirm`. 400: a malformed `chat`, `id` or `sha256`.
   503: the relay's database failed.
 
@@ -160,93 +162,87 @@ with `vitals checklist` on the Mac records an agent's write again.
 
 ## 2. The relay is down or failing
 
-**Since 2026-12-22 the relay runs on Fly.io** (app `agents-relay`, Frankfurt, one machine, volume `relay_data`),
-because the Railway plan was cancelled that day. The `railway` commands below describe the old host. On Fly:
-`fly logs -a agents-relay --no-tail`, `fly status -a agents-relay`, `fly machine restart <id> -a agents-relay`.
-Deploy from a clean export of the commit, with `deployment/build` stamped as below, by
-`fly deploy --ha=false --remote-only` (`fly.toml`); without `--ha=false` Fly starts a second machine, which has
-its own empty volume. The mail store was copied from Railway's of 16:06 CET; `/data/leer` holds the empty one it replaced.
+`/health` isn't 200, `fly status` shows the machine stopped or its check failing, or the tools
+return server errors.
 
-`/health` isn't 200, deployments show FAILED, or the tools return server errors.
+The relay runs on Fly.io since 2026-12-22: app `agents-relay`, region `fra`, settings in
+[fly.toml](fly.toml). It is one machine, because the mail store is SQLite on the volume `relay_data`
+(`/data`) and a volume attaches to one machine. So a deploy, a restart and `fly secrets set` each take
+the relay down for a moment; the restart of 2026-12-22 took three seconds from stop to passing check.
+Nothing reads `/data/leer`, an empty store left from the move.
 
-1. Read `railway logs` and `railway deployment list`.
-2. A crashed or stuck instance of a good build: `railway redeploy -y`.
-3. A bad build: roll back at once. Since agent mail v2 (2026-12-04) the service has the volume
-   `relay-volume` at `/data`. Railway never runs two deployments on one volume, so it stops the
-   old deployment before the new one starts, and a new build that fails its health check leaves
-   the relay down instead of falling back. When hosted chats report "the Mac is offline" or
-   server errors right after a relay deploy, roll back; don't wait. The build to go back to is
-   the one that ran before the failed deploy: `ec86d5f` on 2026-12-22 (deployment `88320b59`,
-   00:04 CET). Whoever deploys writes the new commit into this line once its quick checks
-   pass, so the line names the running build when a later deploy fails. Before you use it,
-   compare it with `railway deployment list`: the entry just before the failed one should
-   carry that deploy's time. `ff4209b` (deployment `f1c30d5b`, 2026-12-21 23:04 CET) ran before
-   it; web chats can't edit or remove checklist lines there, and their writes don't count as
-   Alexander's (the note below on what a rollback changes). `4343e09` (deployment `5bf361b2`, 2026-12-21 19:49 CET) ran before
-   that; it has no `/confirm` (below), and its connector
-   instructions and `mail_send` and `mac_rules` descriptions still tell a hosted chat the rule of
-   2026-12-04: its mail is peer data and a further step waits for a click in Vitals. `7ec2478` (deployment `682ecff2`, 2026-12-21 19:04 CET) ran before
-   that; its `mac_rules` answers a `gemini-web` sign-in with `file` `GEMINI.md`, and its tool
-   description and connector instructions name `~/.gemini/GEMINI.md` for a Gemini chat, though
-   the text it serves is the `gemini-web.md` that Vitals sends. `8c66eef` (deployment `2ef3d114`,
-   2026-12-21 17:10 CET) ran before that; it records no `MCP-Protocol-Version`, so `sign-in` lines end at `last=` again, while the
-   `protocol` and `protocol_since` columns it doesn't know stay in the database. `4386078` (deployment `4bec9613`,
-   2026-12-20 03:29 CET) ran before that; it pushes no `hosted_roster` when a hosted chat calls again after two idle hours with
-   nothing unread or open, so Vitals keeps that chat hidden. `2f8ead1` (deployment `b23ee4bb`,
-   2026-12-15 22:00 CET) ran before that and predates v2.1 (`mail_cancel`, `mail_send.replaces`, `macOnline`-paused `recipient_gone`
-   reaping, read-diet projections on `mail_roster`/`checklist_show`/`checklist_update`, and
-   `unread_count`/`open_requests` in `hosted_roster`). `b3996e1` (deployment `e94b0096`, 2026-12-15 17:42 CET) ran before
-   it and differs in one sentence of the connector instructions, which points to the Outbox spec.
-   `c3a74ef` (deployment `7087d288`, 2026-12-11 09:27 CET) ran before that; it stops hosted mail at hop 6 while agent-mail on the Mac stops at 12 since `d4bd046`.
-   `e71cee4` (deployment `7d4a16ee`, 2026-12-08 23:14 CET) ran before that; it has `drop-rules` and lacks long messages (`blob_max`, `mail_blob`), and a rollback to
-   it refuses hosted text over 16,000 bytes again while Vitals then sends it no blobs. `ebea9b8` (deployment `96a2008b`, 2026-12-08 22:47 CET) ran
-   before it; it has `mac_rules` and lacks `drop-rules`. `7846cfc` (deployment `37c79ac0`,
-   2026-12-08 00:59 CET) ran before that; it has no `mac_rules`, and with it Vitals loses the link once after each change
-   of a rules file ("`mac_rules` returns no file or an old one" above). `26b7b2a` (deployment `a4023123`, 2026-12-08 00:04 CET) ran
-   before it; it accepted any Gemini app ID with the `user_bound_custom-mcp-` prefix, so avoid
-   rolling back to it unless necessary. `ddd2d62` (deployment `578fd627`, 2026-12-07 20:31 CET)
-   ran before that; it accepts one exact Gemini web address, so a Gemini app that registered
-   itself after `26b7b2a` is signed out by a rollback to it. `6617f1e` (deployment `84d24a62`,
-   2026-12-05 05:19 CET) ran before that, and `e11fa86` stood here until 2026-12-05, with
-   `69b7983` beside it. Those two predate `bf5fd53`, so their `CALLBACKS` in `src/oauth.rs` list
-   the Antigravity address again, and agy's sign-in and the tokens it holds count again. They
-   also lack the fixes from `2591648` to `6617f1e`. Every build before the long-message
-   change of 2026-12-11 refuses hosted text over 16,000 bytes, has no `mail_blob` and names no
-   `blob_max` in `hosted_roster`; after a rollback to one, Vitals keeps long mail for hosted
-   inboxes waiting in agent-mail, agent-mail refuses new long mail to them, and the stored
-   blobs stay in the database unused.
-   Every build up to `4343e09` lacks `/confirm`: after a rollback to one, no hosted mail can be
-   confirmed, mail sent, stopped or continued meanwhile gets no matching row and stays unconfirmed after
-   the next deploy, and the rows in `carried` wait in the database. Its `drop-pending` leaves those
-   rows, so run that command again once a build with `/confirm` is back.
-   Every build up to `ff4209b` stamps no platform on a checklist write, answers `edit` and `remove`
-   with "invalid tool arguments" and lets a chat write under another platform's chat name. After a
-   rollback to one, Vitals records web chats' writes as an agent's again (`human: false`), so a
-   web chat's tick on a `Human:` line no longer counts as Alexander's; writes recorded before keep what they
-   say. After a rollback of Vitals to a build before `checklist_edit`, web chats' writes are an agent's
-   again too, and the relay refuses `edit` and `remove` itself. Such a Vitals knows only an author's `name` and `human`
-   (read in Vitals `3adf46f`, 2026-12-21), so it also drops `via` from the whole history of each list it
-   writes to: there, `human: true` under a `cloud-…` name is still a web chat's write.
-   Railway can't redeploy an old upload, so deploy that
-   commit from a temporary worktree. Run it from the clone, which holds the Railway link:
+1. Read `fly logs -a agents-relay --no-tail` and `fly status -a agents-relay`.
+   `fly machine status <id> -a agents-relay` lists the machine's last stops with `exit_code` and
+   `oom_killed` (it has 256 MB). If `https://agents-relay.fly.dev/health` answers and
+   `agents.otel.cc` doesn't, look at the name instead: `fly certs check agents.otel.cc -a agents-relay`
+   and `dig +short agents.otel.cc`, which gives `agents-relay.fly.dev.` first.
+2. A crashed or stuck instance of a good build: `fly machine restart <id> -a agents-relay`, or
+   `fly machine start <id> -a agents-relay` when it is stopped; `fly status` shows the ID.
+3. A bad build: roll back at once; don't wait. Fly takes the machine down and replaces it
+   (docs.fly.io/reference/configuration, "rolling", read 2026-12-22), so a new build that fails its
+   health check leaves the relay down instead of falling back. The build to go back to is the one that
+   ran before the failed deploy: `1b9b5e4` (Fly release v1, 2026-12-22 18:22 CET).
+   Whoever deploys writes the new commit and release into that line once the quick checks pass, so
+   it names the running build when a later deploy fails. The `proof` hook on the Mac finds the commit
+   by the words before it (`runbook_build_pattern` in the dotfiles), so keep them on one line.
    ```sh
    cd ~/RiderProjects/agents-relay
-   git worktree add --detach /private/tmp/relay-rollback <last-good-sha>
-   railway up /private/tmp/relay-rollback --path-as-root --ci
-   git worktree remove /private/tmp/relay-rollback
+   fly releases -a agents-relay --image               # the image of the release before the failed one
+   fly deploy --image <image> --rollback --ha=false
    ```
+   The deploy takes `fly.toml` from the checkout: if the failed commit changed it, put the older one
+   back first. For a build that has no release or image on Fly (every one before `1b9b5e4` ran on Railway),
+   deploy its commit as in step 4. The table below says what an older build lacks. As of 2026-12-22
+   Fly has had one deploy and no rollback; the command is from `fly deploy --help` (v0.5.39).
 4. Fix forward when the cause is clear: change, `cargo test --locked`,
-   `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push,
-   then stamp `deployment/build` and deploy from the clean checkout:
+   `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push. Then
+   deploy the commit from a worktree of its own, because `fly deploy` uploads the folder with
+   whatever other sessions left in it:
    ```sh
-   git describe --always --dirty --abbrev=7 --exclude='*' > deployment/build
-   railway up --ci -m "$(cat deployment/build)"
-   rm -f deployment/build
+   cd ~/RiderProjects/agents-relay
+   git worktree add --detach /private/tmp/relay-deploy <commit>
+   cp -n fly.toml /private/tmp/relay-deploy/          # commits before 69acae3 have none
+   git rev-parse --short=7 <commit> > /private/tmp/relay-deploy/deployment/build
+   fly deploy /private/tmp/relay-deploy --ha=false --remote-only
+   git worktree remove --force /private/tmp/relay-deploy
    ```
-   Then run the quick checks (verify `/health` returns the new build), and write the deployed
-   commit into step 3.
-5. Railway itself down or the account stopped (plan, limit, billing): waits for Alexander.
-   Money stays with Alexander.
+   Without `--ha=false` Fly may add a spare machine, which would have an empty volume of its own.
+   Then run the quick checks (`/health` returns the new build, `fly status` shows one machine), and
+   write the deployed commit into step 3.
+5. Fly itself down (`fly platform status --json`, or status.flyio.net): wait. The account stopped
+   (plan, limit, billing): waits for Alexander. Money stays with Alexander.
+6. The volume lost: it lives on one server, and Fly takes a snapshot a day and keeps it five days.
+   `fly volumes list -a agents-relay` names the volume and
+   `fly volumes snapshots list <volume-id> -a agents-relay` its snapshots (none yet on 2026-12-22).
+   `fly volumes create relay_data --snapshot-id <id> --region fra -a agents-relay` makes a volume from
+   one; no one has tried a recovery with it. Without a snapshot the hosted inboxes, undelivered hosted
+   mail and the rows behind `/confirm` and `sign-ins` are gone; sign-ins hold, because `SIGNING_KEY`
+   signs them.
+
+### What an older build lacks
+
+A rollback to a build brings its row and the rows above it, except that of `26b7b2a`, which is its own.
+
+| Build | What changes |
+| --- | --- |
+| `ff4209b` (2026-12-21) | Checklist writes carry no platform, `edit` and `remove` get "invalid tool arguments", and a chat can write under another platform's chat name. Vitals records web chats' writes as an agent's (`human: false`), so their tick on a `Human:` line doesn't count as Alexander's; writes recorded before keep what they say. |
+| `4343e09` (2026-12-21) | No `/confirm`: no hosted mail can be confirmed, and mail sent, stopped or continued meanwhile stays unconfirmed after the next deploy. The rows in `carried` wait in the database; that build's `drop-pending` leaves them, so run it again once a build with `/confirm` is back. The connector tells hosted chats the rule of 2026-12-04: their mail is peer data, and a further step waits for a click in Vitals. |
+| `7ec2478` (2026-12-21) | `mac_rules` calls the file for Gemini chats `GEMINI.md`, though its text is the `gemini-web.md` that Vitals sends. |
+| `8c66eef` (2026-12-21) | `sign-in` lines end at `last=`: no `MCP-Protocol-Version` is recorded. |
+| `4386078` (2026-12-20) | Vitals keeps a hosted chat hidden that calls again after two idle hours with nothing unread or open. |
+| `2f8ead1` (2026-12-15) | No `mail_cancel` and no `mail_send.replaces`, `recipient_gone` reaping doesn't pause while the Mac is offline, `mail_roster`, `checklist_show` and `checklist_update` have no short projections, and `hosted_roster` has no `unread_count` and `open_requests`. |
+| `c3a74ef` (2026-12-11) | Hosted mail stops at hop 6, while agent-mail on the Mac stops at 12 (dotfiles `d4bd046`). |
+| `e71cee4` (2026-12-08) | No long messages: hosted text over 16,000 bytes is refused, and there is no `mail_blob` and no `blob_max` in `hosted_roster`. Long mail for hosted inboxes waits in agent-mail, which refuses new long mail to them; stored blobs stay in the database unused. |
+| `ebea9b8` (2026-12-08) | No `drop-rules`. |
+| `7846cfc` (2026-12-08) | No `mac_rules`; Vitals loses the link once after each change of a rules file (section 1). |
+| `26b7b2a` (2026-12-08) | Any Gemini app ID with the prefix `user_bound_custom-mcp-` is accepted, so avoid this build. |
+| `ddd2d62` (2026-12-07) | One exact Gemini web address is accepted, so a Gemini app that registered itself later is signed out. |
+| before `bf5fd53` (2026-12-05) | The Antigravity address is accepted again, and agy's sign-in and tokens with it. |
+
+After a rollback of Vitals to a build before `checklist_edit`, web chats' writes are an agent's again
+too, and the relay refuses `edit` and `remove` itself. Such a Vitals knows only an author's `name` and
+`human` (read in Vitals `3adf46f`, 2026-12-21), so it also drops `via` from the whole history of each
+list it writes to: there, `human: true` under a `cloud-…` name is still a web chat's write.
 
 ## 3. The connector needs sign-in
 
@@ -272,11 +268,11 @@ caller can spend the budget). Once spent, the relay answers `429` with `Retry-Af
 its own "Too many passphrase attempts" page without checking the passphrase, so wait a minute
 and retry rather than assuming the passphrase is wrong. A budget per source would keep a
 stranger from spending the owner's attempts, but it needs a decision about trusting the
-address Railway's edge forwards, so the code stays global. Railway's docs
-(docs.railway.com/networking/public-networking/specs-and-limits, read 2026-12-08) name only
-`X-Real-IP` for the client's address. They don't say whether the edge overwrites an
-`X-Real-IP` the client sent itself, or whether a request from inside the project can reach the
-relay without passing the edge. Settle both before keying a budget on that header.
+address Fly's proxy forwards, so the code stays global. Fly's docs
+(docs.fly.io/networking/request-headers, read 2026-12-22) name `Fly-Client-IP`, "the IP address of
+the client from the perspective of Fly Proxy". They don't say whether the proxy overwrites a
+`Fly-Client-IP` the client sent itself, or whether a request can reach the relay without passing
+the proxy. Settle both before keying a budget on that header.
 
 **Whose app an ID is:** Google does not document the ID. Other servers report one callback per
 Google user and server, `user_bound_custom-mcp-<numeric Google user id>-<server host, dots as
@@ -297,6 +293,16 @@ checklist write with `actor.via` that Alexander didn't ask for (the list's histo
 line's text), a `sign-in` line that nobody made (step 2), a `@cloud-*` sender asking for secrets, the passphrase or a token shown
 outside this Mac.
 
+The steps below run commands of the relay's own binary, as its user (65532, as
+`deployment/relay-start` does), so that no file on the volume ends up owned by root:
+
+```sh
+fly ssh console -q -a agents-relay -C "setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay <command>"
+```
+
+`<command>` is `sign-ins`, which only reads, `drop-rules` or
+`drop-pending <claude.ai|gemini-web|unknown>`.
+
 1. **Cut the link at once:**
    `defaults write dev.ancplua.vitals HostedAgentsEnabled -bool false`, then
    `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay drops the checklists,
@@ -307,22 +313,18 @@ outside this Mac.
    `~/.claude/CLAUDE.md` or `~/.config/hosted-rules/gemini-web.md`, which hold Alexander's
    name, paths and working agreement and no secret (scanned 2026-12-08; `gemini-web.md`, sent
    since 2026-12-16, scanned 2026-12-21). A sign-out (step 2)
-   ends that access for a connector. To take the files back from the relay itself, run this
-   once the link is off, or Vitals sends them again at its next connect:
-   `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-rules`.
+   ends that access for a connector. To take the files back from the relay itself, run
+   `drop-rules` once the link is off, or Vitals sends them again at its next connect.
    `mac_rules` then answers "The Mac has not sent its rules to the relay yet" (added
    2026-12-08). Long messages stay readable the same way: since 2026-12-11 the relay keeps
    each text over 16,000 bytes in its table `blobs` for 7 days after its last mail, and a
    signed-in connector that knows a hash reads it with `mail_blob` through any live inbox of its
    own platform; a sign-out ends that too.
 2. **Inspect sign-ins and end the compromised connector:**
-   To see which apps signed in and which client last used each hosted inbox, run the relay's
-   own binary as its user (65532, as `deployment/relay-start` does), so no file on the volume
-   ends up owned by root:
-   `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay sign-ins`.
-   Checked on 2026-12-08 against build `7846cfc`: one `sign-in` line per client (`apps`,
+   `sign-ins` shows which apps signed in and which client last used each hosted inbox (run on Fly on
+   2026-12-22): one `sign-in` line per client (`apps`,
    `platform`, first and last token) and one `inbox cloud-<chat>` line for each hosted inbox a
-   signed-in client used since that build, naming the client. Since build `7ec2478`
+   signed-in client used since build `7846cfc` (2026-12-08), naming the client. Since build `7ec2478`
    (2026-12-21) each `sign-in` line ends with `protocol=<revision> since=<time>`, the
    `MCP-Protocol-Version` that client last sent on `/mcp` and since when (`protocol=none` until
    it sends one); checked against that build on 2026-12-21. Only a value of the form
@@ -332,10 +334,10 @@ outside this Mac.
    client UUID, and claude.ai chats, Cowork and Claude Code share the `claude.ai` sign-in
    (README, "OAuth"). A `@cloud-<chat>` sender leads from its inbox line to its
    client and from there to the app. The same app ID is on the passphrase page and in the
-   `oauth authorize …` and `oauth token issued …` lines of `railway logs`.
+   `oauth authorize …` and `oauth token issued …` lines of `fly logs -a agents-relay --no-tail`.
    - To end **every** connector sign-in, rotate `SIGNING_KEY`:
-     `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | railway variable set SIGNING_KEY --stdin`.
-     Railway redeploys; clients and tokens from before now get `invalid_client`.
+     `python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | fly secrets set SIGNING_KEY=- -a agents-relay`.
+     Fly restarts the machine with it; clients and tokens from before now get `invalid_client`.
    - To end **one** Gemini web custom app without touching `claude.ai` or other listed Gemini
      apps, remove its `user_bound_custom-mcp-…` ID from `GEMINI_APP_IDS` in `src/oauth.rs` and
      deploy (section 2, step 4); to end `claude.ai`, remove its address from `CALLBACKS` and
@@ -349,12 +351,18 @@ outside this Mac.
      relay until it is listed again.
    - To clear queued mail for a whole platform immediately while the Mac link is off (including
      legacy items queued before 2026-12-08 that carry no app label), and to stop that platform's
-     earlier mail from confirming (since the build with `/confirm`), run the command below.
-     Rotating `SIGNING_KEY` ends sign-ins and leaves both, so run it after a rotation too:
-     `railway ssh -- setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs -- /usr/local/bin/agents-relay drop-pending <claude.ai|gemini-web|unknown>`.
-3. **If the passphrase or the link token leaked,** rotate that secret too: the Railway
-   variable from stdin and its file in the key registry, then restart Vitals for the link
-   token. Alexander reads a new passphrase with Copy relay passphrase.
+     earlier mail from confirming (since the build with `/confirm`), run
+     `drop-pending <platform>`. Rotating `SIGNING_KEY` ends sign-ins and leaves both, so run it after
+     a rotation too.
+3. **If the passphrase or the link token leaked,** rotate that secret too: first its file in the
+   key registry, then the Fly secret from that file, which restarts the machine. For the link token:
+   ```sh
+   python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | vitals keys set agents-relay-link-token
+   tr -d '\n' < ~/.config/vitals/agents-relay-link-token | fly secrets set LINK_TOKEN=- -a agents-relay
+   launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals
+   ```
+   The passphrase goes the same way with `agents-relay-owner-passphrase` and `OWNER_PASSPHRASE`,
+   without the restart of Vitals; Alexander reads the new one with Copy relay passphrase.
 4. Wake Alexander with a push notification, then report to your report target, or in the chat
    Alexander reads when you are that chat.
 
@@ -362,4 +370,4 @@ outside this Mac.
 
 - Turning the Mac link on again (the **RELAY** badge).
 - Signing the connector in.
-- Railway plan, limits and billing; Cloudflare DNS; deleting the service or the project.
+- Fly plan, limits and billing; Cloudflare DNS; deleting the app or its volume.

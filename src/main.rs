@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let db_path = env::var("RELAY_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/data/relay.sqlite"));
-    // RUNBOOK section 4 runs these with `railway ssh` as the relay's user; no argument starts
+    // RUNBOOK section 4 runs these with `fly ssh console` as the relay's user; no argument starts
     // the relay.
     let args: Vec<String> = env::args().skip(1).collect();
     match args
@@ -65,8 +65,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             require_key,
         },
     )?;
-    // The relay runs as PID 1, which ignores SIGTERM without a handler. Railway sends it
-    // when a newer deployment takes over; closing the link then moves Vitals to that one.
+    // Fly sends SIGINT (`ctrl_c` below) before it stops or replaces the machine; other hosts send
+    // SIGTERM. Closing the link then makes Vitals reconnect to the next process.
     let mut terminate = signal(SignalKind::terminate())?;
     let listener = TcpListener::bind((bind.as_str(), port)).await?;
     eprintln!(

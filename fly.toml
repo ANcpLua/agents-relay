@@ -1,5 +1,5 @@
-# The relay on Fly.io, since Railway stopped on 2026-12-22 (plan cancelled). One machine only: the mail
-# store is SQLite on one volume. Deploy with `fly deploy --ha=false`; without the flag Fly starts two.
+# The relay on Fly.io. One machine only: the mail store is SQLite on one volume. Deploy as RUNBOOK.md,
+# section 2, step 4 says, with `--ha=false`, so that Fly adds no second machine.
 # Secrets (never here): LINK_TOKEN, OWNER_PASSPHRASE, SIGNING_KEY, PUBLIC_URL, RELAY_REQUIRE_KEY.
 app = "agents-relay"
 primary_region = "fra"

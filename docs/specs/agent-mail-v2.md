@@ -9,6 +9,7 @@ date: "2026-12-04"
 # Agent mail through the relay (v2)
 
 For Alexander, to accept or change before anything is built, and for the agents that build it.
+Railway was the host then; since 2026-12-22 it is Fly.io, and `fly.toml` replaces `.railway/railway.ts`.
 
 ## Goal
 

@@ -132,7 +132,7 @@ pub fn app_with_options(
 }
 
 /// The commit this binary was built from: `deployment/build`, which the deploy command writes
-/// before `railway up` (RUNBOOK section 2, step 4) and the Docker build passes as `RELAY_BUILD`;
+/// before `fly deploy` (RUNBOOK section 2, step 4) and the Docker build passes as `RELAY_BUILD`;
 /// `unknown` for any other build, and for anything but a short plain name.
 fn build() -> &'static str {
     sanitize_build(option_env!("RELAY_BUILD"))
@@ -153,7 +153,7 @@ fn sanitize_build(raw: Option<&'static str>) -> &'static str {
 }
 
 /// Readiness, as before (200 while the relay serves), now with the build as its body, because
-/// Railway records no commit for `railway up`.
+/// Fly records no commit for `fly deploy`.
 async fn health() -> Response {
     (
         [

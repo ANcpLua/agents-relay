@@ -25,9 +25,9 @@ Alexander, and what waits for them.
   and the Mac's rules live in `/data/relay.sqlite`: `mail_roster` and `mac_rules` answer from
   it with `macOnline` and `mirroredAt`, also while the Mac is offline and after a restart
   (read in the code on 2026-12-08).
-- On `SIGTERM`, which Railway sends when a newer deployment takes over, the relay closes
-  the Mac link with code 1001 and refuses new links, so Vitals reconnects to the new
-  deployment within seconds instead of staying on the old one until it is killed.
+- On `SIGINT`, which Fly sends before it stops or replaces the machine, and on `SIGTERM`, the
+  relay closes the Mac link with code 1001 and refuses new links, so Vitals reconnects to the
+  new process within seconds instead of staying on the old one until it is killed.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
   The Mac opens the connection and provides a full snapshot before the relay handles
   tools. The frame contract is [schema/link-v2.json](schema/link-v2.json), which the relay
@@ -40,7 +40,7 @@ Alexander, and what waits for them.
   retrying because work already started on the Mac can still complete.
 - `/health` reports process readiness (`200`, `text/plain`, `no-store`) and returns the
   deployed build name (`deployment/build`, compiled in as `RELAY_BUILD`, or `unknown` for
-  local builds), including while the Mac is offline. Use one replica. The process holds
+  local builds), including while the Mac is offline. Use one machine. The process holds
   the mirror and in-flight requests in memory. Checklist contents and the peer roster are
   available to any connected client Alexander has authorized.
 
@@ -296,22 +296,17 @@ Sources checked November 29, 2026
 - MCP specifies the discovery and PKCE requirements. The official Rust SDK handles
   the Streamable HTTP transport. [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization), [rmcp 3.12.0](https://crates.io/crates/rmcp/3.12.0)
 - Swift SDK 0.12.1 was considered. The relay uses Rust for a single native HTTP
-  process, with a JSON Schema shared with Vitals. Railway accounts for CPU and
-  memory per replica. The resource footprint on Railway will be measured after
-  deployment. [Swift SDK 0.12.1](https://github.com/modelcontextprotocol/swift-sdk/releases/tag/0.12.1), [Railway cost control](https://docs.railway.com/pricing/cost-control)
+  process, with a JSON Schema shared with Vitals. [Swift SDK 0.12.1](https://github.com/modelcontextprotocol/swift-sdk/releases/tag/0.12.1)
 
-## Railway configuration
+## Hosting
 
-The Dockerfile builds the locked Rust binary and runs it as an unprivileged user.
-Railway supplies `PORT`. [.railway/railway.ts](.railway/railway.ts) declares the
-service, its health check, replica and the `agents.otel.cc` domain as Railway
-Infrastructure as Code; it leaves variables unmanaged, so the secrets below live only
-on Railway. `bun install` adds the SDK that `railway config plan` and
-`railway config apply` need. Deploy the checked-out source by stamping `deployment/build`
-and running `railway up --ci` (see [RUNBOOK.md](RUNBOOK.md), section 2, step 4).
-When its quick checks pass, write the deployed commit into [RUNBOOK.md](RUNBOOK.md),
-section 2, step 3: that line is the rollback target when a later deploy fails.
-The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dockerfiles](https://docs.railway.com/builds/dockerfiles), [Railway Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference)
+The relay runs on Fly.io since 2026-12-22 as the app `agents-relay`. The Dockerfile builds the
+locked Rust binary and runs it as an unprivileged user. [fly.toml](fly.toml) holds the region, the
+one machine's size, the volume at `/data`, the health check, `BIND_ADDRESS` and `PORT`.
+`agents.otel.cc` is a CNAME for `agents-relay.fly.dev`. To deploy or roll back, follow
+[RUNBOOK.md](RUNBOOK.md), section 2.
+
+These are set as Fly secrets; `fly secrets list -a agents-relay` shows their names:
 
 | Variable | Purpose |
 | --- | --- |
@@ -319,6 +314,7 @@ The service moved off the deprecated `railway.json` on 2026-11-30. [Railway Dock
 | `LINK_TOKEN` | Bearer token shared with Vitals, stored in an owner-only file |
 | `SIGNING_KEY` | Random server secret with at least 32 bytes |
 | `PUBLIC_URL` | Canonical HTTPS origin. Defaults to `https://agents.otel.cc`. |
+| `RELAY_REQUIRE_KEY` | With `1`, `true` or `yes`, `mail_send` and `mail_reply` without an idempotency `key` are refused. On as of 2026-12-22 (`require_key=true` in the start log). |
 
 In Vitals, point the registry’s file entry named **Agents Relay Link Token** at
 the token file, then click the **RELAY** badge at the top of the Vitals menu. [Vitals hosted agents setup](https://github.com/ANcpLua/vitals#hosted-agents)

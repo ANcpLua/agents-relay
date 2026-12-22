@@ -12,7 +12,7 @@ RUN RELAY_BUILD="$(cat deployment/build 2>/dev/null || echo unknown)" \
 FROM debian:bookworm-slim
 COPY --from=build /relay/target/release/agents-relay /usr/local/bin/agents-relay
 COPY deployment/relay-start /usr/local/bin/relay-start
-# The mail store lives on Railway's volume at /data, which Railway mounts as root. The image
+# The mail store lives on Fly's volume at /data, which Fly mounts as root. The image
 # starts as root only for relay-start, which hands /data to user 65532 and then runs the relay
 # as 65532.
 RUN install -d -m 0700 -o 65532 -g 65532 /data \
