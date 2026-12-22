@@ -160,6 +160,13 @@ with `vitals checklist` on the Mac records an agent's write again.
 
 ## 2. The relay is down or failing
 
+**Since 2026-12-22 the relay runs on Fly.io** (app `agents-relay`, Frankfurt, one machine, volume `relay_data`),
+because the Railway plan was cancelled that day. The `railway` commands below describe the old host. On Fly:
+`fly logs -a agents-relay --no-tail`, `fly status -a agents-relay`, `fly machine restart <id> -a agents-relay`.
+Deploy from a clean export of the commit, with `deployment/build` stamped as below, by
+`fly deploy --ha=false --remote-only` (`fly.toml`); without `--ha=false` Fly starts a second machine, which has
+its own empty volume. The mail store was copied from Railway's of 16:06 CET; `/data/leer` holds the empty one it replaced.
+
 `/health` isn't 200, deployments show FAILED, or the tools return server errors.
 
 1. Read `railway logs` and `railway deployment list`.
