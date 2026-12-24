@@ -363,6 +363,12 @@ impl Store {
     /// What a build without numbers left to do: on the first start, and after a rollback to one.
     fn number_inboxes(&self) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        // Numbers whose inbox is gone or has a new owner, first: that one gets no mail meant for the old.
+        tx.execute(
+            "UPDATE names SET held = 0 WHERE held = 1
+                 AND NOT EXISTS (SELECT 1 FROM inboxes i WHERE i.name = chat AND i.n = names.n)",
+            [],
+        )?;
         // Such a build took `@cloud-07` for a chat called `07` and opened an inbox nobody can read.
         let strays = tx
             .prepare(
@@ -388,9 +394,7 @@ impl Store {
         let last: i64 = tx.query_row("SELECT COALESCE(MAX(n), 0) FROM names", [], |r| r.get(0))?;
         // One that no chat has used yet has no platform and no role.
         tx.execute_batch(
-            "UPDATE names SET held = 0 WHERE held = 1
-                 AND NOT EXISTS (SELECT 1 FROM inboxes i WHERE i.name = chat AND i.n = names.n);
-             INSERT INTO names(chat, role, since)
+            "INSERT INTO names(chat, role, since)
                  SELECT name, CASE via WHEN '' THEN '' ELSE 'Chief' END, last_call_at FROM inboxes
                  WHERE n = 0 ORDER BY rowid;
              UPDATE inboxes SET n = (SELECT c.n FROM names c WHERE c.chat = name AND c.held = 1)
@@ -2702,13 +2706,14 @@ mod tests {
             // What a build without numbers does: mail to `@cloud-02` opens an inbox `02`, one gets a
             // new owner, and an order opens another.
             for sql in [
-                "INSERT INTO inboxes(name, via, last_call_at) VALUES ('02', '', 1), ('helper', '', 2)",
+                "INSERT INTO inboxes(name, via, last_call_at) VALUES ('02', '', 1), ('helper', '', 2), ('03', '', 2)",
                 "DELETE FROM inboxes WHERE name = 'gamma'",
                 "INSERT INTO inboxes(name, via, last_call_at) VALUES ('gamma', 'gemini-web', 3)",
             ] {
                 store.conn.execute(sql, []).unwrap();
             }
             mail(&store, "02", "for beta");
+            mail(&store, "03", "for the first gamma");
             store.record_request("r1", "alpha", false, "cloud-02", false, "", 0, "x", now);
             mail(&store, "helper", "Count.\nReport to: @cloud-alpha");
         }
@@ -2716,12 +2721,14 @@ mod tests {
         assert_eq!(
             addresses(&store, now - PENDING_TTL_SECS * 10_000),
             [
+                row("03", "cloud-05", ""), // for nobody: its chat is gone
                 row("alpha", "cloud-01", ""),
                 row("beta", "cloud-02", ""),
-                row("gamma", "cloud-05", ""),
+                row("gamma", "cloud-06", ""),
                 row("helper", "cloudOrchestrator-04", "cloud-01"),
             ]
         );
+        assert!(store.pop_messages("gamma", now).is_empty());
         let got = store.pop_messages("beta", now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["text"], "for beta");
