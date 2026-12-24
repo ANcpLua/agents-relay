@@ -1,6 +1,8 @@
 use std::{path::Path, time::Duration};
 
-use agents_relay::protocol::{BLOB_MAX, BLOB_SLICE, HOP_LIMIT, MAX_TEXT, spill};
+use agents_relay::protocol::{
+    BLOB_MAX, BLOB_SLICE, HOP_LIMIT, LOOK_BAD_ANSWER, LOOK_MAX_BASE64, MAX_TEXT, spill,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, redirect::Policy};
@@ -2647,4 +2649,270 @@ async fn changes_and_history_name_the_platform_a_web_chat_wrote_from() {
             .await,
     );
     assert_eq!(shown["data"]["audit"], json!([click, web, agent]));
+}
+
+/// A picture as Vitals sends it: base64 of the first bytes of a JPEG, then `marker`.
+fn picture(marker: &str) -> Value {
+    json!({
+        "text": "The window in front (Safari) on Alexander's Mac, taken 2026-12-24 14:05:09 CET.",
+        "image": {"mimeType": "image/jpeg", "data": format!("/9j/{marker}")}
+    })
+}
+
+/// Calls mac_look and answers it on the Mac link with `answer`. Returns the operation the Mac saw
+/// and the tool's result.
+async fn look_through(
+    relay: &Relay,
+    ws: &mut Link,
+    token: &str,
+    arguments: Value,
+    answer: Value,
+) -> (Value, Value) {
+    let mac = async {
+        let call = next_of_type(ws, "call").await;
+        let result = json!({"status": "ok", "data": answer});
+        write_frame(
+            ws,
+            json!({"type": "result", "id": call["id"], "result": result}),
+        )
+        .await;
+        call["operation"].clone()
+    };
+    let (result, operation) = tokio::join!(relay.tool(token, "mac_look", arguments), mac);
+    (operation, result)
+}
+
+#[tokio::test]
+async fn a_claude_ai_chat_gets_the_picture_as_an_image_block_beside_one_line() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2_naming(json!({"mac_look": true})).await;
+    for (arguments, all) in [
+        (json!({"chat": "alpha"}), false),
+        (json!({"chat": "alpha", "all_displays": true}), true),
+    ] {
+        let sent = picture("window");
+        let (operation, result) =
+            look_through(&relay, &mut ws, &claude, arguments, sent.clone()).await;
+        assert_eq!(
+            operation,
+            json!({
+                "name": "mac_look",
+                "arguments": {"chat": "alpha", "all_displays": all, "via": "claude.ai"}
+            })
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(
+            result["content"],
+            json!([
+                {"type": "text", "text": sent["text"]},
+                {"type": "image", "mimeType": "image/jpeg", "data": sent["image"]["data"]}
+            ])
+        );
+    }
+
+    // The camera is off: a sentence from Vitals, and an answer like any other.
+    let off = "Alexander has the camera off.";
+    let look = json!({"chat": "alpha"});
+    let (_, result) =
+        look_through(&relay, &mut ws, &claude, look.clone(), json!({"text": off})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["content"], json!([{"type": "text", "text": off}]));
+
+    // Nothing but a JPEG that fits a tool result goes on to the chat.
+    let mut large = picture("window");
+    large["image"]["data"] = json!(format!("/9j/{}", "A".repeat(LOOK_MAX_BASE64)));
+    let mut png = picture("window");
+    png["image"]["mimeType"] = json!("image/png");
+    for bad in [large, png] {
+        let (_, result) = look_through(&relay, &mut ws, &claude, look.clone(), bad).await;
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(text(&result), LOOK_BAD_ANSWER);
+    }
+}
+
+#[tokio::test]
+async fn a_look_from_another_platform_or_with_other_arguments_never_reaches_the_mac() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let look = json!({"chat": "alpha"});
+    // Said first, so a chat elsewhere does not even learn whether the Mac is there.
+    let offline = relay.tool(&gemini, "mac_look", look.clone()).await;
+    assert!(
+        text(&offline).starts_with("Only a claude.ai chat"),
+        "{offline}"
+    );
+
+    let mut ws = relay.connect_v2_naming(json!({"mac_look": true})).await;
+    let refused = relay.tool(&gemini, "mac_look", look.clone()).await;
+    assert_eq!(refused["isError"], true);
+    assert_eq!(text(&refused), text(&offline));
+    for (field, value) in [
+        ("via", json!("claude.ai")),
+        ("region", json!("0,0,100,100")),
+        ("app", json!("Safari")),
+        ("path", json!("/tmp/look.jpg")),
+        ("all_displays", json!("yes")),
+    ] {
+        let mut call = look.clone();
+        call[field] = value;
+        for token in [&claude, &gemini] {
+            let refused = relay.tool(token, "mac_look", call.clone()).await;
+            assert_eq!(refused["isError"], true, "{field}");
+            assert!(text(&refused).starts_with("mac_look takes"), "{field}");
+        }
+    }
+    let nameless = relay.tool(&claude, "mac_look", json!({})).await;
+    assert_eq!(nameless["isError"], true);
+
+    // The Mac announces a picture under the chat's name, so the name may not be another platform's.
+    let _ = payload(
+        &relay
+            .tool(&gemini, "mail_read", json!({"chat": "neon-relay"}))
+            .await,
+    );
+    let borrowed = relay
+        .tool(&claude, "mac_look", json!({"chat": "neon-relay"}))
+        .await;
+    assert!(
+        text(&borrowed).contains("bound to platform 'gemini-web'"),
+        "{borrowed}"
+    );
+
+    // The first call the Mac sees is the one that may look.
+    let (operation, _) = look_through(
+        &relay,
+        &mut ws,
+        &claude,
+        json!({"chat": "beta"}),
+        picture("window"),
+    )
+    .await;
+    assert_eq!(operation["arguments"]["chat"], "beta");
+}
+
+#[tokio::test]
+async fn a_look_without_the_mac_or_with_an_older_vitals_says_which_it_is() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let look = json!({"chat": "alpha"});
+
+    let offline = relay.tool(&claude, "mac_look", look.clone()).await;
+    assert_eq!(offline["isError"], true);
+    assert!(
+        text(&offline).starts_with("The Mac is offline"),
+        "{offline}"
+    );
+
+    // The snapshot of the Vitals installed on 2026-12-24. It can't decode mac_look and would drop
+    // the link, so the next call it sees on this link is one it knows.
+    let mut older = relay
+        .connect_v2_naming(json!({"checklist_edit": true, "blob_max": BLOB_MAX}))
+        .await;
+    let _ = next_of_type(&mut older, "hosted_roster").await;
+    let refused = relay.tool(&claude, "mac_look", look.clone()).await;
+    assert_eq!(refused["isError"], true);
+    assert!(text(&refused).contains("older than mac_look"), "{refused}");
+    let check = json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM});
+    let after = list_after(2, json!([{"id": ITEM, "text": "x", "done": true}]));
+    let (operation, _) = update_through(&relay, &mut older, &claude, check, &after).await;
+    assert_eq!(operation["name"], "checklist_update");
+
+    // The link ends while the picture is on its way.
+    let mut ws = relay.connect_v2_naming(json!({"mac_look": true})).await;
+    let drop_link = async {
+        let _ = next_of_type(&mut ws, "call").await;
+        ws.close(None).await.unwrap();
+    };
+    let (lost, ()) = tokio::join!(relay.tool(&claude, "mac_look", look), drop_link);
+    assert_eq!(lost["isError"], true);
+    assert!(
+        text(&lost).starts_with("The link to the Mac ended"),
+        "{lost}"
+    );
+}
+
+/// The relay's own binary, so its log is the one Fly keeps, and its database as files on disk.
+#[tokio::test]
+async fn a_picture_reaches_neither_the_database_nor_the_log() {
+    let dir = std::env::temp_dir().join(format!("relay-look-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("log");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_agents-relay"))
+        .env("RELAY_DB", dir.join("relay.sqlite"))
+        .env("PUBLIC_URL", &base)
+        .env("BIND_ADDRESS", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("OWNER_PASSPHRASE", OWNER)
+        .env("LINK_TOKEN", LINK)
+        .env("SIGNING_KEY", KEY)
+        .stdout(std::fs::File::create(dir.join("stdout")).unwrap())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let relay = Relay {
+        base,
+        client: Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap(),
+        server: tokio::spawn(async {}),
+        _stop: watch::channel(false).0,
+    };
+    let health = format!("{}/health", relay.base);
+    for _ in 0..100 {
+        if relay.client.get(&health).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // One picture that arrives and one that is refused, beside mail that the database does keep.
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2_naming(json!({"mac_look": true})).await;
+    let look = json!({"chat": "alpha"});
+    let (_, seen) = look_through(
+        &relay,
+        &mut ws,
+        &claude,
+        look.clone(),
+        picture("PictureThatArrived"),
+    )
+    .await;
+    assert_eq!(seen["content"][1]["data"], "/9j/PictureThatArrived");
+    let mut png = picture("PictureThatWasRefused");
+    png["image"]["mimeType"] = json!("image/png");
+    let _ = look_through(&relay, &mut ws, &claude, look, png).await;
+    let mail = json!({
+        "chat": "alpha", "to": "@cloud-beta", "text": "MailThatIsKept", "key": Uuid::new_v4()
+    });
+    let _ = payload(&relay.tool(&claude, "mail_send", mail).await);
+
+    process.kill().unwrap();
+    process.wait().unwrap();
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+        .collect();
+    let on_disk = |needle: &str| {
+        files.iter().any(|file| {
+            file.windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+        })
+    };
+    // The search finds what is there: the mail in the database and the log's first line.
+    assert!(on_disk("MailThatIsKept"));
+    assert!(on_disk("agents-relay listening on"));
+    assert!(!on_disk("PictureThat"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -556,7 +556,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 12);
 }
 
 #[tokio::test]
@@ -683,6 +683,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "checklist_changes",
             "mail_roster",
             "mac_rules",
+            "mac_look",
             "mail_send",
             "mail_cancel",
             "mail_read",
@@ -718,6 +719,25 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
                 )
             );
             assert_eq!(tool["inputSchema"]["properties"], json!({}));
+        }
+        if name == "mac_look" {
+            // When to look, that it is not for checking on Alexander, and that the picture stays.
+            // Not said to be read-only, so that claude.ai asks before it (2026-12-24).
+            let description = tool["description"].as_str().unwrap();
+            for term in [
+                "they say look, schau, schau mal or cheese",
+                "something on their screen that is not in this chat",
+                "Not for checking on them",
+                "stays in this chat",
+                "announces every picture with your chat name",
+            ] {
+                assert!(description.contains(term), "{term}");
+            }
+            let schema = &tool["inputSchema"];
+            let arguments: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+            assert_eq!(arguments, ["all_displays", "chat"]);
+            assert_eq!(schema["required"], json!(["chat"]));
+            assert_eq!(schema["additionalProperties"], false);
         }
         // checklist_update overwrites and deletes since 2026-12-21. The hints also keep claude.ai
         // and Gemini asking Alexander before a write, which is why it counts as their own.
@@ -1779,7 +1799,7 @@ async fn protocol_2026_07_28_works_without_initialize_or_session() {
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
 
     let (status, _, call) = relay
         .mcp_2026(

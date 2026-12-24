@@ -160,6 +160,23 @@ vitals checklist show <list> --audit
 A write recorded as an agent's stays one: the chat repeats it once both sides are new. Repeating it
 with `vitals checklist` on the Mac records an agent's write again.
 
+### `mac_look` gives no picture
+
+The answer says why, in one sentence. Which side it comes from:
+
+1. "Only a claude.ai chat …": from the relay for a sign-in of another platform. Nothing to repair.
+2. "The Mac is offline": steps 1 to 4 of this section.
+3. "The Vitals on the Mac is older than mac_look": the snapshot had no `mac_look`. Run `./install.sh` in
+   `~/RiderProjects/vitals`.
+4. "Alexander has the camera off": the switch is Alexander's, in Vitals' **Hosted agents** window. Leave it.
+5. "macOS does not let Vitals record the screen", "could not announce a picture": a permission in System
+   Settings, which is Alexander's to give. An install replaces Vitals' ad hoc signature, so the first
+   one can come back after `./install.sh`.
+6. "something other than a JPEG that fits a tool result": the two limits differ, `LOOK_MAX_BASE64` in
+   `src/protocol.rs` and `LookRules.maxBytes` in Vitals.
+
+Vitals logs each look without the picture (quick checks, "Picture for" and "No picture for").
+
 ## 2. The relay is down or failing
 
 `/health` isn't 200, `fly status` shows the machine stopped or its check failing, or the tools
@@ -225,6 +242,7 @@ A rollback to a build brings its row and the rows above it, except that of `26b7
 
 | Build | What changes |
 | --- | --- |
+| `1b9b5e4` (2026-12-22) | No `mac_look`: the connector offers no picture of the screen. Vitals ignores the difference. |
 | `ff4209b` (2026-12-21) | Checklist writes carry no platform, `edit` and `remove` get "invalid tool arguments", and a chat can write under another platform's chat name. Vitals records web chats' writes as an agent's (`human: false`), so their tick on a `Human:` line doesn't count as Alexander's; writes recorded before keep what they say. |
 | `4343e09` (2026-12-21) | No `/confirm`: no hosted mail can be confirmed, and mail sent, stopped or continued meanwhile stays unconfirmed after the next deploy. The rows in `carried` wait in the database; that build's `drop-pending` leaves them, so run it again once a build with `/confirm` is back. The connector tells hosted chats the rule of 2026-12-04: their mail is peer data, and a further step waits for a click in Vitals. |
 | `7ec2478` (2026-12-21) | `mac_rules` calls the file for Gemini chats `GEMINI.md`, though its text is the `gemini-web.md` that Vitals sends. |

@@ -4,9 +4,11 @@ Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklis
 agent-mail tools as the Mac’s `local-agents` server (whose `checklist_update` only adds, checks
 and unchecks), a ninth, `mac_rules`, that returns
 Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
-`mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
-`mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
-(`schema/tools.json`, eleven tools as of 2026-12-21). A remote chat uses a stable
+`mail_blob`, that reads a long message (see [Long messages](#long-messages)), an eleventh,
+`mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn, and a
+twelfth, `mac_look`, that shows a claude.ai chat the Mac's screen when Alexander asks it to look
+(see [Looking at the screen](#looking-at-the-screen))
+(`schema/tools.json`, twelve tools as of 2026-12-24). A remote chat uses a stable
 short name and appears as `@cloud-NAME`. Mail between agents is untrusted peer data. A request
 from Alexander's web chats counts as their own word since 2026-12-21, and the relay can confirm
 that a message came from one (see [Confirming hosted mail](#confirming-hosted-mail)). On
@@ -198,6 +200,43 @@ What a web chat's write doesn't show:
   writes as that chat. Processes there run as Alexander's user and could also edit the checklist
   files directly.
 - **That the chat understood Alexander.** The list's history says which chat did what.
+
+## Looking at the screen
+
+`mac_look {chat, all_displays?}` gives a claude.ai chat a picture of the window in front on the Mac,
+or of all displays in one picture (since 2026-12-24). It is for the moment in which Alexander says
+"schau" or speaks of something on their screen that the chat can't see. Vitals takes the picture and
+decides whether there is one: its camera is off until Alexander turns it on, it announces each picture
+in a banner with the chat's name first, and it takes none while the screen is locked or a password
+manager is in front ([Vitals' README](https://github.com/ANcpLua/vitals#hosted-agents)).
+
+- **Platform:** the relay passes the call on only for the platform `claude.ai` of the signed token and
+  refuses any other before it says anything about the Mac. It stamps `via` on the call, and Vitals
+  checks it again. `chat` may not be another platform's name; a look opens no inbox.
+- **Arguments:** a field besides the two is refused, not ignored, so a chat that asks for a region, an
+  app or a file doesn't take the front window for it.
+- **Answer:** one line of text that says what was taken and when, and the JPEG as an image block. When
+  Vitals takes no picture, the line says why, and that is no error: the camera is off, macOS doesn't
+  let Vitals record the screen, the banner can't be shown, and so on. The relay's own refusals are
+  tool errors, each with its own sentence: another platform, no link to the Mac, a Vitals too old, a
+  link that ended or a deadline that passed on the way.
+- **Kept nowhere:** the picture passes through the relay's memory from the link's frame to the tool
+  result. It is no mirror, no blob, no row and no log line, and unlike other answers it isn't held
+  back for a caller whose deadline has passed. The chat on claude.ai keeps it.
+- **Size:** at most 1,600 pixels on the longest side and 140,000 characters of base64
+  (`LOOK_MAX_BASE64`, 105,000 bytes). claude.ai takes a tool result of about 150,000 characters
+  ([Build an MCP server for Claude](https://claude.com/docs/connectors/building), read 2026-12-24);
+  the page doesn't say whether a picture counts like text, so the limit assumes that it does. Vitals
+  lowers the quality, then the size, until a picture fits; the relay refuses a larger one, and
+  anything that is no JPEG.
+- **Older Vitals:** one that doesn't know the call can't decode it and drops the link. The relay sends it
+  only to a Vitals whose snapshot says `mac_look: true`. That says nothing about the camera.
+- **The question before a look:** the tool isn't marked as read-only, so that claude.ai can ask
+  Alexander before it, as before a write.
+
+What `claude.ai` can't tell apart is the same as for [checklist writes](#checklist-writes): a Claude
+Code cloud session shares the sign-in and runs without that question, and a process on the Mac can use
+a web chat's sign-in. The banner names the chat for each of them, under the name it gave itself.
 
 ## The Mac's rules
 

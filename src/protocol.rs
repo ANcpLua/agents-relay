@@ -43,6 +43,13 @@ pub const RECIPIENT_GONE_GRACE_SECS: i64 = 60;
 pub const RECONNECT_LIVENESS_SETTLE_SECS: i64 = 15;
 pub const LIVENESS_TICK_SECS: u64 = 15;
 pub const MAX_CANCEL_REASON: usize = 200;
+/// The largest picture `mac_look` passes on, in base64 characters (105,000 bytes of JPEG). claude.ai
+/// takes a tool result of about 150,000 characters (claude.com/docs/connectors/building, read
+/// 2026-12-24) and does not say that a picture counts less than text; `/link` takes 32 MiB. Vitals
+/// lowers the quality until a picture fits (`LookRules.maxBytes`).
+pub const LOOK_MAX_BASE64: usize = 140_000;
+/// The one line beside a picture, or the sentence in place of it.
+const LOOK_MAX_LINE: usize = 1_000;
 /// Hops `0..HOP_LIMIT` deliver; `mail.py`'s `HOP_LIMIT` must match.
 pub const HOP_LIMIT: u8 = 12;
 pub const RETRY_INTERVAL_SECS: u64 = 60;
@@ -219,6 +226,48 @@ impl OutboundBlob {
     }
 }
 
+/// What Vitals answers to `mac_look`: a sentence, and the picture when there is one. It lives in
+/// memory from the link's frame to the tool result and nowhere else, so it has no `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookAnswer {
+    pub text: String,
+    #[serde(default)]
+    pub image: Option<LookImage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookImage {
+    pub mime_type: String,
+    pub data: String,
+}
+
+pub const LOOK_BAD_ANSWER: &str = "The Mac answered with something other than a JPEG that fits a tool \
+    result, so there is no picture. Tell Alexander that.";
+
+impl LookAnswer {
+    /// The Mac's answer when it is one line of text and at most one JPEG within the limit.
+    pub fn read(data: Value) -> Result<Self, &'static str> {
+        let answer: Self = serde_json::from_value(data).map_err(|_| LOOK_BAD_ANSWER)?;
+        let text = &answer.text;
+        // Base64 of the bytes FF D8 FF, with which every JPEG starts.
+        let fits = |image: &LookImage| {
+            image.mime_type == "image/jpeg"
+                && image.data.len() <= LOOK_MAX_BASE64
+                && image.data.starts_with("/9j/")
+        };
+        if text.trim().is_empty()
+            || text.len() > LOOK_MAX_LINE
+            || text.contains(['\n', '\0'])
+            || !answer.image.as_ref().is_none_or(fits)
+        {
+            return Err(LOOK_BAD_ANSWER);
+        }
+        Ok(answer)
+    }
+}
+
 pub fn is_valid_reply_id(reply_id: &str) -> bool {
     let is_lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     if reply_id.len() == 32 && reply_id.bytes().all(is_lower_hex) {
@@ -340,6 +389,17 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queued: bool,
     },
+    /// A picture of the Mac's screen for a claude.ai chat that Alexander asked to look
+    /// (2026-12-24). Only a Vitals whose snapshot says `mac_look` knows it.
+    MacLook {
+        chat: String,
+        /// All displays in place of the window in front.
+        #[serde(default)]
+        all_displays: bool,
+        /// The platform of the caller's token, stamped by the relay; Vitals checks it again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,7 +460,7 @@ impl Operation {
                 *hop = None;
                 *queued = false;
             }
-            Self::ChecklistUpdate { via, .. } => *via = None,
+            Self::ChecklistUpdate { via, .. } | Self::MacLook { via, .. } => *via = None,
             Self::MailCancel { .. } | Self::MailRead { .. } | Self::MailWait { .. } => {}
         }
     }
@@ -423,7 +483,8 @@ impl Operation {
             | Self::MailCancel { chat, .. }
             | Self::MailRead { chat }
             | Self::MailWait { chat, .. }
-            | Self::MailReply { chat, .. } => chat,
+            | Self::MailReply { chat, .. }
+            | Self::MacLook { chat, .. } => chat,
         }
     }
 
@@ -612,6 +673,11 @@ pub enum FromMac {
         /// Vitals older than 2026-12-21; the relay then refuses both itself.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checklist_edit: bool,
+        /// Whether this Vitals knows the call `mac_look`. Absent from a Vitals older than
+        /// 2026-12-24, which can't decode the call and drops the link; the relay then answers
+        /// itself. It does not say whether Alexander has the camera on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mac_look: bool,
     },
     /// The Mac's rules again, after one of the two files changed on disk.
     Rules {
@@ -754,6 +820,30 @@ pub enum Read {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_look_answer_is_one_line_and_at_most_one_jpeg_within_the_limit() {
+        let image = |mime: &str, data: String| json!({"text": "Safari", "image": {"mimeType": mime, "data": data}});
+        let jpeg = |len: usize| format!("/9j/{}", "A".repeat(len - 4));
+        let read = |data: Value| LookAnswer::read(data).map(|answer| answer.image.is_some());
+
+        assert_eq!(read(json!({"text": "The camera is off."})), Ok(false));
+        assert_eq!(read(image("image/jpeg", jpeg(LOOK_MAX_BASE64))), Ok(true));
+        for refused in [
+            image("image/jpeg", jpeg(LOOK_MAX_BASE64 + 1)),
+            image("image/png", jpeg(400)),
+            image("image/jpeg", "iVBORw0KGgo=".into()),
+            image("image/jpeg", String::new()),
+            json!({"text": ""}),
+            json!({"text": "two\nlines"}),
+            json!({"text": "x".repeat(LOOK_MAX_LINE + 1)}),
+            json!({"text": "Safari", "path": "/tmp/look.jpg"}),
+            json!({"image": {"mimeType": "image/jpeg", "data": jpeg(400)}}),
+            json!("a string"),
+        ] {
+            assert_eq!(read(refused), Err(LOOK_BAD_ANSWER));
+        }
+    }
 
     fn update(action: &str, item: &str) -> Result<Operation, serde_json::Error> {
         serde_json::from_value(json!({

@@ -43,6 +43,17 @@ const LINK_LOST_DURING_WRITE: &str = "the link to the Mac ended before it answer
 /// The answer to `edit` and `remove` while the connected Vitals doesn't know them.
 pub const VITALS_WITHOUT_EDIT: &str = "the Mac's Vitals is too old to edit or remove a checklist \
     item, so nothing was changed; add, check, uncheck and assign work";
+/// The answers to `mac_look` that hold no picture and come from the relay; Vitals words its own
+/// (camera off, permission missing, screen locked and the rest).
+pub const LOOK_CLAUDE_ONLY: &str = "Only a claude.ai chat can look at Alexander's screen, and this \
+    sign-in is another platform, so nothing was asked of the Mac.";
+pub const LOOK_OFFLINE: &str = "The Mac is offline: Vitals has no link to the relay right now, so \
+    there is no picture.";
+pub const LOOK_OLD_VITALS: &str = "The Vitals on the Mac is older than mac_look, so there is no \
+    picture; it needs an update before a chat can look.";
+const LOOK_LINK_LOST: &str = "The link to the Mac ended before the picture arrived, so there is \
+    none. The Mac may have announced it already.";
+const LOOK_TIMEOUT: &str = "The Mac did not answer within 30 seconds, so there is no picture.";
 /// Why a long message queued for the Mac went back to its sender: the Vitals that connected takes
 /// at most `max` bytes in a call, as its snapshot said (`MAX_TEXT` when it said nothing).
 fn too_long_for_vitals(max: usize) -> String {
@@ -154,6 +165,8 @@ pub struct VitalsBuild {
     pub blob_max: Option<usize>,
     /// It takes the checklist actions `edit` and `remove` (since 2026-12-21).
     pub checklist_edit: bool,
+    /// It knows the call `mac_look` (since 2026-12-24).
+    pub mac_look: bool,
 }
 
 #[derive(Clone)]
@@ -215,6 +228,7 @@ impl Broker {
                 .unwrap_or(MAX_TEXT)
                 .clamp(MAX_TEXT, BLOB_MAX),
             checklist_edit: vitals.checklist_edit,
+            mac_look: vitals.mac_look,
             output,
             _replaced: replaced,
         };
@@ -300,6 +314,10 @@ impl Broker {
             }
             _ => CALL_TIMEOUT,
         };
+        let late = match &operation {
+            Operation::MacLook { .. } => LOOK_TIMEOUT,
+            _ => TIMEOUT,
+        };
         let deadline = Instant::now() + timeout;
         let result = timeout_at(
             deadline,
@@ -324,7 +342,7 @@ impl Broker {
                 .await
                 {
                     Ok(Some(Some(receipt))) => Ok(receipt),
-                    _ => Err(TIMEOUT.into()),
+                    _ => Err(late.into()),
                 }
             }
         }
@@ -401,18 +419,26 @@ enum InFlight {
         deadline: Instant,
         item: PendingMacItem,
     },
+    /// A picture on its way. It goes to the waiting caller or nowhere: unlike other answers it is
+    /// not copied for a caller that gave up (`settle`).
+    Look {
+        deadline: Instant,
+        reply: Reply<ToolResult>,
+    },
 }
 
 impl InFlight {
     fn deadline(&self) -> Instant {
         match self {
-            Self::Direct { deadline, .. } | Self::PendingDrain { deadline, .. } => *deadline,
+            Self::Direct { deadline, .. }
+            | Self::PendingDrain { deadline, .. }
+            | Self::Look { deadline, .. } => *deadline,
         }
     }
 
     fn is_closed(&self) -> bool {
         match self {
-            Self::Direct { reply, .. } => reply.is_closed(),
+            Self::Direct { reply, .. } | Self::Look { reply, .. } => reply.is_closed(),
             Self::PendingDrain { .. } => false,
         }
     }
@@ -445,6 +471,8 @@ struct Connection {
     text_max: usize,
     /// It knows `edit` and `remove`; the relay sends them to no other.
     checklist_edit: bool,
+    /// It knows `mac_look`; the relay sends it to no other.
+    mac_look: bool,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
 }
@@ -674,7 +702,7 @@ impl State {
                             self.settle(id, deadline, reply, Ok(receipt));
                         }
                     }
-                    InFlight::Direct { .. } => {}
+                    InFlight::Direct { .. } | InFlight::Look { .. } => {}
                 }
             }
         }
@@ -986,7 +1014,9 @@ impl State {
         self.in_flight_pending.clear();
         let calls: Vec<_> = self.calls.drain().collect();
         for (id, entry) in calls {
-            if let InFlight::Direct {
+            if let InFlight::Look { reply, .. } = entry {
+                let _ = reply.send(Err(LOOK_LINK_LOST.into()));
+            } else if let InFlight::Direct {
                 deadline,
                 reply,
                 mail,
@@ -1200,6 +1230,56 @@ impl State {
                     id, deadline, via, client, chat, reply_id, text, key, reply, now_ts,
                 );
             }
+            Operation::MacLook {
+                chat, all_displays, ..
+            } => self.handle_look(id, deadline, via, chat, all_displays, reply, now_ts),
+        }
+    }
+
+    /// Asks the Mac for a picture. The platform comes first, so a chat elsewhere learns nothing
+    /// about the Mac and reaches nothing there. A look opens no inbox; the name still may not be
+    /// another platform's, because the Mac announces the picture under it.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_look(
+        &mut self,
+        id: Uuid,
+        deadline: Instant,
+        via: Platform,
+        chat: String,
+        all_displays: bool,
+        reply: Reply<ToolResult>,
+        now_ts: i64,
+    ) {
+        let refusal = if via != Platform::ClaudeAi {
+            Some(LOOK_CLAUDE_ONLY.into())
+        } else if let Err(err) = self.store.check_inbox_access(&chat, via, now_ts) {
+            Some(err)
+        } else {
+            match self.connection.as_ref() {
+                None => Some(LOOK_OFFLINE.into()),
+                Some(link) if !link.mac_look => Some(LOOK_OLD_VITALS.into()),
+                Some(_) if self.calls.len() >= MAX_CALLS => Some(BUSY.into()),
+                Some(_) => None,
+            }
+        };
+        if let Some(refusal) = refusal {
+            let _ = reply.send(Err(refusal));
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let sent = self.send_v2_frame(ToMac::Call {
+            id,
+            deadline_ms: Utc::now().timestamp_millis() + remaining.as_millis() as i64,
+            operation: Operation::MacLook {
+                chat,
+                all_displays,
+                via: Some(via.as_str().into()),
+            },
+        });
+        if sent {
+            self.calls.insert(id, InFlight::Look { deadline, reply });
+        } else {
+            let _ = reply.send(Err(BUSY.into()));
         }
     }
 
@@ -2135,6 +2215,12 @@ impl State {
                     InFlight::PendingDrain { item, .. } => {
                         self.in_flight_pending.remove(&item.id);
                         self.finalize_pending_result(item, result, now_ts);
+                    }
+                    InFlight::Look { reply, .. } => {
+                        let _ = reply.send(match result {
+                            Outcome::Ok { data } => Ok(data),
+                            Outcome::Error { message, .. } => Err(message),
+                        });
                     }
                 }
             }
@@ -3424,6 +3510,82 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_claude_ai_looks_and_a_picture_that_comes_too_late_is_dropped() {
+        let broker = Broker::start();
+        let link = Uuid::new_v4();
+        let (output, mut mailbox) = mpsc::channel(16);
+        let build = VitalsBuild {
+            mac_look: true,
+            ..vitals(VERSION_V2)
+        };
+        let _replaced = broker
+            .connect(link, build, output, vec![], vec![])
+            .await
+            .unwrap();
+        let look = |via: Platform| {
+            let broker = broker.clone();
+            async move {
+                let operation = Operation::MacLook {
+                    chat: "alpha".into(),
+                    all_displays: false,
+                    via: Some("claude.ai".into()),
+                };
+                broker.call_as(via, operation).await
+            }
+        };
+        for via in [Platform::Unknown, Platform::GeminiWeb] {
+            assert_eq!(look(via).await.unwrap_err(), LOOK_CLAUDE_ONLY);
+        }
+        while let Ok(frame) = mailbox.try_recv() {
+            assert!(!matches!(frame, ToMac::Call { .. }));
+        }
+
+        let request = tokio::spawn(look(Platform::ClaudeAi));
+        let id = loop {
+            if let ToMac::Call { id, .. } = mailbox.recv().await.unwrap() {
+                break id;
+            }
+        };
+        tokio::time::advance(CALL_TIMEOUT).await;
+        assert_eq!(request.await.unwrap().unwrap_err(), LOOK_TIMEOUT);
+        let late = FromMac::Result {
+            id,
+            result: Outcome::Ok {
+                data: json!({"text": "Safari"}),
+            },
+            checklist: None,
+        };
+        assert!(broker.receive(link, late).await);
+        let kept = broker.ask(|reply| Event::Cancel(id, reply)).await;
+        assert_eq!(kept, Some(None));
+    }
+
+    /// Other answers near the deadline are copied for the caller's Cancel; a picture never is.
+    #[tokio::test]
+    async fn a_picture_is_never_copied_for_later() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        for past in [false, true] {
+            let id = Uuid::new_v4();
+            let (reply, answer) = oneshot::channel();
+            drop(past.then_some(answer));
+            let deadline = Instant::now();
+            state.calls.insert(id, InFlight::Look { deadline, reply });
+            let result = Outcome::Ok {
+                data: json!({"text": "Safari"}),
+            };
+            state.receive(
+                FromMac::Result {
+                    id,
+                    result,
+                    checklist: None,
+                },
+                State::now_secs(),
+            );
+            assert!(state.settled.is_empty() && state.calls.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn timed_out_v2_send_returns_queued_for_mac_and_retries_after_drain_timeout() {
         let broker = Broker::start();
         let conn_id = Uuid::new_v4();
@@ -3731,6 +3893,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mac_look: true,
             output: tx,
             _replaced: replaced,
         };
@@ -3839,6 +4002,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mac_look: true,
             output: tx2,
             _replaced: replaced2,
         });
@@ -3905,6 +4069,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mac_look: true,
             output: tx,
             _replaced: replaced,
         });

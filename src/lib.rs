@@ -358,6 +358,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         rules,
         blob_max,
         checklist_edit,
+        mac_look,
     }) = serde_json::from_str(&text)
     else {
         return;
@@ -371,6 +372,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         version,
         blob_max,
         checklist_edit,
+        mac_look,
     };
     let Some(mut replaced) = broker.connect(id, vitals, sender, checklists, roster).await else {
         return;

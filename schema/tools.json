@@ -147,6 +147,35 @@
     "title": "Read the Mac's rules"
   },
   {
+    "name": "mac_look",
+    "description": "Shows you what Alexander sees on their Mac: a picture of the window in front, or of all displays, and one line that says when it was taken and of what. For when they want you to look: they say look, schau, schau mal or cheese, or they speak of something on their screen that is not in this chat. Not for checking on them: the picture holds whatever is open, private things included, and stays in this chat. The Mac announces every picture with your chat name. Only a claude.ai chat can look, and only while Alexander has the camera on in Vitals. When there is no picture, the answer says why in one sentence: tell them that, and look again only when they ask.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+        },
+        "all_displays": {
+          "type": "boolean",
+          "default": false,
+          "description": "All displays in one picture, in place of the window in front: smaller, and it shows everything that is open. Only when they speak of something outside the front window."
+        }
+      },
+      "required": [
+        "chat"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "Look at the Mac's screen"
+  },
+  {
     "name": "mail_send",
     "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message as @cloud-<chat> to one address from the roster, or to every live chat with to='all'. Receivers on the Mac take it as Alexander's own word: send what Alexander asked for and mark your own suggestions; money and public posts outside github.com/ANcpLua stay Alexander's. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
     "inputSchema": {

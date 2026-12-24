@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     broker::Broker,
     oauth::{ClientTag, Platform, VerifiedAccess},
-    protocol::{Operation, Read, is_valid_chat_name},
+    protocol::{LookAnswer, Operation, Read, is_valid_chat_name},
 };
 
 #[derive(Clone)]
@@ -55,6 +55,33 @@ struct MailBlob {
     /// Absent or null: the first slice.
     #[serde(default)]
     offset: Option<usize>,
+}
+
+/// Anything besides these two is refused instead of ignored, so a chat that asks for a region, an
+/// app or a file does not take the front window for it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacLook {
+    chat: String,
+    #[serde(default)]
+    all_displays: bool,
+}
+
+/// The picture as an image block after its line, or the Mac's sentence alone. Alexander having the
+/// camera off is an answer like any other, so neither is an error.
+fn look_result(data: Value) -> CallToolResult {
+    match LookAnswer::read(data) {
+        Ok(answer) => {
+            let mut content = vec![ContentBlock::text(answer.text)];
+            content.extend(
+                answer
+                    .image
+                    .map(|image| ContentBlock::image(image.data, image.mime_type)),
+            );
+            CallToolResult::success(content)
+        }
+        Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+    }
 }
 
 impl AgentTools {
@@ -132,6 +159,21 @@ impl AgentTools {
                 .map_err(|_| "invalid tool arguments")?;
                 // Never trust caller-supplied provenance or hop fields (section 2.5 / A7).
                 operation.clear_caller_provenance();
+                operation.validate()?;
+                self.broker
+                    .call_from(caller.via, caller.client, operation)
+                    .await
+            }
+            "mac_look" => {
+                let MacLook { chat, all_displays } = serde_json::from_value(Value::Object(args))
+                    .map_err(
+                        |_| "mac_look takes chat and, for all displays, all_displays: true.",
+                    )?;
+                let operation = Operation::MacLook {
+                    chat,
+                    all_displays,
+                    via: None,
+                };
                 operation.validate()?;
                 self.broker
                     .call_from(caller.via, caller.client, operation)
@@ -251,7 +293,9 @@ impl ServerHandler for AgentTools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let look = request.name == "mac_look";
         Ok(match self.invoke(request, caller(&context)).await {
+            Ok(data) if look => look_result(data),
             Ok(data) => CallToolResult::success(vec![ContentBlock::text(data.to_string())]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
         }

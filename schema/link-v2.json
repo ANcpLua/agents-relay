@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agents.otel.cc/schema/link-v2.json",
   "title": "agents-relay /link protocol v2",
-  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit. Since 2026-12-21 a checklist_update call carries via and, to a Vitals that says snapshot.checklist_edit, the actions edit and remove.",
+  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit. Since 2026-12-21 a checklist_update call carries via and, to a Vitals that says snapshot.checklist_edit, the actions edit and remove. Since 2026-12-24 a Vitals that says snapshot.mac_look takes the call mac_look and answers it with lookAnswer.",
   "x-max-frame-bytes": 33554432,
   "$defs": {
     "uuid": {
@@ -97,6 +97,42 @@
         }
       }
     },
+    "macLook": {
+      "type": "object",
+      "required": ["name", "arguments"],
+      "description": "Since 2026-12-24: a claude.ai chat that Alexander asked to look, answered by a result whose data is a lookAnswer. Sent only after a snapshot with mac_look true: an older Vitals cannot decode it and drops the link.",
+      "properties": {
+        "name": { "const": "mac_look" },
+        "arguments": {
+          "type": "object",
+          "required": ["chat", "all_displays", "via"],
+          "additionalProperties": false,
+          "properties": {
+            "chat": { "$ref": "#/$defs/chatName", "description": "The Mac announces the picture under this name." },
+            "all_displays": { "type": "boolean", "description": "All displays in one picture; false: the window in front." },
+            "via": { "const": "claude.ai", "description": "The platform of the caller's token, stamped by the relay, which sends the call for no other. Vitals checks it again." }
+          }
+        }
+      }
+    },
+    "lookAnswer": {
+      "type": "object",
+      "required": ["text"],
+      "additionalProperties": false,
+      "description": "The data of an ok result to mac_look. Without image, text says why there is no picture, such as that the camera is off. The relay passes it on and keeps nothing of it.",
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "One line: what was taken and when, or why nothing was." },
+        "image": {
+          "type": "object",
+          "required": ["mimeType", "data"],
+          "additionalProperties": false,
+          "properties": {
+            "mimeType": { "const": "image/jpeg" },
+            "data": { "type": "string", "contentEncoding": "base64", "pattern": "^/9j/", "maxLength": 140000, "description": "At most 105000 bytes and 1600 pixels on the longest side; the relay refuses more characters (LOOK_MAX_BASE64)." }
+          }
+        }
+      }
+    },
     "outcome": {
       "oneOf": [
         {
@@ -149,8 +185,16 @@
             "operation": {
               "type": "object",
               "required": ["name"],
-              "if": { "properties": { "name": { "const": "checklist_update" } } },
-              "then": { "$ref": "#/$defs/checklistUpdate" }
+              "allOf": [
+                {
+                  "if": { "properties": { "name": { "const": "checklist_update" } } },
+                  "then": { "$ref": "#/$defs/checklistUpdate" }
+                },
+                {
+                  "if": { "properties": { "name": { "const": "mac_look" } } },
+                  "then": { "$ref": "#/$defs/macLook" }
+                }
+              ]
             }
           }
         },
@@ -223,6 +267,10 @@
             "checklist_edit": {
               "type": "boolean",
               "description": "Since 2026-12-21: true when this Vitals takes edit and remove in checklist_update. Absent or false: the relay refuses both itself."
+            },
+            "mac_look": {
+              "type": "boolean",
+              "description": "Since 2026-12-24: true when this Vitals knows the call mac_look, whether its camera is on or off. Absent or false: the relay answers the chat itself."
             }
           }
         },
