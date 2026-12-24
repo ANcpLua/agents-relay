@@ -170,8 +170,8 @@ The answer says why, in one sentence. Which side it comes from:
    `~/RiderProjects/vitals`.
 4. "Alexander has the camera off": the switch is Alexander's, in Vitals' **Hosted agents** window. Leave it.
 5. "macOS does not let Vitals record the screen", "could not announce a picture": a permission in System
-   Settings, which is Alexander's to give. An install replaces Vitals' ad hoc signature, so the first
-   one can come back after `./install.sh`.
+   Settings, which is Alexander's to give. macOS ties the first one to the one ad hoc signed build that
+   had it, so it comes back after each install, those of the job `vitals-update` included.
 6. "something other than a JPEG that fits a tool result": the two limits differ, `LOOK_MAX_BASE64` in
    `src/protocol.rs` and `LookRules.maxBytes` in Vitals.
 
