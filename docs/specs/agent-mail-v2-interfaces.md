@@ -110,7 +110,7 @@ Standard incoming message record (`mail_read`, `mail_wait`, hook `DATA`):
 ```json
 {
   "id": "550e8400-e29b-41d4-a716-446655440000",
-  "from": "cloud-opus-web-7k2p",
+  "from": "cloud-07",
   "via": "claude.ai",
   "text": "Please verify the build.",
   "thread": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
@@ -259,7 +259,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      "inboxes": [
        {
          "name": "opus-web-7k2p",
-         "address": "cloud-opus-web-7k2p",
+         "address": "cloud-07",
          "via": "claude.ai",
          "last_call_at": "2026-12-04T17:15:00Z",
          "unread_count": 0,
@@ -269,6 +269,9 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      "blob_max": 262144
    }
    ```
+   - `address` (a number since 2026-12-24, before it `cloud-<name>`) is what agents see: `cloud-<n>`, or
+     `cloudOrchestrator-<n>` for a chat whose inbox an order opened. A change of it sends the frame too.
+     Everything else on the link names a hosted chat by `name` or `cloud-<name>`.
 4. **`outbound_ack`** (relay answer to Mac's `outbound_deliver`):
    ```json
    {
@@ -455,16 +458,22 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
     "mirroredAt": "2026-12-04T17:10:00Z",
     "peers": [ ... ],
     "hosted": [
-      { "name": "opus-web-7k2p", "address": "cloud-opus-web-7k2p", "via": "claude.ai", "lastCallAt": "2026-12-04T17:15:00Z", "unreadCount": 0, "openRequests": 0 }
+      { "name": "opus-web-7k2p", "address": "cloudOrchestrator-07", "via": "claude.ai", "lastCallAt": "2026-12-04T17:15:00Z", "unreadCount": 0, "openRequests": 0, "worksFor": "cloud-01" }
     ]
   }
   ```
+  `worksFor` (since 2026-12-24) only on a chat that got an order by mail: the address of who gave the last one. An answer (`in_reply_to`) and
+  a quoted line are no order, and an orderer that is no plain address is left out.
+- `mail_send`'s `to` takes a hosted chat as `cloud-<n>`, `cloudOrchestrator-<n>` or `cloud-<name>`, in any
+  case for a number; a number no chat has is the error `no hosted chat has the address @cloud-<n>; …`.
+  Every receipt that has `chat` also has `address`, how that chat is shown. `chat` is refused when it is a
+  number or an address with one (since 2026-12-24).
   *(If backwards compatibility with array-only callers is required during step 1, announce the switch in the `mail_roster` tool description and update `mac-agents` skill in the same rollout.)*
 - `mail_send` / `mail_reply` idempotency key lookup in relay `/data/relay.sqlite`:
   - Primary key `(chat, key)`, kept for `PENDING_TTL` (7 days).
   - For `mail_send`, target comparison uses normalized recipient string; for `mail_reply`, target comparison uses `reply_id`.
   - Digest is SHA-256 of UTF-8 `text`. Flags (`wake_cold`, `urgent`, `request_reply`) are **excluded** from mismatch checks.
-  - Same `(chat, key, target, digest)` -> return stored first receipt verbatim.
+  - Same `(chat, key, target, digest)` -> return the stored first receipt, with the addresses as they are now.
   - Same `(chat, key)` with different `target` or `digest` -> error `"delivery key already used for a different target or message"`.
   - A `state == "refused"` result inserts **no** row in the idempotency table.
 
@@ -474,13 +483,15 @@ Answers whether a signed-in hosted chat sent a message through the relay to the 
 "Confirming hosted mail"). No authentication, no text in the answer, `Cache-Control: no-store` on
 every answer of the endpoint.
 
-- `chat`: `CHAT_PATTERN`, without `cloud-`. `id`: the `key` the relay passes to the Mac, a UUID with
+- `chat`: `CHAT_PATTERN`, without `cloud-`, and not the number in the chat's address. The answer's
+  `address` (since 2026-12-24) is how the chat is shown, which agent-mail puts into the record's `from`. `id`: the `key` the relay passes to the Mac, a UUID with
   hyphens. `sha256`: 64 hex digits, over the UTF-8 bytes of the full text as passed to the Mac.
 - `200`:
   ```json
   {
     "carried": true,
     "chat": "opus-web-7k2p",
+    "address": "cloud-07",
     "id": "550e8400-e29b-41d4-a716-446655440000",
     "sha256": "<64 lowercase hex>",
     "op": "mail_reply",

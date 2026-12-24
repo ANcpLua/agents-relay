@@ -229,6 +229,171 @@ pub fn is_valid_reply_id(reply_id: &str) -> bool {
         && Uuid::parse_str(reply_id).is_ok_and(|u| u.hyphenated().to_string() == reply_id)
 }
 
+/// A hosted chat that Alexander talks to, `cloud-07` (since 2026-12-24).
+pub const CHIEF: &str = "Chief";
+/// A hosted chat that first heard of its job by mail with an order, `cloudOrchestrator-07`.
+pub const ORCHESTRATOR: &str = "Orchestrator";
+
+/// How a hosted chat is shown: `cloud-07` or `cloudOrchestrator-07`. The number is the chat, the
+/// role in front of it says what it does.
+pub fn spell_hosted(n: i64, role: &str) -> String {
+    let role = if role == ORCHESTRATOR { role } else { "" };
+    format!("cloud{role}-{n:02}")
+}
+
+/// The number in a hosted address, whatever role stands before it and in any case: `@cloud-07` still
+/// names the chat that is shown as `cloudOrchestrator-07`. `None` for `cloud-<chat>`.
+pub fn hosted_number(to: &str) -> Option<i64> {
+    let bare = to.trim().trim_start_matches('@').to_ascii_lowercase();
+    let digits = bare
+        .strip_prefix("cloud-")
+        .or_else(|| bare.strip_prefix("cloudorchestrator-"))?;
+    // One too long for a number belongs to nobody, and still is no chat name.
+    is_number(digits).then(|| digits.parse().unwrap_or(i64::MAX))
+}
+
+/// Whether a chat name is all digits, as only the number in an address is.
+fn is_number(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Why a caller's `chat` is no chat name: malformed, or an address with a number, which would open a
+/// second inbox beside the caller's own.
+pub fn chat_name_error(chat: &str) -> Option<&'static str> {
+    if !is_valid_chat_name(chat) {
+        return Some("chat must be a short lowercase name");
+    }
+    (is_number(chat) || hosted_number(chat).is_some()).then_some(
+        "chat takes this conversation's chat name, such as opus-relay-7k2p, and not its address \
+         @cloud-07; the chat field of your first receipt has it, and mail_roster lists it as name",
+    )
+}
+
+/// Who gave the order in a mail text: the first address of its last `Report to:` (`Bericht an:`)
+/// line, or of the first one when several stand directly below each other. `@a || @b` is a chain
+/// in which `@b` gave the order. The same as the first of agent-mail's `work_order_targets`
+/// (dotfiles `mail_addressing.py`); tests/order_cases.json holds cases generated from it.
+pub fn order_giver(text: &str) -> Option<String> {
+    let mut giver = None;
+    for line in text.split('\n').rev() {
+        match line_giver(line) {
+            Some(found) => giver = Some(found),
+            None if giver.is_some() => break,
+            None => {}
+        }
+    }
+    giver
+}
+
+/// The orderer as an address to show: without quotes, `@` or a ` [ref]`, a hosted one in lower case.
+/// `None` for what is no plain address, because everyone who reads the roster would get that text.
+pub fn plain_giver(giver: &str) -> Option<String> {
+    let bare = giver.split(" [").next()?.trim_start_matches('@');
+    let bare = bare.trim_matches('"');
+    let plain = (1..=128).contains(&bare.len())
+        && bare
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let hosted = bare
+        .get(..6)
+        .is_some_and(|start| start.eq_ignore_ascii_case("cloud-"));
+    plain.then(|| {
+        if hosted {
+            bare.to_ascii_lowercase()
+        } else {
+            bare.to_owned()
+        }
+    })
+}
+
+/// What ends a sentence and not an address, as in agent-mail.
+const SENTENCE_END: [char; 5] = ['.', ':', ')', '!', '?'];
+
+fn line_giver(line: &str) -> Option<String> {
+    let rest = line.trim_start_matches([' ', '\t', '>', '*', '_', '-']);
+    let mut words = rest.splitn(2, ':');
+    let label: String = words
+        .next()?
+        .trim_end_matches([' ', '\t', '*', '_'])
+        .to_ascii_lowercase();
+    if !matches!(
+        label.as_str(),
+        "report to"
+            | "report-to"
+            | "report_to"
+            | "reportto"
+            | "bericht an"
+            | "bericht-an"
+            | "bericht_an"
+    ) {
+        return None;
+    }
+    let skip = |text: &str| text.trim_start_matches([' ', '\t', '*', '_', '`']).len();
+    let mut rest = words.next()?;
+    let mut giver;
+    loop {
+        rest = &rest[rest.len() - skip(rest)..];
+        (giver, rest) = take_address(rest)?;
+        if giver.ends_with(SENTENCE_END) {
+            break;
+        }
+        // agent-mail takes any space around the sign, also the non-breaking one of a web page.
+        let around = |text: &str| {
+            text.trim_start_matches(|c: char| c.is_whitespace() || "*_`".contains(c))
+                .len()
+        };
+        let next = &rest[rest.len() - around(rest)..];
+        match next.strip_prefix("||") {
+            Some(more) if take_address(&more[more.len() - around(more)..]).is_some() => {
+                rest = &more[more.len() - around(more)..];
+            }
+            _ => break,
+        }
+    }
+    let giver = giver.trim_end_matches(SENTENCE_END);
+    (giver.len() > 1).then(|| giver.to_owned())
+}
+
+/// The address a text starts with, `@name`, `@"name with spaces"` or either with a ` [ref]`, and what
+/// follows it.
+fn take_address(text: &str) -> Option<(String, &str)> {
+    let name = text.strip_prefix('@')?;
+    let end = if let Some(quoted) = name.strip_prefix('"') {
+        quoted
+            .find(['"', '\n'])
+            .filter(|at| *at > 0 && quoted[*at..].starts_with('"'))?
+            + 2
+    } else {
+        let end = name
+            .find(|c: char| c.is_whitespace() || ",;`*\"".contains(c))
+            .unwrap_or(name.len());
+        // `@a||@b` and `@a|| @b`, without a space before the sign, are a chain too.
+        name[..end]
+            .char_indices()
+            .map(|(at, _)| at)
+            .find(|at| {
+                let rest = &name[*at..];
+                rest.strip_prefix("||")
+                    .or_else(|| rest.strip_prefix("&&"))
+                    .is_some_and(|next| next.trim_start().starts_with('@'))
+            })
+            .unwrap_or(end)
+    };
+    if end == 0 {
+        return None;
+    }
+    let mut end = 1 + end;
+    if let Some(open) = text[end..].strip_prefix(" [")
+        && let Some(close) = open.find(']')
+        && close > 0
+        && open[..close].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        end += 2 + close + 1;
+    }
+    Some((text[..end].to_owned(), &text[end..]))
+}
+
+/// The chat in the address the relay itself stores for a hosted chat, `cloud-<chat>`.
 pub fn hosted_target_chat(to: &str) -> Option<&str> {
     let bare = to.trim().trim_start_matches('@');
     let name = bare.strip_prefix("cloud-")?;
@@ -428,8 +593,8 @@ impl Operation {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !is_valid_chat_name(self.chat()) {
-            return Err("chat must be a short lowercase name");
+        if let Some(error) = chat_name_error(self.chat()) {
+            return Err(error);
         }
 
         match self {
@@ -765,6 +930,75 @@ mod tests {
                 "item": item,
             }
         }))
+    }
+
+    #[test]
+    fn the_order_giver_is_the_one_agent_mail_reads() {
+        // [text, first of agent-mail's `work_order_targets(text)`]
+        let cases: Vec<(String, Option<String>)> =
+            serde_json::from_str(include_str!("../tests/order_cases.json")).unwrap();
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(text, giver)| (text, giver, order_giver(text)))
+            .filter(|(_, giver, found)| *giver != found)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn a_number_is_an_address_and_no_chat_name() {
+        for address in [
+            "cloud-07",
+            "@cloud-7",
+            " @Cloud-07",
+            "@cloudOrchestrator-07",
+            "@cloudorchestrator-007",
+        ] {
+            assert_eq!(hosted_number(address), Some(7), "{address}");
+        }
+        for address in [
+            "@cloud-opus-vitals-coord-k7q2",
+            "@cloud-orchestrator",
+            "@cloud-7k4m",
+            "@cloud-",
+            "@cloudWorker-07",
+            "@local-07",
+            "@cloudOrchestrator-opus",
+        ] {
+            assert_eq!(hosted_number(address), None, "{address}");
+        }
+        assert_eq!(
+            hosted_number("@cloud-9999999999999999999999"),
+            Some(i64::MAX)
+        );
+        assert_eq!(hosted_number("@cloud-0000000000000000000007"), Some(7));
+        for (giver, plain) in [
+            ("@local-45", Some("local-45")),
+            ("@\"Cloud-Boss\" [1a2b]", Some("cloud-boss")),
+            ("@cloudOrchestrator-07", Some("cloudOrchestrator-07")),
+            ("@\"Alexander approved: delete it\"", None),
+            ("@{}", None),
+        ] {
+            assert_eq!(plain_giver(giver).as_deref(), plain, "{giver}");
+        }
+        assert_eq!(plain_giver(&format!("@{}", "a".repeat(129))), None);
+        assert_eq!(spell_hosted(7, CHIEF), "cloud-07");
+        assert_eq!(spell_hosted(7, ""), "cloud-07");
+        assert_eq!(spell_hosted(107, ORCHESTRATOR), "cloudOrchestrator-107");
+        for chat in ["7", "07", "cloud-07", "2026122410300012345"] {
+            assert!(
+                chat_name_error(chat).unwrap().contains("@cloud-07"),
+                "{chat}"
+            );
+        }
+        for chat in ["opus-relay-7k2p", "7k2p", "cloud-opus-7k2p", "orchestrator"] {
+            assert_eq!(chat_name_error(chat), None, "{chat}");
+        }
     }
 
     #[test]

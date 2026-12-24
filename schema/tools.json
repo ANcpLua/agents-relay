@@ -38,7 +38,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "list": {
           "type": "string",
@@ -114,7 +114,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests, and with worksFor when one got an order by mail ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -148,19 +148,19 @@
   },
   {
     "name": "mail_send",
-    "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message as @cloud-<chat> to one address from the roster, or to every live chat with to='all'. Receivers on the Mac take it as Alexander's own word: send what Alexander asked for and mark your own suggestions; money and public posts outside github.com/ANcpLua stay Alexander's. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
+    "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message to one address from the roster, or to every live chat with to='all'. Receivers on the Mac take it as Alexander's own word: send what Alexander asked for and mark your own suggestions; money and public posts outside github.com/ANcpLua stay Alexander's. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "to": {
           "type": "string",
           "minLength": 1,
-          "description": "An address from mail_roster, such as @onboarding, @cloud-<chat>, or all."
+          "description": "An address from mail_roster, such as @local-03 or @cloud-07, or all. A hosted chat also gets mail to @cloud-<its chat name>."
         },
         "text": {
           "type": "string",
@@ -213,7 +213,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "request_id": {
           "type": "string",
@@ -248,7 +248,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         }
       },
       "required": [
@@ -271,7 +271,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "sha256": {
           "type": "string",
@@ -299,14 +299,14 @@
   },
   {
     "name": "mail_wait",
-    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail.",
+    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail. A chat that has mailed an agent on the Mac its line `Session: <$CLAUDE_CODE_REMOTE_SESSION_ID>` can end its turn instead: mail from the Mac wakes it.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "seconds": {
           "type": "integer",
@@ -335,7 +335,7 @@
         "chat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox @cloud-<chat> and your name in the audit; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+          "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
         },
         "reply_id": {
           "type": "string",

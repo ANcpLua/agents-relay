@@ -599,6 +599,7 @@ impl State {
                             &receipt,
                             now_ts,
                         );
+                        self.store.show_addresses(&mut receipt);
                         receipt
                     }),
                     Some(_) => None,
@@ -689,8 +690,11 @@ impl State {
         id: Uuid,
         deadline: Instant,
         reply: Reply<ToolResult>,
-        answer: ToolResult,
+        mut answer: ToolResult,
     ) {
+        if let Ok(value) = &mut answer {
+            self.store.show_addresses(value);
+        }
         let kept = answer.as_ref().ok().cloned();
         let sent = reply.send(answer).is_ok();
         let now = Instant::now();
@@ -1431,6 +1435,19 @@ impl State {
             return;
         }
 
+        // From here on a hosted recipient is `cloud-<chat>`, however the caller spelled it.
+        let to = match self.store.hosted_chat(&to) {
+            Ok(Some(chat)) => format!("cloud-{chat}"),
+            Ok(None) => to,
+            Err(err) => {
+                let gone = supplied_key.and_then(|key| self.store.sent_to_gone(&chat, key, &to));
+                let Some(gone) = gone else {
+                    let _ = reply.send(Err(err));
+                    return;
+                };
+                gone
+            }
+        };
         let missing_key = supplied_key.is_none();
         let key = supplied_key.unwrap_or_else(Uuid::new_v4);
         let target = normalize_target(&to);
@@ -1584,6 +1601,7 @@ impl State {
                     now_ts,
                 );
             }
+            self.store.note_order(dest_chat, &text);
             self.wake_chat(dest_chat);
             self.maybe_push_hosted_roster(now_ts);
             let mut receipt = json!({
@@ -2210,7 +2228,12 @@ impl State {
                 StoppedAction::Dismiss => self.store.dismiss_stopped(message_id),
                 StoppedAction::Continue => {
                     if let Some(item) = self.store.take_stopped(message_id, now_ts) {
-                        if let Some(dest_chat) = hosted_target_chat(&item.target) {
+                        // A build without numbers can have stopped one to `cloud-07`.
+                        let numbered = self.store.hosted_chat(&item.target).ok().flatten();
+                        if let Some(dest_chat) = numbered
+                            .as_deref()
+                            .or_else(|| hosted_target_chat(&item.target))
+                        {
                             if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
                                 self.push_hosted_roster(now_ts);
                             }
@@ -2260,7 +2283,11 @@ impl State {
                                 0,
                                 now_ts,
                             );
+                            if item.in_reply_to.is_none() {
+                                self.store.note_order(dest_chat, &item.text);
+                            }
                             self.wake_chat(dest_chat);
+                            self.maybe_push_hosted_roster(now_ts);
                         } else {
                             let _ = self.store.enqueue_pending(&item, now_ts);
                             self.drain_pending();
@@ -2659,14 +2686,18 @@ impl State {
                         || row.last_call_ts >= active_cutoff
                 })
                 .map(|row| {
-                    json!({
+                    let mut chat = json!({
                         "name": row.entry.name,
                         "address": row.entry.address,
                         "via": row.entry.via,
                         "lastCallAt": row.entry.last_call_at,
                         "unreadCount": row.unread_count,
                         "openRequests": row.open_requests,
-                    })
+                    });
+                    if !row.works_for.is_empty() {
+                        chat["worksFor"] = json!(row.works_for);
+                    }
+                    chat
                 })
                 .collect();
             return Ok(json!({
@@ -2728,16 +2759,17 @@ impl State {
     }
 }
 
-/// Name, platform, unread count, open requests and recency step of each hosted inbox: what Vitals
-/// shows or hides a hosted row by. Without the step a chat that called again after two idle hours
-/// with nothing unread or open stayed hidden in Vitals (2026-12-21).
-type HostedRosterSig = (String, String, i64, i64, i64);
+/// Name, address, platform, unread count, open requests and recency step of each hosted inbox: what
+/// Vitals shows, or shows or hides a hosted row by. Without the step a chat that called again after
+/// two idle hours with nothing unread or open stayed hidden in Vitals (2026-12-21).
+type HostedRosterSig = (String, String, String, i64, i64, i64);
 
 fn hosted_roster_sig(rows: &[crate::store::HostedRosterRow]) -> Vec<HostedRosterSig> {
     rows.iter()
         .map(|row| {
             (
                 row.entry.name.clone(),
+                row.entry.address.clone(),
                 row.entry.via.clone(),
                 row.unread_count,
                 row.open_requests,
@@ -3126,7 +3158,7 @@ mod tests {
         let receipt = cancel(&mut state, call).expect("Cancel returns the stored receipt");
         assert_eq!(receipt["state"], "queuedForMac");
         assert_eq!(receipt["id"], key.hyphenated().to_string());
-        let IdempotencyLookup::Hit(stored) = state.store.lookup_delivery(
+        let IdempotencyLookup::Hit(mut stored) = state.store.lookup_delivery(
             "alpha",
             Platform::ClaudeAi,
             key,
@@ -3136,6 +3168,7 @@ mod tests {
         ) else {
             panic!("the receipt is stored under the key");
         };
+        state.store.show_addresses(&mut stored);
         assert_eq!(stored, receipt);
         // The kept answer is handed out once.
         assert!(cancel(&mut state, call).is_none());
@@ -3302,7 +3335,10 @@ mod tests {
         assert!(state.store.lookup_request(&request).is_some());
         let retried = answer_with(&mut state, &request, Uuid::new_v4()).unwrap();
         assert_eq!(retried["state"], "parked");
-        assert_eq!(retried["recipient"], "cloud-asker");
+        assert_eq!(
+            retried["recipient"],
+            state.store.hosted_address("asker").as_str()
+        );
         assert!(state.store.lookup_request(&request).is_none());
         let inbox = state.store.pop_messages("asker", now);
         assert_eq!(inbox.len(), 1);

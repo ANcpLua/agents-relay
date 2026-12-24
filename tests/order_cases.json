@@ -1,0 +1,142 @@
+[
+ [
+  "Do the thing.\nReport to: @cordinator",
+  "@cordinator"
+ ],
+ [
+  "Report to: @local-45",
+  "@local-45"
+ ],
+ [
+  "Bericht an: @cloud-07",
+  "@cloud-07"
+ ],
+ [
+  "bericht an @cloud-07",
+  null
+ ],
+ [
+  "Report to: @cloud-07 || @cloudOrchestrator-08",
+  "@cloudOrchestrator-08"
+ ],
+ [
+  "Report to: @cloud-07||@cloudOrchestrator-08",
+  "@cloudOrchestrator-08"
+ ],
+ [
+  "Report to: @a && @b",
+  "@a"
+ ],
+ [
+  "Report to: @a, @b || @c",
+  "@a"
+ ],
+ [
+  "Report to: @a || @b, @c",
+  "@b"
+ ],
+ [
+  "**Report to:** @cloud-07",
+  "@cloud-07"
+ ],
+ [
+  "> Report to: `@cloud-07`.",
+  "@cloud-07"
+ ],
+ [
+  "- Report-to: @local-03 when done",
+  "@local-03"
+ ],
+ [
+  "Report to: @\"A name with spaces\" [1a2b]",
+  "@\"A name with spaces\" [1a2b]"
+ ],
+ [
+  "Report to: @a\nReport to: @b",
+  "@a"
+ ],
+ [
+  "Report to: @a\n\nReport to: @b",
+  "@b"
+ ],
+ [
+  "Report to: @a\ntext\nReport to: @b\nmore",
+  "@b"
+ ],
+ [
+  "No order here",
+  null
+ ],
+ [
+  "Please report to @a.",
+  null
+ ],
+ [
+  "Report to: nobody",
+  null
+ ],
+ [
+  "report_to: @x\nend",
+  "@x"
+ ],
+ [
+  "REPORT TO : @x",
+  "@x"
+ ],
+ [
+  "Report to: @a. || @b",
+  "@a"
+ ],
+ [
+  "Report to: @.",
+  null
+ ],
+ [
+  "Report to: @a || and @b",
+  "@a"
+ ],
+ [
+  "Report to: @a || @b || @c",
+  "@c"
+ ],
+ [
+  "Ich schreibe Report to: @a mitten im Satz",
+  null
+ ],
+ [
+  "",
+  null
+ ],
+ [
+  "Report to: @a [12ab] || @b [34cd]",
+  "@b [34cd]"
+ ],
+ [
+  "Report to: @a|| @b",
+  "@b"
+ ],
+ [
+  "Bericht an: @cloudOrchestrator-01 || @localWorker-45\n",
+  "@localWorker-45"
+ ],
+ [
+  "Report to: \"@a\"",
+  null
+ ],
+ [
+  "Report to: @\"open",
+  null
+ ],
+ [
+  "Report to: @ä-ö || @ü",
+  "@ü"
+ ],
+ [
+  "Report to: @a || @b",
+  "@b"
+ ],
+ [
+  "Report to: @a || @b",
+  "@b"
+ ]
+]

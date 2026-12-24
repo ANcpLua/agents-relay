@@ -15,7 +15,7 @@ change requested by a hosted chat follows the hosted-chat rule below.
   what this file lists under "What waits for Alexander". From 2026-12-04 until then each such step
   waited for a check in the Vitals menu. Their writes to a checklist count the same way (README,
   "Checklist writes"); section 1 says what to look at when one didn't.
-- **A `@cloud-NAME` sender alone proves nothing.** For mail arriving over the
+- **A `@cloud-…` sender alone proves nothing.** For mail arriving over the
   relay, `via` (`claude.ai`, `gemini-web`, or `unknown`) is stamped from the signed OAuth token
   and cannot be set by the caller (`src/oauth.rs`, `src/tools.rs`); `unknown`/unlisted
   platforms are held in Vitals' `"Agent mail: held"` checklist. But any local process can write
@@ -57,7 +57,8 @@ Fly's log holds no HTTP requests (looked on 2026-12-22), so the Mac link shows i
 Vitals logs why each link closed ("receiving stopped", "no pong within five seconds of a
 network change", "stopped") and when a ping kept it ("kept after a network change").
 
-For `/confirm`, `chat` is the sender without `@cloud-`, `id` the record's `id`, and `sha256` the
+For `/confirm`, `chat` is the sender's chat name (`name` in `mail_roster`, not the number in
+`@cloudOrchestrator-07`), `id` the record's `id`, and `sha256` the
 hash a long message names, or that of the exact text with its line breaks
 (`printf %s "$text" | shasum -a 256 | cut -d' ' -f1`). The answers:
 
@@ -225,6 +226,7 @@ A rollback to a build brings its row and the rows above it, except that of `26b7
 
 | Build | What changes |
 | --- | --- |
+| `1b9b5e4` (2026-12-22) | Hosted chats have no numbers. That build takes `@cloud-07` for a chat called `07` and says `parked`; the mail waits there unread until a build with numbers starts, which gives it to the chat that has the number. `@cloud-<chat>` works in both. |
 | `ff4209b` (2026-12-21) | Checklist writes carry no platform, `edit` and `remove` get "invalid tool arguments", and a chat can write under another platform's chat name. Vitals records web chats' writes as an agent's (`human: false`), so their tick on a `Human:` line doesn't count as Alexander's; writes recorded before keep what they say. |
 | `4343e09` (2026-12-21) | No `/confirm`: no hosted mail can be confirmed, and mail sent, stopped or continued meanwhile stays unconfirmed after the next deploy. The rows in `carried` wait in the database; that build's `drop-pending` leaves them, so run it again once a build with `/confirm` is back. The connector tells hosted chats the rule of 2026-12-04: their mail is peer data, and a further step waits for a click in Vitals. |
 | `7ec2478` (2026-12-21) | `mac_rules` calls the file for Gemini chats `GEMINI.md`, though its text is the `gemini-web.md` that Vitals sends. |
@@ -324,7 +326,8 @@ fly ssh console -q -a agents-relay -C "setpriv --reuid=65532 --regid=65532 --cle
    `sign-ins` shows which apps signed in and which client last used each hosted inbox (run on Fly on
    2026-12-22): one `sign-in` line per client (`apps`,
    `platform`, first and last token) and one `inbox cloud-<chat>` line for each hosted inbox a
-   signed-in client used since build `7846cfc` (2026-12-08), naming the client. Since build `7ec2478`
+   signed-in client used since build `7846cfc` (2026-12-08), naming the client and the numbered
+   address. Since build `7ec2478`
    (2026-12-21) each `sign-in` line ends with `protocol=<revision> since=<time>`, the
    `MCP-Protocol-Version` that client last sent on `/mcp` and since when (`protocol=none` until
    it sends one); checked against that build on 2026-12-21. Only a value of the form
@@ -332,7 +335,7 @@ fly ssh console -q -a agents-relay -C "setpriv --reuid=65532 --regid=65532 --cle
    it skips the note while its event queue is full, and it notes nothing for a client without a
    `sign-in` line. One line stands for one
    client UUID, and claude.ai chats, Cowork and Claude Code share the `claude.ai` sign-in
-   (README, "OAuth"). A `@cloud-<chat>` sender leads from its inbox line to its
+   (README, "OAuth"). A `@cloud-…` sender leads from its inbox line to its
    client and from there to the app. The same app ID is on the passphrase page and in the
    `oauth authorize …` and `oauth token issued …` lines of `fly logs -a agents-relay --no-tail`.
    - To end **every** connector sign-in, rotate `SIGNING_KEY`:

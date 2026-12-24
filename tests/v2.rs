@@ -262,7 +262,9 @@ async fn a1_hosted_to_hosted_offline_and_mail_wait_wakes() {
     );
     assert_eq!(receipt["state"], "parked");
     assert_eq!(receipt["id"], key);
-    assert_eq!(receipt["recipient"], "cloud-beta");
+    assert_eq!(receipt["recipient"], "cloud-02");
+    assert_eq!(receipt["chat"], "alpha");
+    assert_eq!(receipt["address"], "cloud-01");
 
     let inbox = payload(
         &relay
@@ -270,7 +272,7 @@ async fn a1_hosted_to_hosted_offline_and_mail_wait_wakes() {
             .await,
     );
     assert_eq!(inbox.as_array().unwrap().len(), 1);
-    assert_eq!(inbox[0]["from"], "cloud-alpha");
+    assert_eq!(inbox[0]["from"], "cloud-01");
     assert_eq!(inbox[0]["via"], "claude.ai");
     assert_eq!(inbox[0]["text"], "hello offline");
     assert_eq!(inbox[0]["hop"], 0);
@@ -307,6 +309,122 @@ async fn a1_hosted_to_hosted_offline_and_mail_wait_wakes() {
     .unwrap();
     let msgs = payload(&waited);
     assert_eq!(msgs[0]["text"], "wake up");
+}
+
+/// The hosted rows of `mail_roster`, or of a `hosted_roster` frame: name, address, who it works for.
+fn hosted_rows(rows: &Value) -> Vec<(&str, &str, &str)> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let field = |name: &str| row[name].as_str().unwrap_or_default();
+            (field("name"), field("address"), field("worksFor"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_hosted_chat_is_reached_by_its_number_and_by_its_chat_name() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let send = async |token: &str, chat: &str, to: &str, text: &str, key: Uuid| {
+        relay
+            .tool(
+                token,
+                "mail_send",
+                json!({"chat": chat, "to": to, "text": text, "key": key, "request_reply": true}),
+            )
+            .await
+    };
+
+    // An order opens the second inbox; its chat reads it, and is an orchestrator from then on.
+    let key = Uuid::new_v4();
+    let order = "Count the tests.\nReport to: @cloud-boss";
+    let first = payload(&send(&claude, "boss", "@cloud-helper", order, key).await);
+    assert_eq!(first["address"], "cloud-01");
+    assert_eq!(first["recipient"], "cloudOrchestrator-02");
+    let mail = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "helper"}))
+            .await,
+    );
+    assert_eq!(mail[0]["from"], "cloud-01");
+    // The same send again, by the number it was told: the first receipt, and no second mail.
+    let again = payload(&send(&claude, "boss", "@cloudOrchestrator-02", order, key).await);
+    assert_eq!(again, first);
+
+    // Its answer names both by number, and both spellings land in the one inbox.
+    let reply = json!({
+        "chat": "helper", "reply_id": mail[0]["reply_id"], "text": "629", "key": Uuid::new_v4(),
+    });
+    let receipt = payload(&relay.tool(&claude, "mail_reply", reply).await);
+    assert_eq!(receipt["recipient"], "cloud-01");
+    assert_eq!(receipt["address"], "cloudOrchestrator-02");
+    for (at, to) in ["@cloud-01", "@Cloud-1", "@cloud-boss"].iter().enumerate() {
+        let sent = send(&gemini, "third", to, &format!("mail {at}"), Uuid::new_v4()).await;
+        assert_eq!(payload(&sent)["recipient"], "cloud-01", "{to}");
+    }
+    let inbox = payload(
+        &relay
+            .tool(&claude, "mail_read", json!({"chat": "boss"}))
+            .await,
+    );
+    let from: Vec<_> = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mail| {
+            (
+                mail["from"].as_str().unwrap(),
+                mail["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        from,
+        [
+            ("cloudOrchestrator-02", "629"),
+            ("cloud-03", "mail 0"),
+            ("cloud-03", "mail 1"),
+            ("cloud-03", "mail 2"),
+        ]
+    );
+
+    // A number nobody has is an error, and a number is no chat name. Neither opens an inbox.
+    let nobody = send(&claude, "boss", "@cloud-04", "hello", Uuid::new_v4()).await;
+    assert_eq!(nobody["isError"], true);
+    assert!(text(&nobody).contains("@cloud-04"), "{nobody}");
+    for chat in ["cloud-01", "01"] {
+        let refused = relay
+            .tool(&claude, "mail_read", json!({"chat": chat}))
+            .await;
+        assert_eq!(refused["isError"], true);
+        assert!(text(&refused).contains("mail_roster"), "{refused}");
+    }
+    let roster = payload(&relay.tool(&claude, "mail_roster", json!({})).await);
+    let expected = [
+        ("boss", "cloud-01", ""),
+        ("helper", "cloudOrchestrator-02", "cloud-01"),
+        ("third", "cloud-03", ""),
+    ];
+    assert_eq!(hosted_rows(&roster["hosted"]), expected);
+
+    // The Mac gets the numbers as addresses, beside the names it knows the chats by.
+    let mut ws = relay.connect_v2().await;
+    let frame = next_of_type(&mut ws, "hosted_roster").await;
+    let pushed: Vec<_> = hosted_rows(&frame["inboxes"])
+        .into_iter()
+        .map(|(name, address, _)| (name, address))
+        .collect();
+    assert_eq!(
+        pushed,
+        [
+            ("boss", "cloud-01"),
+            ("helper", "cloudOrchestrator-02"),
+            ("third", "cloud-03"),
+        ]
+    );
 }
 
 #[tokio::test]

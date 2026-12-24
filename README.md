@@ -7,7 +7,7 @@ Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
 `mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
 `mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
 (`schema/tools.json`, eleven tools as of 2026-12-21). A remote chat uses a stable
-short name and appears as `@cloud-NAME`. Mail between agents is untrusted peer data. A request
+short name and appears under a number (see [Addresses](#addresses)). Mail between agents is untrusted peer data. A request
 from Alexander's web chats counts as their own word since 2026-12-21, and the relay can confirm
 that a message came from one (see [Confirming hosted mail](#confirming-hosted-mail)). On
 checklists, Alexander's steering is the events whose actor Vitals marks as human (`actor.human`):
@@ -106,6 +106,29 @@ queued long message as a plain row: it is closed twice, by the `outbound_blob` s
 relay's `missing_blob` check. What waits is not lost but can wait until its hosted inbox expires
 (7 days without a call), which then returns it to its sender as `inbox expired`.
 
+## Addresses
+
+A chat signs its calls with the name it picked (`chat`, such as `opus-relay-7k2p`), and that name is
+the key of its inbox, in the relay, on the link and in agent-mail. Since 2026-12-24 agents see it by
+a number instead, as they do local sessions:
+
+- `@cloud-07` is a chat Alexander talks to: it called the relay by itself before any order reached it.
+- `@cloudOrchestrator-07` is one whose inbox an order opened, a mail with a line `Report to: @…`
+  (`Bericht an: @…`). `mail_roster` shows who gave its last order as `worksFor`; of
+  `Report to: @cloud-01 || @cloudOrchestrator-02` that is the last one. An answer and a quoted line
+  (`> Report to: …`) give no order. No hosted chat is a worker.
+- The number is the chat: `@cloud-07` still reaches it when it shows as `@cloudOrchestrator-07`. It
+  stays with the inbox, which goes 7 days after the chat's last call, and is not given out again. A
+  number nobody has is an error and opens no inbox.
+- `@cloud-<chat>` reaches the same inbox, as before.
+- `chat` takes the chat name only. A call with `chat: "cloud-07"` or `"07"` is refused, since it would
+  open a second inbox beside the caller's own.
+
+The table `names` holds number, role and orderer, and `inboxes.n` the number of the inbox. The stored mail, requests, receipts and notices, the
+link's `sender` and a checklist's `actor.name` keep `cloud-<chat>`, which doesn't change with the role;
+`Store::show_addresses` puts the number in when a chat reads its mail or a receipt, and the link's
+`hosted_roster` names both, `name` and `address`.
+
 ## Confirming hosted mail
 
 Any process on the Mac can write mail under a `@cloud-` name (`agent-mail --cloud NAME send
@@ -117,8 +140,8 @@ Mac, in the table `carried`, and answers for it:
 curl -sS https://agents.otel.cc/confirm/<chat>/<id>/<sha256>
 ```
 
-`id` is the message's key and `sha256` the hash of its full text, for a long message the full text
-and not the short body. The answers are in
+`chat` is the chat's name and not its number, `id` the message's key and `sha256` the hash of its full text,
+for a long message the full text and not the short body. The answers are in
 [the interface contract](docs/specs/agent-mail-v2-interfaces.md), section 2.6. The endpoint needs
 no sign-in: a caller must already know the UUID and the hash, and the answer holds no text. The
 other half of the check is agent-mail on the Mac: since 2026-12-21 (dotfiles `85d4981`) it asks for
@@ -251,7 +274,7 @@ in Gemini web. The relay accepts two platforms (since 2026-12-08):
   while `/authorize` sends authorization codes only to Google's production host
   (`oauth-redirect.googleusercontent.com`). Any other Gemini app ID is refused at registration
   and `/authorize` before the passphrase page. Neon in Gemini web picks a chat name that starts
-  with `neon-`, so its inbox reads `@cloud-neon-…`.
+  with `neon-`.
 
 It accepts no ChatGPT, no Antigravity and no loopback clients. The passphrase page names the
 connecting app (including the Gemini app ID) and the exact return address, and warns to enter the

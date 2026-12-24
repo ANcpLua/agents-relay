@@ -54,8 +54,9 @@ agent may be woken when he says so explicitly or when another agent asks for it.
 - **Vitals link:** the WebSocket that Vitals on the Mac opens to the relay's `/link`. Every call
   that runs on the Mac passes through it.
 - **Hosted inbox:** the inbox of a chat that uses the Mac agents connector. Its identity is
-  `cloud:NAME` and its address is `@cloud-NAME`. Neon in Antigravity counts as hosted when it calls
-  through the connector, because the relay cannot tell it from any other connector client.
+  `cloud:NAME` and its address is `@cloud-NAME`; since 2026-12-24 agents see it by a number (README,
+  "Addresses"). Neon in Antigravity counts as hosted when it calls through the connector, because the
+  relay cannot tell it from any other connector client.
 - **Local inbox:** every other inbox (`claude:`, `agy:`, `app:`, `human`), reached through hooks,
   `agent-mail` or the `local-agents` server. An agy chat that sends with `agent-mail` or
   `local-agents` is local.

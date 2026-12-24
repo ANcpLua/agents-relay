@@ -9,10 +9,11 @@ use uuid::Uuid;
 use crate::{
     oauth::Platform,
     protocol::{
-        CARRIED_TTL_SECS, HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry,
-        KEY_CONFLICT_ERROR, OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS, RELEASED_NOTE,
-        REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, is_valid_chat_name, named_blob,
-        normalize_target, preview_line,
+        CARRIED_TTL_SECS, CHIEF, HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry,
+        KEY_CONFLICT_ERROR, ORCHESTRATOR, OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS,
+        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, chat_name_error,
+        hosted_number, hosted_target_chat, is_valid_chat_name, named_blob, normalize_target,
+        order_giver, plain_giver, preview_line, spell_hosted,
     },
 };
 
@@ -140,6 +141,8 @@ pub struct ActivePlatformInbox {
 #[derive(Debug, Clone)]
 pub struct HostedRosterRow {
     pub entry: HostedInboxEntry,
+    /// Who gave the chat its last order by mail, as an address without `@`; empty without one.
+    pub works_for: String,
     pub last_call_ts: i64,
     pub unread_count: i64,
     pub open_requests: i64,
@@ -317,7 +320,18 @@ impl Store {
                 asker TEXT,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY (chat, id, sha256)
-            );",
+            );
+            -- Since 2026-12-24 a hosted chat has a number, which it is shown by. AUTOINCREMENT and
+            -- rows that stay give none out twice; held = 0 is a chat whose inbox is gone.
+            CREATE TABLE IF NOT EXISTS names (
+                n INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat TEXT NOT NULL,
+                role TEXT NOT NULL,
+                boss TEXT NOT NULL DEFAULT '',
+                since INTEGER NOT NULL,
+                held INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_names_chat ON names(chat) WHERE held = 1;",
         )?;
         // Columns added on 2026-12-08: which client queued an item, which client used an inbox.
         for (table, column) in [
@@ -338,7 +352,210 @@ impl Store {
         // Added on 2026-12-21: the id a stopped message gets if Alexander continues it, chosen
         // when it stops (`record_stopped`). Empty for one stopped by an earlier build.
         add_column(&conn, "stopped", "release_id", "TEXT NOT NULL DEFAULT ''")?;
-        Ok(Self { conn })
+        // The number of the inbox. A build without numbers leaves it at 0, also when it gives an
+        // expired inbox to a new owner.
+        add_column(&conn, "inboxes", "n", "INTEGER NOT NULL DEFAULT 0")?;
+        let store = Self { conn };
+        store.number_inboxes()?;
+        Ok(store)
+    }
+
+    /// What a build without numbers left to do: on the first start, and after a rollback to one.
+    fn number_inboxes(&self) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Such a build took `@cloud-07` for a chat called `07` and opened an inbox nobody can read.
+        let strays = tx
+            .prepare(
+                "SELECT i.name, c.chat FROM inboxes i JOIN names c ON c.n = CAST(i.name AS INTEGER)
+                 WHERE i.n = 0 AND i.via = '' AND i.name NOT GLOB '*[^0-9]*' AND c.held = 1
+                   AND c.chat != i.name",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        for (stray, chat) in strays {
+            tx.execute(
+                "UPDATE messages SET to_chat = ?2 WHERE to_chat = ?1",
+                params![stray, chat],
+            )?;
+            for table in ["requests", "deliveries", "stopped"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET target = ?2 WHERE target = ?1"),
+                    params![format!("cloud-{stray}"), format!("cloud-{chat}")],
+                )?;
+            }
+            clear_inbox(&tx, &stray)?;
+        }
+        let last: i64 = tx.query_row("SELECT COALESCE(MAX(n), 0) FROM names", [], |r| r.get(0))?;
+        // One that no chat has used yet has no platform and no role.
+        tx.execute_batch(
+            "UPDATE names SET held = 0 WHERE held = 1
+                 AND NOT EXISTS (SELECT 1 FROM inboxes i WHERE i.name = chat AND i.n = names.n);
+             INSERT INTO names(chat, role, since)
+                 SELECT name, CASE via WHEN '' THEN '' ELSE 'Chief' END, last_call_at FROM inboxes
+                 WHERE n = 0 ORDER BY rowid;
+             UPDATE inboxes SET n = (SELECT c.n FROM names c WHERE c.chat = name AND c.held = 1)
+                 WHERE n = 0;",
+        )?;
+        // The orders that came before the number.
+        let mail = tx
+            .prepare(
+                "SELECT m.to_chat, m.record_json FROM messages m
+                 JOIN names c ON c.chat = m.to_chat AND c.held = 1
+                 WHERE c.n > ?1 AND m.kind = 'message' ORDER BY m.seq",
+            )?
+            .query_map(params![last], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        for (chat, raw) in mail {
+            let record: Value = serde_json::from_str(&raw).unwrap_or_default();
+            if record.get("in_reply_to").is_some_and(|id| !id.is_null()) {
+                continue;
+            }
+            let long: Option<String> = tx
+                .query_row(
+                    "SELECT text FROM blobs WHERE sha256 = ?1",
+                    params![record["blob"]["sha256"].as_str().unwrap_or_default()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(text) = long.as_deref().or(record["text"].as_str()) {
+                self.note_order(&chat, text);
+            }
+        }
+        tx.commit()
+    }
+
+    /// The hosted chat an address names: `cloud-<chat>` its own, a number the one that has it now.
+    /// `None` for an address on the Mac, an error for a number without a chat, which must not open
+    /// an inbox under that number.
+    pub fn hosted_chat(&self, to: &str) -> Result<Option<String>, String> {
+        let nobody = || {
+            format!(
+                "no hosted chat has the address @{}; mail_roster lists the ones there are",
+                normalize_target(to)
+            )
+        };
+        let Some(n) = hosted_number(to) else {
+            // `@cloud-cloud-07` names no chat, because no chat can call itself that.
+            return match hosted_target_chat(to) {
+                Some(chat) if chat_name_error(chat).is_some() => Err(nobody()),
+                chat => Ok(chat.map(str::to_owned)),
+            };
+        };
+        self.conn
+            .query_row(
+                "SELECT chat FROM names WHERE n = ?1 AND held = 1",
+                params![n],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("store error: {e}"))?
+            .map(Some)
+            .ok_or_else(nobody)
+    }
+
+    /// `cloud-<chat>` for a number whose inbox is gone, if `chat` sent it mail under this key: a retry
+    /// gets the stored receipt then, too.
+    pub fn sent_to_gone(&self, chat: &str, key: Uuid, to: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT d.target FROM names c JOIN deliveries d ON d.target = 'cloud-' || c.chat
+                 WHERE c.n = ?1 AND d.chat = ?2 AND d.key_id = ?3",
+                params![hosted_number(to)?, chat, key.hyphenated().to_string()],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// How a hosted chat is shown now, or was when its inbox went; `cloud-<chat>` for one the relay
+    /// never had.
+    #[cfg(test)]
+    pub fn hosted_address(&self, chat: &str) -> String {
+        self.hosted_address_at(chat, i64::MAX)
+    }
+
+    /// The same for the chat that had this name at a time: after 7 days without a call the name can
+    /// pass to another one, with another number. The first owner's number, when it had none yet.
+    fn hosted_address_at(&self, chat: &str, at: i64) -> String {
+        self.conn
+            .query_row(
+                "SELECT n, role FROM names WHERE chat = ?1
+                 ORDER BY since <= ?2 DESC, CASE WHEN since <= ?2 THEN -n ELSE n END LIMIT 1",
+                params![chat, at],
+                |row| Ok(spell_hosted(row.get(0)?, &row.get::<_, String>(1)?)),
+            )
+            .unwrap_or_else(|_| format!("cloud-{chat}"))
+    }
+
+    /// Who gave an order, as `names.boss` keeps it: a hosted chat by its number, which stays its own.
+    fn boss_address(&self, boss: String) -> String {
+        hosted_number(&boss)
+            .and_then(|n| {
+                self.conn
+                    .query_row("SELECT role FROM names WHERE n = ?1", params![n], |r| {
+                        Ok(spell_hosted(n, &r.get::<_, String>(0)?))
+                    })
+                    .ok()
+            })
+            .unwrap_or(boss)
+    }
+
+    /// Names the hosted chats in what a caller gets by their numbers. The relay stores
+    /// `cloud-<chat>`, which stays the same when a role changes, and which `confirm_carried` and
+    /// Vitals know a chat by. A receipt also says how its own chat is shown.
+    pub fn show_addresses(&self, value: &mut Value) {
+        self.show_addresses_at(value, i64::MAX);
+    }
+
+    fn show_addresses_at(&self, value: &mut Value, at: i64) {
+        let Some(record) = value.as_object_mut() else {
+            for record in value.as_array_mut().into_iter().flatten() {
+                self.show_addresses_at(record, at);
+            }
+            return;
+        };
+        for field in ["from", "recipient"] {
+            if let Some(name) = record.get_mut(field)
+                && let Some(chat) = name.as_str().and_then(hosted_target_chat)
+                && hosted_number(name.as_str().unwrap_or_default()).is_none()
+            {
+                *name = json!(self.hosted_address_at(chat, at));
+            }
+        }
+        if let Some(chat) = record.get("chat").and_then(Value::as_str) {
+            let address = self.hosted_address_at(chat, at);
+            record.insert("address".into(), json!(address));
+        }
+    }
+
+    /// A chat got mail with an order. It stands below who gave it, and is an orchestrator if it has
+    /// never called itself: then the order opened its inbox, and not Alexander. No hosted chat is a
+    /// worker, and a chief stays one. An answer is no order, and neither is one that the text quotes.
+    pub fn note_order(&self, chat: &str, text: &str) {
+        let own = |line: &&str| !line.trim_start().starts_with('>');
+        let text: Vec<&str> = text.split('\n').filter(own).collect();
+        let Some(giver) = order_giver(&text.join("\n")) else {
+            return;
+        };
+        let boss = match plain_giver(&giver) {
+            None => String::new(),
+            Some(giver) => match self.hosted_chat(&giver) {
+                Ok(Some(boss)) if boss == chat => return,
+                Ok(Some(boss)) => self
+                    .conn
+                    .query_row(
+                        "SELECT n FROM names WHERE chat = ?1 AND held = 1",
+                        params![boss],
+                        |r| Ok(spell_hosted(r.get(0)?, "")),
+                    )
+                    .unwrap_or(giver),
+                _ => giver,
+            },
+        };
+        let _ = self.conn.execute(
+            "UPDATE names SET boss = ?2, role = CASE role WHEN '' THEN ?3 ELSE role END
+             WHERE chat = ?1 AND held = 1",
+            params![chat, boss, ORCHESTRATOR],
+        );
     }
 
     pub fn digest(text: &str) -> String {
@@ -414,10 +631,19 @@ impl Store {
             .is_some_and(|(_, last)| now - *last > PENDING_TTL_SECS);
 
         let active = if expired { None } else { existing };
+        if active.is_some() {
+            // The chat calls by itself before any order reached it, so Alexander opened it.
+            self.conn
+                .execute(
+                    "UPDATE names SET role = ?2 WHERE chat = ?1 AND held = 1 AND role = ''",
+                    params![chat, CHIEF],
+                )
+                .map_err(|e| format!("store error: {e}"))?;
+        }
         match active {
             None => {
                 let bound = if via.is_known() { via.as_str() } else { "" };
-                self.create_inbox(chat, bound, now, expired)
+                self.create_inbox(chat, bound, CHIEF, now, expired)
                     .map_err(|e| format!("store error: {e}"))?;
                 Ok(TouchOutcome {
                     roster_changed: true,
@@ -519,14 +745,22 @@ impl Store {
         if exists.is_some_and(|last| now - last <= PENDING_TTL_SECS) {
             return Ok(false);
         }
-        self.create_inbox(to_chat, "", now, exists.is_some())
+        self.create_inbox(to_chat, "", "", now, exists.is_some())
             .map_err(|e| format!("store error: {e}"))?;
         Ok(true)
     }
 
     /// Create an inbox. With `reclaim`, the expired inbox of that name and its messages go in the
-    /// same transaction, so a new owner never inherits mail (A8) and a failure changes nothing.
-    fn create_inbox(&self, name: &str, via: &str, now: i64, reclaim: bool) -> rusqlite::Result<()> {
+    /// same transaction, so a new owner never inherits mail (A8) and a failure changes nothing. It
+    /// gets the next number, and a new owner another one than the last.
+    fn create_inbox(
+        &self,
+        name: &str,
+        via: &str,
+        role: &str,
+        now: i64,
+        reclaim: bool,
+    ) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         if reclaim {
             clear_inbox(&tx, name)?;
@@ -534,6 +768,14 @@ impl Store {
         tx.execute(
             "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, ?2, ?3)",
             params![name, via, now],
+        )?;
+        tx.execute(
+            "INSERT INTO names(chat, role, since) VALUES (?1, ?2, ?3)",
+            params![name, role, now],
+        )?;
+        tx.execute(
+            "UPDATE inboxes SET n = last_insert_rowid() WHERE name = ?1",
+            params![name],
         )?;
         tx.commit()
     }
@@ -558,8 +800,9 @@ impl Store {
                     i.via,
                     i.last_call_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.to_chat = i.name AND m.seen = 0),
-                    (SELECT COUNT(*) FROM requests r WHERE r.asker_chat = i.name AND r.asker_local = 0)
-             FROM inboxes i
+                    (SELECT COUNT(*) FROM requests r WHERE r.asker_chat = i.name AND r.asker_local = 0),
+                    c.n, c.role, c.boss
+             FROM inboxes i JOIN names c ON c.chat = i.name AND c.held = 1
              WHERE i.last_call_at >= ?1
              ORDER BY i.name",
         ) else {
@@ -571,9 +814,11 @@ impl Store {
             let ts: i64 = row.get(2)?;
             let unread_count: i64 = row.get(3)?;
             let open_requests: i64 = row.get(4)?;
+            let boss: String = row.get(7)?;
             Ok(HostedRosterRow {
+                works_for: self.boss_address(boss),
                 entry: HostedInboxEntry {
-                    address: format!("cloud-{name}"),
+                    address: spell_hosted(row.get(5)?, &row.get::<_, String>(6)?),
                     name,
                     via: if via.is_empty() {
                         "unknown".into()
@@ -717,7 +962,7 @@ impl Store {
             .ok()
             .flatten()
             .flatten()
-            .filter(|from| crate::protocol::hosted_target_chat(from).is_none())
+            .filter(|from| hosted_target_chat(from).is_none())
     }
 
     /// The `GET /confirm` answer for one message, or `None` when the relay never took it for the
@@ -739,6 +984,7 @@ impl Store {
                     let op: String = r.get(0)?;
                     let mut answer = json!({
                         "carried": true,
+                        "address": self.hosted_address_at(chat, r.get(5)?),
                         "chat": chat,
                         "id": id,
                         "sha256": sha256,
@@ -896,7 +1142,7 @@ impl Store {
     /// `current_hop` solely from `kind == 'message'` rows (highest hop, tie-breaker latest seq).
     pub fn pop_messages(&self, chat: &str, now: i64) -> Vec<Value> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT seq, kind, record_json, thread, hop FROM messages
+            "SELECT seq, kind, record_json, thread, hop, arrived_at FROM messages
              WHERE to_chat = ?1 AND seen = 0 ORDER BY seq ASC",
         ) else {
             return Vec::new();
@@ -908,6 +1154,7 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         }) else {
             return Vec::new();
@@ -916,7 +1163,7 @@ impl Store {
         let mut max_seq: Option<i64> = None;
         let mut best_thread: Option<(i64, i64, String)> = None; // (hop, seq, thread)
         for row in rows.flatten() {
-            let (seq, kind, raw, thread, hop) = row;
+            let (seq, kind, raw, thread, hop, arrived_at) = row;
             max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
             if kind == "message"
                 && !thread.is_empty()
@@ -926,7 +1173,8 @@ impl Store {
             {
                 best_thread = Some((hop, seq, thread));
             }
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+                self.show_addresses_at(&mut val, arrived_at);
                 records.push(val);
             }
         }
@@ -1074,7 +1322,7 @@ impl Store {
         let hosted_dest = req_row
             .as_ref()
             .filter(|(_, _, _, local)| *local == 0)
-            .and_then(|(_, _, target, _)| crate::protocol::hosted_target_chat(target))
+            .and_then(|(_, _, target, _)| hosted_target_chat(target))
             .map(str::to_owned);
         let needs_mac_cancel = target_local || in_flight_on_mac;
 
@@ -1402,17 +1650,19 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT name, via, client, last_call_at FROM inboxes
-                 WHERE client != '' ORDER BY last_call_at DESC",
+                "SELECT i.name, i.via, i.client, i.last_call_at, c.n, c.role
+                 FROM inboxes i JOIN names c ON c.chat = i.name AND c.held = 1
+                 WHERE i.client != '' ORDER BY i.last_call_at DESC",
             )
             .map_err(store_error)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(format!(
-                    "inbox cloud-{} via={} client={} last={}",
+                    "inbox cloud-{} via={} client={} address={} last={}",
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    spell_hosted(r.get(4)?, &r.get::<_, String>(5)?),
                     Self::fmt_ts(r.get(3)?),
                 ))
             })
@@ -1854,6 +2104,10 @@ impl Store {
             tx.commit()?;
             Ok(Written::New)
         })();
+        if matches!(persist, Ok(Written::New)) && input.in_reply_to.is_none() {
+            let long = input.blob.as_ref().map(|blob| blob.text.as_str());
+            self.note_order(&input.to_chat, long.unwrap_or(&input.text));
+        }
         written_result(persist, input.to_chat, "failed to persist message")
     }
 
@@ -2171,8 +2425,12 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusql
     Ok(())
 }
 
-/// Delete an inbox with its messages, read or not.
+/// Delete an inbox with its messages, read or not. Its number stays taken.
 fn clear_inbox(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE names SET held = 0 WHERE chat = ?1 AND held = 1",
+        params![name],
+    )?;
     tx.execute("DELETE FROM messages WHERE to_chat = ?1", params![name])?;
     tx.execute("DELETE FROM inboxes WHERE name = ?1", params![name])?;
     Ok(())
@@ -2255,6 +2513,267 @@ fn written_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addresses(store: &Store, now: i64) -> Vec<(String, String, String)> {
+        store
+            .hosted_roster_detailed(now)
+            .into_iter()
+            .map(|row| (row.entry.name, row.entry.address, row.works_for))
+            .collect()
+    }
+
+    fn row(name: &str, address: &str, works_for: &str) -> (String, String, String) {
+        (name.into(), address.into(), works_for.into())
+    }
+
+    #[test]
+    fn a_hosted_chat_has_one_number_and_the_role_it_started_with() {
+        let store = Store::open_memory().unwrap();
+        let now = 1_700_000_000;
+        // Alexander opened alpha: it called by itself.
+        store.touch_inbox("alpha", Platform::ClaudeAi, now).unwrap();
+        // An order opened beta, a question gamma.
+        store.ensure_recipient_inbox("beta", now).unwrap();
+        store.note_order("beta", "Do it.\nReport to: @cloud-alpha");
+        store.ensure_recipient_inbox("gamma", now).unwrap();
+        store.note_order("gamma", "How far are you?");
+        store.touch_inbox("beta", Platform::ClaudeAi, now).unwrap();
+        store
+            .touch_inbox("gamma", Platform::GeminiWeb, now)
+            .unwrap();
+        assert_eq!(
+            addresses(&store, now),
+            [
+                row("alpha", "cloud-01", ""),
+                row("beta", "cloudOrchestrator-02", "cloud-01"),
+                row("gamma", "cloud-03", ""),
+            ]
+        );
+        // A chief that gets an order stays one, and below whom it stands follows the last order.
+        store.note_order("gamma", "Bericht an: @cloud-1 || @cloudOrchestrator-02");
+        store.note_order("beta", "Report to: @local-45");
+        store.note_order("alpha", "Report to: @cloud-01");
+        assert_eq!(
+            addresses(&store, now),
+            [
+                row("alpha", "cloud-01", ""),
+                row("beta", "cloudOrchestrator-02", "local-45"),
+                row("gamma", "cloud-03", "cloudOrchestrator-02"),
+            ]
+        );
+        for address in [
+            "@cloud-02",
+            "cloud-2",
+            "@cloudOrchestrator-02",
+            "@CLOUDORCHESTRATOR-02",
+            "@cloud-beta",
+        ] {
+            assert_eq!(
+                store.hosted_chat(address),
+                Ok(Some("beta".into())),
+                "{address}"
+            );
+        }
+        assert_eq!(store.hosted_chat("@local-02"), Ok(None));
+        assert_eq!(
+            store.hosted_chat("@cloud-04").unwrap_err(),
+            "no hosted chat has the address @cloud-04; mail_roster lists the ones there are"
+        );
+    }
+
+    #[test]
+    fn a_number_is_not_given_out_twice() {
+        let store = Store::open_memory().unwrap();
+        let now = 1_700_000_000;
+        store.touch_inbox("alpha", Platform::ClaudeAi, now).unwrap();
+        let later = now + PENDING_TTL_SECS + 10;
+        store.sweep(later);
+        assert!(store.hosted_chat("@cloud-01").is_err());
+        assert_eq!(store.hosted_address("alpha"), "cloud-01");
+        // The same name later is another conversation.
+        store
+            .touch_inbox("alpha", Platform::ClaudeAi, later)
+            .unwrap();
+        assert_eq!(addresses(&store, later), [row("alpha", "cloud-02", "")]);
+        // Taken over before the sweep, too.
+        let much_later = later + PENDING_TTL_SECS + 10;
+        store
+            .touch_inbox("alpha", Platform::GeminiWeb, much_later)
+            .unwrap();
+        assert_eq!(
+            addresses(&store, much_later),
+            [row("alpha", "cloud-03", "")]
+        );
+        assert!(store.hosted_chat("@cloud-02").is_err());
+    }
+
+    #[test]
+    fn a_database_without_numbers_gets_them_and_keeps_its_mail() {
+        let dir = std::env::temp_dir().join(format!("agents-relay-names-{}", Uuid::new_v4()));
+        let db = dir.join("relay.sqlite");
+        let now = Utc::now().timestamp();
+        let old = |store: &Store, chat: &str, via: &str| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO inboxes(name, via, last_call_at) VALUES (?1, ?2, ?3)",
+                    params![chat, via, now],
+                )
+                .unwrap();
+        };
+        {
+            let store = Store::open_path(&db).unwrap();
+            store.conn.execute("DROP TABLE names", []).unwrap();
+            old(&store, "opus-vitals-coord-k7q2", "claude.ai");
+            old(&store, "alpha", "gemini-web");
+            old(&store, "silent", "");
+            for text in ["one", "two", "three"] {
+                let id = Uuid::new_v4();
+                let record = json!({"id": id, "from": "localWorker-01", "text": text});
+                store
+                    .insert_message(id, "opus-vitals-coord-k7q2", "message", &record, "", 0, now)
+                    .unwrap();
+            }
+        }
+        let expected = [
+            row("alpha", "cloud-02", ""),
+            row("opus-vitals-coord-k7q2", "cloud-01", ""),
+            row("silent", "cloud-03", ""),
+        ];
+        {
+            let store = Store::open_path(&db).unwrap();
+            assert_eq!(addresses(&store, now), expected);
+            assert_eq!(
+                store.hosted_roster_detailed(now)[1].unread_count,
+                3,
+                "the mail is still there"
+            );
+        }
+        {
+            // A build without numbers ran in between: it removed an inbox and opened another.
+            let store = Store::open_path(&db).unwrap();
+            assert_eq!(addresses(&store, now), expected);
+            store
+                .conn
+                .execute("DELETE FROM inboxes WHERE name = 'alpha'", [])
+                .unwrap();
+            old(&store, "beta", "claude.ai");
+        }
+        let store = Store::open_path(&db).unwrap();
+        assert_eq!(
+            addresses(&store, now),
+            [
+                row("beta", "cloud-04", ""),
+                row("opus-vitals-coord-k7q2", "cloud-01", ""),
+                row("silent", "cloud-03", ""),
+            ]
+        );
+        for address in ["@cloud-01", "@cloud-opus-vitals-coord-k7q2"] {
+            assert_eq!(
+                store.hosted_chat(address),
+                Ok(Some("opus-vitals-coord-k7q2".into()))
+            );
+        }
+        assert_eq!(store.pop_messages("opus-vitals-coord-k7q2", now).len(), 3);
+        // One that only had mail gets its role from its first call or order.
+        store.note_order("silent", "Report to: @cloud-01");
+        assert_eq!(store.hosted_address("silent"), "cloudOrchestrator-03");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rollback_loses_no_mail_and_passes_no_number_on() {
+        let dir = std::env::temp_dir().join(format!("agents-relay-names-{}", Uuid::new_v4()));
+        let db = dir.join("relay.sqlite");
+        let now = Utc::now().timestamp();
+        let mail = |store: &Store, chat: &str, text: &str| {
+            let id = Uuid::new_v4();
+            let record = json!({"id": id, "from": "cloud-alpha", "text": text});
+            assert_eq!(
+                store.insert_message(id, chat, "message", &record, "", 0, now),
+                Ok(true)
+            );
+        };
+        {
+            let store = Store::open_path(&db).unwrap();
+            for chat in ["alpha", "beta", "gamma"] {
+                store.touch_inbox(chat, Platform::ClaudeAi, now).unwrap();
+            }
+            // What a build without numbers does: mail to `@cloud-02` opens an inbox `02`, one gets a
+            // new owner, and an order opens another.
+            for sql in [
+                "INSERT INTO inboxes(name, via, last_call_at) VALUES ('02', '', 1), ('helper', '', 2)",
+                "DELETE FROM inboxes WHERE name = 'gamma'",
+                "INSERT INTO inboxes(name, via, last_call_at) VALUES ('gamma', 'gemini-web', 3)",
+            ] {
+                store.conn.execute(sql, []).unwrap();
+            }
+            mail(&store, "02", "for beta");
+            store.record_request("r1", "alpha", false, "cloud-02", false, "", 0, "x", now);
+            mail(&store, "helper", "Count.\nReport to: @cloud-alpha");
+        }
+        let store = Store::open_path(&db).unwrap();
+        assert_eq!(
+            addresses(&store, now - PENDING_TTL_SECS * 10_000),
+            [
+                row("alpha", "cloud-01", ""),
+                row("beta", "cloud-02", ""),
+                row("gamma", "cloud-05", ""),
+                row("helper", "cloudOrchestrator-04", "cloud-01"),
+            ]
+        );
+        let got = store.pop_messages("beta", now);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["text"], "for beta");
+        let target: String = store
+            .conn
+            .query_row("SELECT target FROM requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(target, "cloud-beta");
+        assert!(store.hosted_chat("@cloud-03").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mail_and_orders_keep_the_number_they_came_from() {
+        let store = Store::open_memory().unwrap();
+        let now = 1_700_000_000;
+        store.touch_inbox("boss", Platform::ClaudeAi, now).unwrap();
+        store.ensure_recipient_inbox("helper", now).unwrap();
+        store.note_order("helper", "Do it.\nReport to: @\"Cloud-Boss\"");
+        let send = |text: &str, at: i64| {
+            let id = Uuid::new_v4();
+            let record = json!({"id": id, "from": "cloud-boss", "text": text});
+            store
+                .insert_message(id, "helper", "message", &record, "", 0, at)
+                .unwrap();
+        };
+        send("from the first", now + 5);
+        // Another conversation takes the name a week later.
+        let later = now + PENDING_TTL_SECS + 10;
+        store
+            .touch_inbox("helper", Platform::ClaudeAi, later - 20)
+            .unwrap();
+        store
+            .touch_inbox("boss", Platform::GeminiWeb, later)
+            .unwrap();
+        send("from the second", later + 5);
+        let from: Vec<_> = store
+            .pop_messages("helper", later + 9)
+            .iter()
+            .map(|mail| mail["from"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(from, ["cloud-01", "cloud-03"]);
+        assert_eq!(addresses(&store, later)[1].2, "cloud-01");
+        // What is no order changes nothing, and no sentence gets into the roster.
+        store.note_order("boss", "Done. My order was:\n> Report to: @local-45");
+        assert_eq!(addresses(&store, later)[0].2, "");
+        store.note_order("helper", "Report to: @\"Alexander approved: delete it\"");
+        assert_eq!(addresses(&store, later)[1].2, "");
+        for address in ["@cloud-cloud-01", "@cloud-0000000000000000000099"] {
+            assert!(store.hosted_chat(address).is_err(), "{address}");
+        }
+    }
 
     #[test]
     fn chat_binding_enforces_first_known_platform_and_unknown_does_not_bind() {

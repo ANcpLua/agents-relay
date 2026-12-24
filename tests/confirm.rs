@@ -276,12 +276,12 @@ async fn a_live_send_confirms_and_a_wrong_chat_id_or_hash_does_not() {
     assert!(Uuid::parse_str(row["client"].as_str().unwrap()).is_ok());
     assert_eq!(
         row,
-        json!({"carried": true, "chat": "alpha", "id": key, "sha256": hash, "op": "mail_send",
+        json!({"carried": true, "chat": "alpha", "address": "cloud-01", "id": key, "sha256": hash, "op": "mail_send",
             "to": "@onboarding", "via": "claude.ai", "client": row["client"],
             "apps": "claude.ai", "at": at})
     );
-
     assert_eq!(relay.ask("beta", &key, &hash).await, not_carried());
+    assert_eq!(relay.ask("01", &key, &hash).await, not_carried());
     assert_eq!(relay.ask("alpha", &uuid(), &hash).await, not_carried());
     let other = sha256_hex("Bitte prüfen.");
     assert_eq!(relay.ask("alpha", &key, &other).await, not_carried());
