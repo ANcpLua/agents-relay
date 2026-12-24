@@ -186,11 +186,12 @@ fn frames_from_an_older_vitals_parse_without_the_new_fields() {
     let roster = serde_json::to_value(ToMac::HostedRoster {
         inboxes: Vec::new(),
         blob_max: BLOB_MAX,
+        retract: true,
     })
     .unwrap();
     assert_eq!(
         roster,
-        json!({"type": "hosted_roster", "inboxes": [], "blob_max": 262_144})
+        json!({"type": "hosted_roster", "inboxes": [], "blob_max": 262_144, "retract": true})
     );
 }
 

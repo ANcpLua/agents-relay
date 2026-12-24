@@ -11,9 +11,9 @@ use crate::{
     protocol::{
         CARRIED_TTL_SECS, CHIEF, HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry,
         KEY_CONFLICT_ERROR, ORCHESTRATOR, OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS,
-        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, THREAD_IDLE_TTL_SECS, chat_name_error,
-        hosted_number, hosted_target_chat, is_valid_chat_name, named_blob, normalize_target,
-        order_giver, plain_giver, preview_line, spell_hosted,
+        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, RetractStatus, THREAD_IDLE_TTL_SECS,
+        chat_name_error, hosted_number, hosted_target_chat, is_valid_chat_name, named_blob,
+        normalize_target, order_giver, plain_giver, preview_line, spell_hosted,
     },
 };
 
@@ -264,6 +264,11 @@ impl Store {
                 key_id TEXT PRIMARY KEY,
                 target TEXT NOT NULL,
                 digest TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retracted (
+                key_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS notices (
@@ -1981,6 +1986,25 @@ impl Store {
         }
         let key_s = input.key.hyphenated().to_string();
         let digest = Self::digest(&input.text);
+        match retracted_before(&self.conn, &key_s) {
+            Ok(Some(RetractStatus::Removed)) => {
+                return OutboundAckResult {
+                    status: OutboundAckStatus::Rejected,
+                    error_code: Some("retracted".into()),
+                    reason: Some("removed by Alexander".into()),
+                    wake_chat: None,
+                };
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return OutboundAckResult {
+                    status: OutboundAckStatus::Retry,
+                    error_code: Some("internal".into()),
+                    reason: Some("failed to read the removed messages".into()),
+                    wake_chat: None,
+                };
+            }
+        }
         if let Some((saved_target, saved_digest)) = self.lookup_outbound_key(&key_s, now) {
             if saved_target == input.to_chat && saved_digest == digest {
                 return OutboundAckResult {
@@ -2115,6 +2139,53 @@ impl Store {
         written_result(persist, input.to_chat, "failed to persist message")
     }
 
+    /// Take back a message from the Mac. What it deletes and what it answers are one transaction, and
+    /// `retracted` keeps the answer: a repeat gets the same one, and a message removed before it came
+    /// is refused when it comes.
+    pub fn retract(&self, key: Uuid, to_chat: &str, now: i64) -> rusqlite::Result<RetractStatus> {
+        let key_s = key.hyphenated().to_string();
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(answered) = retracted_before(&tx, &key_s)? {
+            return Ok(answered);
+        }
+        let mail: Option<(String, String, bool, String)> = tx
+            .query_row(
+                "SELECT to_chat, kind, seen, record_json FROM messages WHERE id = ?1",
+                params![key_s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (word, status) = match mail {
+            // Another chat's mail or the relay's own record: nothing Vitals named.
+            Some((held_by, kind, ..)) if held_by != to_chat || kind != "message" => {
+                return Ok(RetractStatus::Gone);
+            }
+            Some((_, _, true, _)) => ("read", RetractStatus::Read),
+            Some((.., raw)) => {
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![key_s])?;
+                let record: Value = serde_json::from_str(&raw).unwrap_or_default();
+                tx.execute(
+                    "DELETE FROM requests WHERE request_id = ?1 AND asker_local = 1",
+                    params![record["reply_id"].as_str()],
+                )?;
+                ("removed", RetractStatus::Removed)
+            }
+            None if tx
+                .prepare("SELECT 1 FROM outbound_keys WHERE key_id = ?1")?
+                .exists(params![key_s])? =>
+            {
+                ("gone", RetractStatus::Gone)
+            }
+            None => ("removed", RetractStatus::Removed),
+        };
+        tx.execute(
+            "INSERT INTO retracted(key_id, status, created_at) VALUES (?1, ?2, ?3)",
+            params![key_s, word, now],
+        )?;
+        tx.commit()?;
+        Ok(status)
+    }
+
     pub fn accept_sender_record(
         &self,
         key: Uuid,
@@ -2173,6 +2244,13 @@ impl Store {
                 return written_before(&tx, &key_s, to_chat, &digest, |record| {
                     Self::digest(&serde_json::to_string(record).unwrap_or_default())
                 });
+            }
+            // The question died with its message, so no `request expired` follows a day later.
+            if kind == "dead_letter" {
+                tx.execute(
+                    "DELETE FROM requests WHERE request_id = ?1 AND asker_local = 0 AND asker_chat = ?2",
+                    params![record["request_id"].as_str(), to_chat],
+                )?;
             }
             tx.execute(
                 "INSERT INTO outbound_keys(key_id, target, digest, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -2326,6 +2404,11 @@ impl Store {
             "DELETE FROM outbound_keys WHERE created_at < ?1",
             params![cutoff_7d],
         );
+        // Longer, because Vitals repeats a `retract` until it hears an answer, however long the Mac was off.
+        let _ = self.conn.execute(
+            "DELETE FROM retracted WHERE created_at < ?1",
+            params![now - 30 * 86_400],
+        );
         let _ = self.conn.execute(
             "DELETE FROM messages WHERE seen = 1 AND arrived_at < ?1",
             params![cutoff_7d],
@@ -2427,6 +2510,22 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusql
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
+}
+
+/// What `retract` answered for this key.
+fn retracted_before(conn: &Connection, key: &str) -> rusqlite::Result<Option<RetractStatus>> {
+    let word: Option<String> = conn
+        .query_row(
+            "SELECT status FROM retracted WHERE key_id = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(word.map(|word| match word.as_str() {
+        "read" => RetractStatus::Read,
+        "gone" => RetractStatus::Gone,
+        _ => RetractStatus::Removed,
+    }))
 }
 
 /// Delete an inbox with its messages, read or not. Its number stays taken.
@@ -3233,6 +3332,83 @@ mod tests {
             unread_texts(&store, "peer", after + PENDING_TTL_SECS + 6),
             ["other"]
         );
+    }
+
+    #[test]
+    fn a_retract_answers_the_same_after_the_mail_expired_and_ends_its_request() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        let [asked, lapsed] = [Uuid::new_v4(), Uuid::new_v4()];
+        for key in [asked, lapsed] {
+            let input = OutboundInput {
+                request_reply: true,
+                request_id: Some(key.simple().to_string()),
+                ..offer(key, "question")
+            };
+            store.accept_outbound(input, t0);
+        }
+        let requests = || -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(requests(), 2);
+        // A chat that doesn't hold the message: nothing is deleted, and the answer isn't kept.
+        assert_eq!(
+            store.retract(asked, "other", t0).unwrap(),
+            RetractStatus::Gone
+        );
+        assert_eq!(
+            store.retract(asked, "peer", t0).unwrap(),
+            RetractStatus::Removed
+        );
+        assert_eq!((requests(), message_count(&store, "peer")), (1, 1));
+
+        store.conn.execute("DELETE FROM messages", []).unwrap();
+        for now in [t0 + 1, t0 + PENDING_TTL_SECS + 60] {
+            store.sweep(now);
+            assert_eq!(
+                store.retract(lapsed, "peer", now).unwrap(),
+                RetractStatus::Gone
+            );
+            assert_eq!(
+                store.retract(asked, "peer", now).unwrap(),
+                RetractStatus::Removed
+            );
+        }
+    }
+
+    #[test]
+    fn a_dead_letter_from_the_mac_ends_the_question_it_names() {
+        let store = Store::open_memory().unwrap();
+        let t0 = 1_700_000_000;
+        store.touch_inbox("peer", Platform::ClaudeAi, t0).unwrap();
+        for asker in ["peer", "other"] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO requests(request_id, asker_chat, asker_local, target, target_local, thread, hop, preview, arrived_at)
+                     VALUES (?1, ?1, 0, 'local-1', 1, '', 0, '', ?2)",
+                    params![asker, t0],
+                )
+                .unwrap();
+        }
+        for named in ["peer", "other"] {
+            let record =
+                json!({"kind": "dead_letter", "dead": "removed by Alexander", "request_id": named});
+            store.accept_sender_record(Uuid::new_v4(), "peer", &record, t0);
+        }
+        let open: Vec<String> = store
+            .conn
+            .prepare("SELECT request_id FROM requests")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(open, ["other"], "only the reader's own question");
     }
 
     #[test]

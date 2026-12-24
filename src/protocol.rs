@@ -688,6 +688,18 @@ pub enum OutboundAckStatus {
     Retry,
 }
 
+/// What became of a message Vitals takes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetractStatus {
+    /// Deleted unread, or not here yet and refused when it comes.
+    Removed,
+    /// The chat has fetched it.
+    Read,
+    /// It expired unread with its inbox.
+    Gone,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoppedAction {
@@ -821,6 +833,12 @@ pub enum FromMac {
         to_chat: String,
         record: Value,
     },
+    /// Alexander takes a message to a hosted chat back (since 2026-12-24). Sent again with the same
+    /// key until `retract_ack` comes.
+    Retract {
+        key: Uuid,
+        to_chat: String,
+    },
     NoticesAck {
         notice_ids: Vec<Uuid>,
     },
@@ -849,6 +867,12 @@ pub enum ToMac {
         /// A Vitals sends a long message to a hosted inbox only after a roster that names it,
         /// so a relay without blobs never gets one.
         blob_max: usize,
+        /// Whether this relay takes `retract`: an older one drops the link on a frame it doesn't know.
+        retract: bool,
+    },
+    RetractAck {
+        key: Uuid,
+        status: RetractStatus,
     },
     OutboundAck {
         key: Uuid,

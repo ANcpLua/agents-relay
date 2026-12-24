@@ -662,6 +662,64 @@ async fn a5_outbound_deliver_deduplicates_retries() {
 }
 
 #[tokio::test]
+async fn a_message_alexander_takes_back_goes_unread_or_stays_read_and_repeats_its_answer() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let read = || async {
+        payload(
+            &relay
+                .tool(&claude, "mail_read", json!({"chat": "alpha"}))
+                .await,
+        )
+    };
+    let _ = read().await;
+    let mut ws = relay.connect_v2().await;
+    let roster = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(roster["retract"], true);
+
+    let deliver = |key: &str, text: &str| {
+        json!({
+            "type": "outbound_deliver", "key": key, "sender": "fprog-6f", "to_chat": "alpha", "text": text,
+            "thread": Uuid::new_v4().to_string(), "hop": 0,
+            "request_reply": true, "request_id": Uuid::new_v4().simple().to_string()
+        })
+    };
+    let retract = |key: &str| json!({"type": "retract", "key": key, "to_chat": "alpha"});
+    let [unread, fetched, late] = [(); 3].map(|()| Uuid::new_v4().to_string());
+
+    write_frame(&mut ws, deliver(&fetched, "fetched")).await;
+    next_of_type(&mut ws, "outbound_ack").await;
+    assert_eq!(read().await[0]["text"], "fetched");
+    write_frame(&mut ws, deliver(&unread, "unread")).await;
+    next_of_type(&mut ws, "outbound_ack").await;
+
+    // Twice each: Vitals asks again when the answer got lost with its link.
+    for (key, status) in [
+        (&unread, "removed"),
+        (&fetched, "read"),
+        (&late, "removed"),
+        (&unread, "removed"),
+        (&fetched, "read"),
+        (&late, "removed"),
+    ] {
+        write_frame(&mut ws, retract(key)).await;
+        let ack = next_of_type(&mut ws, "retract_ack").await;
+        assert_eq!((&ack["key"], &ack["status"]), (&json!(key), &json!(status)));
+    }
+
+    // Neither a message removed before it came nor a repeat of a removed one gets in.
+    for key in [&late, &unread] {
+        write_frame(&mut ws, deliver(key, "too late")).await;
+        let ack = next_of_type(&mut ws, "outbound_ack").await;
+        assert_eq!(
+            (&ack["status"], &ack["error_code"]),
+            (&json!("rejected"), &json!("retracted"))
+        );
+    }
+    assert_eq!(read().await, json!([]));
+}
+
+#[tokio::test]
 async fn a7_a8_provenance_cannot_be_forged_and_chat_name_is_bound() {
     let relay = Relay::start(None, true).await;
     let claude = relay.authorize_token(CLAUDE_CB).await;

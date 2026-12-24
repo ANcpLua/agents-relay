@@ -749,6 +749,7 @@ impl State {
         if self.send_v2_frame(ToMac::HostedRoster {
             inboxes,
             blob_max: BLOB_MAX,
+            retract: true,
         }) {
             self.hosted_roster_pushed = true;
             self.last_hosted_roster_sig = sig;
@@ -768,6 +769,7 @@ impl State {
         if self.send_v2_frame(ToMac::HostedRoster {
             inboxes,
             blob_max: BLOB_MAX,
+            retract: true,
         }) {
             self.last_hosted_roster_sig = sig;
         }
@@ -2223,6 +2225,14 @@ impl State {
                     self.maybe_push_hosted_roster(now_ts);
                 }
             }
+            FromMac::Retract { key, to_chat } => match self.store.retract(key, &to_chat, now_ts) {
+                Ok(status) => {
+                    self.send_v2_frame(ToMac::RetractAck { key, status });
+                    self.maybe_push_hosted_roster(now_ts);
+                }
+                // Without an answer Vitals asks again.
+                Err(err) => eprintln!("agents-relay retract: {err}"),
+            },
             FromMac::NoticesAck { notice_ids } => self.store.ack_notices(&notice_ids),
             FromMac::ContinueStopped { message_id, action } => match action {
                 StoppedAction::Dismiss => self.store.dismiss_stopped(message_id),

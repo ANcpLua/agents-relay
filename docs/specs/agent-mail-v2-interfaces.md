@@ -266,9 +266,12 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
          "open_requests": 0
        }
      ],
-     "blob_max": 262144
+     "blob_max": 262144,
+     "retract": true
    }
    ```
+   - `retract: true` (since 2026-12-24): the relay takes the frame `retract`. A relay that leaves it out
+     drops the link on that frame, so Vitals neither sends it nor offers to remove mail to hosted chats.
    - `address` (a number since 2026-12-24, before it `cloud-<name>`) is what agents see: `cloud-<n>`, or
      `cloudOrchestrator-<n>` for a chat whose inbox an order opened. A change of it sends the frame too.
      Everything else on the link names a hosted chat by `name` or `cloud-<name>`.
@@ -387,6 +390,18 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
    }
    ```
    Acknowledged by `outbound_ack` reusing `key` (idempotent on relay).
+   - **`retract`** (since 2026-12-24, only after a `hosted_roster` with `retract: true`; Alexander removes a message
+     to a hosted chat in Vitals):
+     ```json
+     { "type": "retract", "key": "550e8400-e29b-41d4-a716-446655440000", "to_chat": "opus-web-7k2p" }
+     ```
+     The relay answers `{"type": "retract_ack", "key": "…", "status": "removed"}`:
+     - `"removed"`: deleted before the chat fetched it, together with the request it asked; or the relay had never seen
+       `key`. An `outbound_deliver` with that key that comes later is `rejected` with `error_code: "retracted"`.
+     - `"read"`: the chat fetched it; nothing changes.
+     - `"gone"`: it was here and expired unread, or `to_chat` doesn't hold it.
+
+     The relay keeps the answer for 30 days, so Vitals repeats the frame until an answer comes and gets the same one.
 7. **`notices_ack`** (Mac confirms every `notice_id` was persisted to `"Agent mail: dead letters"`):
    ```json
    { "type": "notices_ack", "notice_ids": ["9b1deb4d-..."] }
@@ -636,6 +651,16 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
    - `agent-mail _held-drop MSG_ID` - deletes/closes `held` row, prints JSON sender dead letter (`dead: "dropped by Alexander"`). Adds **no** dead-letter notice for Alexander.
    - `agent-mail _stopped-continue MSG_ID` - transitions local `stopped` -> `active` (or `outbound` if targeting `@cloud-*`) as plain mail at `hop = 0`, new `thread`, `released = 'released by Alexander'`, preserving `in_reply_to`.
    - `agent-mail _stopped-dismiss MSG_ID` - deletes local `stopped` row.
+   - `agent-mail _queue-drop MSG_ID RECIPIENT_ID` (since 2026-12-24) - removes one unread message from one inbox;
+     `RECIPIENT_ID` is the peer's ID, because a broadcast has one `MSG_ID` in many inboxes. It prints
+     `{"id": …, "state": …}`: `removed` (deleted, and the sender gets a dead letter `removed by Alexander`, which closes
+     a request in it), `delivered` (already shown; mail in a prompt that is taken back counts as unread again, so
+     this can change), `gone` (no such message), or `atRelay` with `chat` and `key` for mail to a hosted chat. Then
+     agent-mail no longer lists it for sending, and Vitals sends `retract`. Held and stopped messages and
+     agent-mail's own records are refused.
+   - `agent-mail _queue-drop KEY --relay-removed STATUS` (since 2026-12-24) - records the status of `retract_ack`:
+     `removed` deletes the row and tells the sender, `read` and `gone` keep it as sent. It can be repeated; `found` is
+     `false` once the row is gone.
    - `agent-mail _cancel-request REQUEST_ID [--reason TEXT]` - deletes remote-owned unanswered request on Mac.
    - `agent-mail _notices-pop` - runs `sweep()`, prints JSON `{ "notices": [...], "cancellations": [...] }`.
    - `agent-mail _notices-ack ID [ID ...]` - marks listed `notices` `synced = 1` and deletes acked `cancellations`.
