@@ -2834,6 +2834,26 @@ async fn a_look_without_the_mac_or_with_an_older_vitals_says_which_it_is() {
     );
 }
 
+/// The relay's binary and its folder, gone with the test also when it fails.
+struct OwnProcess {
+    child: std::process::Child,
+    dir: std::path::PathBuf,
+}
+
+impl OwnProcess {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for OwnProcess {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The relay's own binary, so its log is the one Fly keeps, and its database as files on disk.
 #[tokio::test]
 async fn a_picture_reaches_neither_the_database_nor_the_log() {
@@ -2847,7 +2867,7 @@ async fn a_picture_reaches_neither_the_database_nor_the_log() {
         .unwrap()
         .port();
     let base = format!("http://127.0.0.1:{port}");
-    let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_agents-relay"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_agents-relay"))
         .env("RELAY_DB", dir.join("relay.sqlite"))
         .env("PUBLIC_URL", &base)
         .env("BIND_ADDRESS", "127.0.0.1")
@@ -2859,6 +2879,10 @@ async fn a_picture_reaches_neither_the_database_nor_the_log() {
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
+    let mut process = OwnProcess {
+        child,
+        dir: dir.clone(),
+    };
     let relay = Relay {
         base,
         client: Client::builder()
@@ -2898,8 +2922,7 @@ async fn a_picture_reaches_neither_the_database_nor_the_log() {
     });
     let _ = payload(&relay.tool(&claude, "mail_send", mail).await);
 
-    process.kill().unwrap();
-    process.wait().unwrap();
+    process.stop();
     let files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|file| std::fs::read(file.unwrap().path()).unwrap())
@@ -2914,5 +2937,4 @@ async fn a_picture_reaches_neither_the_database_nor_the_log() {
     assert!(on_disk("MailThatIsKept"));
     assert!(on_disk("agents-relay listening on"));
     assert!(!on_disk("PictureThat"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
