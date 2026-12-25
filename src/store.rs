@@ -515,9 +515,12 @@ impl Store {
             .unwrap_or(boss)
     }
 
-    /// Names the hosted chats in what a caller gets by their numbers. The relay stores
+    /// Names the hosted chats in what a caller gets by their numbers. The relay normally stores
     /// `cloud-<chat>`, which stays the same when a role changes, and which `confirm_carried` and
-    /// Vitals know a chat by. A receipt also says how its own chat is shown.
+    /// Vitals know a chat by; continued stopped mail is the exception and stores the original
+    /// sender's number (`hosted_address_at`) directly so a later chat-name reuse cannot steal
+    /// attribution, so already-numbered addresses are left unchanged here. A receipt also says
+    /// how its own chat is shown.
     pub fn show_addresses(&self, value: &mut Value) {
         self.show_addresses_at(value, i64::MAX);
     }

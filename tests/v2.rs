@@ -2863,14 +2863,18 @@ async fn in_flight_cancel_requeues_cancellation_after_ok_and_never_resurrects_on
         assert_eq!(payload(&cancel_res)["cancelled"], true);
         let _ = next_of_type(&mut ws, "cancel_request").await;
         drop(ws);
+        req_id
     };
-    let (res2, ()) = tokio::join!(send2, drop_it);
+    let (res2, req_id2) = tokio::join!(send2, drop_it);
     assert_eq!(res2["isError"], true);
     assert_eq!(text(&res2), "request was cancelled while in flight");
 
-    // Reconnect and verify no resurrected call arrives.
+    // Reconnect and verify exactly one cancel_request is re-sent (in case the Mac committed
+    // before the link dropped) and no resurrected call arrives.
     let mut ws2 = relay.connect_v2().await;
-    let _ = next_of_type(&mut ws2, "hosted_roster").await;
+    let reconnect_cancel = next_of_type(&mut ws2, "cancel_request").await;
+    assert_eq!(reconnect_cancel["request_id"], req_id2);
+    assert_eq!(reconnect_cancel["reason"], "stop");
     let unexpected = tokio::time::timeout(
         std::time::Duration::from_millis(200),
         next_of_type(&mut ws2, "call"),
@@ -2925,7 +2929,9 @@ async fn mail_reply_enforces_recipient_ownership_and_blocks_cancelled_hosted_fal
 
     // beta reads the message, then alpha cancels the request; beta's late reply must fail cleanly
     // without falling through to the Mac link.
-    let read_beta = relay.tool(&claude, "mail_read", json!({"chat": "beta"})).await;
+    let read_beta = relay
+        .tool(&claude, "mail_read", json!({"chat": "beta"}))
+        .await;
     assert_eq!(payload(&read_beta).as_array().unwrap().len(), 1);
     let cancel = relay
         .tool(
@@ -2966,9 +2972,7 @@ async fn mail_reply_enforces_recipient_ownership_and_blocks_cancelled_hosted_fal
 async fn replaces_survives_preflight_failure_and_broadcast_trims_target() {
     let relay = Relay::start(None, true).await;
     let claude = relay.authorize_token(CLAUDE_CB).await;
-    let mut ws = relay
-        .connect_v2_naming(json!({"blob_max": 64}))
-        .await;
+    let mut ws = relay.connect_v2_naming(json!({"blob_max": 64})).await;
     let _ = next_of_type(&mut ws, "hosted_roster").await;
 
     // Open a hosted->hosted request req1.

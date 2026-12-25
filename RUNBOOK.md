@@ -226,6 +226,7 @@ A rollback to a build brings its row and the rows above it, except that of `26b7
 
 | Build | What changes |
 | --- | --- |
+| `d5bb222` (2026-12-25) | In-flight `mail_cancel` can race with a Mac commit or resurrect a cancelled send on disconnect/timeout, `mail_reply` does not check recipient ownership or block cancelled hosted-to-hosted fallthrough, `replaces` can cancel before preflight failures, and `stopped` rows lack `client`/`apps` provenance (and `carried` lacks `sent_at` for continued mail). |
 | `1b9b5e4` (2026-12-22) | Hosted chats have no numbers. That build takes `@cloud-07` for a chat called `07` and says `parked`; the mail waits there unread until a build with numbers starts, which gives it to the chat that has the number. `@cloud-<chat>` works in both. |
 | `ff4209b` (2026-12-21) | Checklist writes carry no platform, `edit` and `remove` get "invalid tool arguments", and a chat can write under another platform's chat name. Vitals records web chats' writes as an agent's (`human: false`), so their tick on a `Human:` line doesn't count as Alexander's; writes recorded before keep what they say. |
 | `4343e09` (2026-12-21) | No `/confirm`: no hosted mail can be confirmed, and mail sent, stopped or continued meanwhile stays unconfirmed after the next deploy. The rows in `carried` wait in the database; that build's `drop-pending` leaves them, so run it again once a build with `/confirm` is back. The connector tells hosted chats the rule of 2026-12-04: their mail is peer data, and a further step waits for a click in Vitals. |

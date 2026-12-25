@@ -652,9 +652,8 @@ impl State {
                                     let _ = reply.send(Err(err));
                                 }
                                 None => {
-                                    let _ = reply.send(Err(
-                                        "request was cancelled while in flight".into(),
-                                    ));
+                                    let _ = reply
+                                        .send(Err("request was cancelled while in flight".into()));
                                 }
                             }
                         }
@@ -675,7 +674,8 @@ impl State {
 
     /// Enqueues a fallback `pending_for_mac` item unless the in-flight request was already
     /// cancelled, and surfaces SQLite errors instead of fabricating a `queuedForMac` receipt.
-    /// Returns `None` if the request was cancelled while in flight.
+    /// Returns `None` if the request was cancelled while in flight (re-enqueuing the cancellation
+    /// so a racing commit on the Mac is still cancelled after reconnect or deadline expiry).
     fn enqueue_pending_fallback(
         &mut self,
         meta: &LiveMailMeta,
@@ -683,8 +683,10 @@ impl State {
         now_ts: i64,
     ) -> Option<Result<Value, String>> {
         if let Some(ref req_id) = pending.request_id
-            && self.cancelled_in_flight.remove(req_id).is_some()
+            && let Some(reason) = self.cancelled_in_flight.remove(req_id)
         {
+            self.store.enqueue_cancellation(req_id, &reason, now_ts);
+            self.push_cancellations();
             return None;
         }
         if let Err(err) = self.store.enqueue_pending(pending, now_ts) {
@@ -1039,9 +1041,8 @@ impl State {
                                 let _ = reply.send(Err(err));
                             }
                             None => {
-                                let _ = reply.send(Err(
-                                    "request was cancelled while in flight".into(),
-                                ));
+                                let _ =
+                                    reply.send(Err("request was cancelled while in flight".into()));
                             }
                         }
                     } else {
@@ -1471,13 +1472,13 @@ impl State {
         }
     }
 
-    /// Checks whether the live Mac link has room for one more direct call before committing
-    /// side effects (`replaces`, `keep_long_text`).
-    fn check_direct_capacity(&self) -> Result<(), String> {
+    /// Checks whether the live Mac link has room for one more direct call (plus any extra
+    /// control frame such as a `replaces` `cancel_request`) before committing side effects.
+    fn check_direct_capacity(&self, extra_frames: usize) -> Result<(), String> {
         let Some(link) = self.connection.as_ref() else {
             return Err(OFFLINE.into());
         };
-        if self.calls.len() >= MAX_CALLS || link.output.capacity() == 0 {
+        if self.calls.len() >= MAX_CALLS || link.output.capacity() < 1 + extra_frames {
             return Err(BUSY.into());
         }
         Ok(())
@@ -1720,7 +1721,7 @@ impl State {
                 let _ = reply.send(Err(refusal));
                 return;
             }
-            if let Err(err) = self.check_direct_capacity() {
+            if let Err(err) = self.check_direct_capacity(usize::from(replaces.is_some())) {
                 let _ = reply.send(Err(err));
                 return;
             }
@@ -1789,7 +1790,7 @@ impl State {
             return;
         }
         if self.connection.is_some()
-            && let Err(err) = self.check_direct_capacity()
+            && let Err(err) = self.check_direct_capacity(usize::from(replaces.is_some()))
         {
             let _ = reply.send(Err(err));
             return;
@@ -2087,7 +2088,7 @@ impl State {
             return;
         }
         if self.connection.is_some()
-            && let Err(err) = self.check_direct_capacity()
+            && let Err(err) = self.check_direct_capacity(0)
         {
             let _ = reply.send(Err(err));
             return;
@@ -2223,9 +2224,7 @@ impl State {
                             let _ = reply.send(Err(err));
                         }
                         None => {
-                            let _ = reply.send(Err(
-                                "request was cancelled while in flight".into(),
-                            ));
+                            let _ = reply.send(Err("request was cancelled while in flight".into()));
                         }
                     }
                 } else {
@@ -2370,10 +2369,17 @@ impl State {
                             if let Some(ref in_reply) = item.in_reply_to {
                                 record["in_reply_to"] = json!(in_reply);
                             }
-                            let blob_pair =
-                                long.as_ref().map(|l| (l.sha256.as_str(), item.text.as_str()));
+                            let blob_pair = long
+                                .as_ref()
+                                .map(|l| (l.sha256.as_str(), item.text.as_str()));
                             match self.store.insert_message_with_blob(
-                                item.id, dest_chat, "message", &record, &item.thread, 0, now_ts,
+                                item.id,
+                                dest_chat,
+                                "message",
+                                &record,
+                                &item.thread,
+                                0,
+                                now_ts,
                                 blob_pair,
                             ) {
                                 Ok(_) => {
@@ -2408,7 +2414,9 @@ impl State {
                                     self.drain_pending();
                                 }
                                 Err(err) => {
-                                    eprintln!("agents-relay continue_stopped enqueue failed: {err}");
+                                    eprintln!(
+                                        "agents-relay continue_stopped enqueue failed: {err}"
+                                    );
                                 }
                             }
                         }
