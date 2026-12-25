@@ -74,6 +74,8 @@ pub struct OutboundAckResult {
 pub struct RequestInfo {
     pub asker_chat: String,
     pub asker_local: bool,
+    pub target: String,
+    pub target_local: bool,
     pub thread: String,
     pub hop: u8,
     pub preview: String,
@@ -352,6 +354,11 @@ impl Store {
         // Added on 2026-12-21: the id a stopped message gets if Alexander continues it, chosen
         // when it stops (`record_stopped`). Empty for one stopped by an earlier build.
         add_column(&conn, "stopped", "release_id", "TEXT NOT NULL DEFAULT ''")?;
+        // Added on 2026-12-25: client/app provenance on stopped rows for end_unlisted revocation,
+        // and original send timestamp on carried rows so continued messages keep sender attribution.
+        add_column(&conn, "stopped", "client", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&conn, "stopped", "apps", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&conn, "carried", "sent_at", "INTEGER NOT NULL DEFAULT 0")?;
         // The number of the inbox. A build without numbers leaves it at 0, also when it gives an
         // expired inbox to a new owner.
         add_column(&conn, "inboxes", "n", "INTEGER NOT NULL DEFAULT 0")?;
@@ -457,14 +464,19 @@ impl Store {
             .ok_or_else(nobody)
     }
 
-    /// `cloud-<chat>` for a number whose inbox is gone, if `chat` sent it mail under this key: a retry
-    /// gets the stored receipt then, too.
-    pub fn sent_to_gone(&self, chat: &str, key: Uuid, to: &str) -> Option<String> {
+    /// `cloud-<chat>` for a number whose inbox is gone, if `chat` sent it mail under this key
+    /// within the idempotency TTL: a retry gets the stored receipt then, too.
+    pub fn sent_to_gone(&self, chat: &str, key: Uuid, to: &str, now: i64) -> Option<String> {
         self.conn
             .query_row(
                 "SELECT d.target FROM names c JOIN deliveries d ON d.target = 'cloud-' || c.chat
-                 WHERE c.n = ?1 AND d.chat = ?2 AND d.key_id = ?3",
-                params![hosted_number(to)?, chat, key.hyphenated().to_string()],
+                 WHERE c.n = ?1 AND d.chat = ?2 AND d.key_id = ?3 AND d.created_at >= ?4",
+                params![
+                    hosted_number(to)?,
+                    chat,
+                    key.hyphenated().to_string(),
+                    now - PENDING_TTL_SECS
+                ],
                 |r| r.get(0),
             )
             .ok()
@@ -479,7 +491,7 @@ impl Store {
 
     /// The same for the chat that had this name at a time: after 7 days without a call the name can
     /// pass to another one, with another number. The first owner's number, when it had none yet.
-    fn hosted_address_at(&self, chat: &str, at: i64) -> String {
+    pub fn hosted_address_at(&self, chat: &str, at: i64) -> String {
         self.conn
             .query_row(
                 "SELECT n, role FROM names WHERE chat = ?1
@@ -925,12 +937,12 @@ impl Store {
     pub fn record_carried(&self, row: &Carried, now: i64) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO carried(chat, id, sha256, via, client, apps, op, target, asker, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO carried(chat, id, sha256, via, client, apps, op, target, asker, created_at, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
                  ON CONFLICT(chat, id, sha256) DO UPDATE SET
                     via = excluded.via, client = excluded.client, apps = excluded.apps,
                     op = excluded.op, target = excluded.target, asker = excluded.asker,
-                    created_at = excluded.created_at",
+                    created_at = excluded.created_at, sent_at = excluded.sent_at",
                 params![
                     row.chat,
                     row.id.hyphenated().to_string(),
@@ -946,6 +958,25 @@ impl Store {
             )
             .map(|_| ())
             .map_err(|e| format!("store error: {e}"))
+    }
+
+    /// True when `chat`'s inbox received a hosted-origin request under `reply_id` (so an expired
+    /// or cancelled hosted->hosted request does not fall through to the Mac).
+    pub fn has_hosted_asker(&self, chat: &str, reply_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT json_extract(record_json, '$.from') FROM messages
+                 WHERE to_chat = ?1 AND kind = 'message'
+                   AND json_extract(record_json, '$.reply_id') = ?2
+                 ORDER BY seq LIMIT 1",
+                params![chat, reply_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|from| hosted_target_chat(&from).is_some())
     }
 
     /// The local sender of the first mail in `chat`'s inbox that asked for a reply under
@@ -981,14 +1012,17 @@ impl Store {
         let id = id.hyphenated().to_string();
         self.conn
             .query_row(
-                "SELECT op, target, via, client, apps, created_at, asker FROM carried
+                "SELECT op, target, via, client, apps, created_at, asker,
+                        CASE WHEN sent_at > 0 THEN sent_at ELSE created_at END
+                 FROM carried
                  WHERE chat = ?1 AND id = ?2 AND sha256 = ?3 AND created_at >= ?4",
                 params![chat, id, sha256, now - CARRIED_TTL_SECS],
                 |r| {
                     let op: String = r.get(0)?;
+                    let sent_at: i64 = r.get(7)?;
                     let mut answer = json!({
                         "carried": true,
-                        "address": self.hosted_address_at(chat, r.get(5)?),
+                        "address": self.hosted_address_at(chat, sent_at),
                         "chat": chat,
                         "id": id,
                         "sha256": sha256,
@@ -1129,17 +1163,41 @@ impl Store {
         hop: u8,
         arrived_at: i64,
     ) -> Result<bool, String> {
+        self.insert_message_with_blob(id, to_chat, kind, record, thread, hop, arrived_at, None)
+    }
+
+    /// Persists an optional long-message blob and the message row in one transaction so a key
+    /// conflict never leaves an orphaned blob behind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_message_with_blob(
+        &self,
+        id: Uuid,
+        to_chat: &str,
+        kind: &str,
+        record: &Value,
+        thread: &str,
+        hop: u8,
+        arrived_at: i64,
+        blob: Option<(&str, &str)>,
+    ) -> Result<bool, String> {
         let raw = serde_json::to_string(record).map_err(|e| e.to_string())?;
-        let inserted = self
-            .conn
+        let store_err = |e: rusqlite::Error| format!("store error: {e}");
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO messages(id, to_chat, kind, record_json, thread, hop, seen, arrived_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
                 params![id.hyphenated().to_string(), to_chat, kind, raw, thread, i64::from(hop), arrived_at],
             )
-            .map_err(|e| format!("store error: {e}"))?;
-        // False when a message with this id exists already; the caller decides what that means.
-        Ok(inserted == 1)
+            .map_err(store_err)?;
+        if inserted != 1 {
+            return Ok(false);
+        }
+        if let Some((sha256, full_text)) = blob {
+            save_blob_in(&tx, sha256, full_text, arrived_at).map_err(store_err)?;
+        }
+        tx.commit().map_err(store_err)?;
+        Ok(true)
     }
 
     /// Pop all unread records for `chat` in arrival order, updating `current_thread` and
@@ -1230,21 +1288,57 @@ impl Store {
     pub fn lookup_request(&self, request_id: &str) -> Option<RequestInfo> {
         self.conn
             .query_row(
-                "SELECT asker_chat, asker_local, thread, hop, preview FROM requests WHERE request_id = ?1",
+                "SELECT asker_chat, asker_local, target, target_local, thread, hop, preview FROM requests WHERE request_id = ?1",
                 params![request_id],
                 |r| {
                     Ok(RequestInfo {
                         asker_chat: r.get(0)?,
                         asker_local: r.get::<_, i64>(1)? != 0,
-                        thread: r.get(2)?,
-                        hop: r.get::<_, i64>(3)?.max(0) as u8,
-                        preview: r.get(4)?,
+                        target: r.get(2)?,
+                        target_local: r.get::<_, i64>(3)? != 0,
+                        thread: r.get(4)?,
+                        hop: r.get::<_, i64>(5)?.max(0) as u8,
+                        preview: r.get(6)?,
                     })
                 },
             )
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// Read-only ownership check for `replaces` before committing supersession.
+    pub fn check_request_owner(&self, chat: &str, request_id: &str) -> Result<(), String> {
+        let store_err = |e: rusqlite::Error| format!("store error: {e}");
+        let req_row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT asker_chat, asker_local FROM requests WHERE request_id = ?1",
+                params![request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(store_err)?;
+        if let Some((ref asker_chat, asker_local)) = req_row
+            && (asker_local != 0 || asker_chat != chat)
+        {
+            return Err("request belongs to another chat".into());
+        }
+        let pending_owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT chat FROM pending_for_mac WHERE request_id = ?1 LIMIT 1",
+                params![request_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        if let Some(ref owner) = pending_owner
+            && owner != chat
+        {
+            return Err("request belongs to another chat".into());
+        }
+        Ok(())
     }
 
     pub fn close_request(&self, request_id: &str) {
@@ -1602,6 +1696,8 @@ impl Store {
         let sign_ins = ended("SELECT client, apps FROM sign_ins").map_err(store_error)?;
         let pending =
             ended("SELECT id, apps FROM pending_for_mac WHERE apps != ''").map_err(store_error)?;
+        let stopped =
+            ended("SELECT id, apps FROM stopped WHERE apps != ''").map_err(store_error)?;
         let carried = ended("SELECT DISTINCT apps, apps FROM carried").map_err(store_error)?;
         let tx = self.conn.unchecked_transaction().map_err(store_error)?;
         for (apps, _) in &carried {
@@ -1614,6 +1710,10 @@ impl Store {
         }
         for (id, _) in &pending {
             tx.execute("DELETE FROM pending_for_mac WHERE id = ?1", params![id])
+                .map_err(store_error)?;
+        }
+        for (id, _) in &stopped {
+            tx.execute("DELETE FROM stopped WHERE id = ?1", params![id])
                 .map_err(store_error)?;
         }
         tx.commit().map_err(store_error)?;
@@ -1698,6 +1798,8 @@ impl Store {
         key: Uuid,
         request_id: Option<&str>,
         in_reply_to: Option<&str>,
+        client: &str,
+        apps: &str,
         now: i64,
     ) -> bool {
         let key_s = key.hyphenated().to_string();
@@ -1717,9 +1819,9 @@ impl Store {
         let preview = preview_line(text);
         let id_s = id.hyphenated().to_string();
         let _ = self.conn.execute(
-            "INSERT OR IGNORE INTO stopped(id, chat, via, op_kind, target, text, key_id, request_id, in_reply_to, preview, created_at, release_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![id_s, chat, via, op_kind, target, text, key_s, request_id, in_reply_to, preview, now, release_id.hyphenated().to_string()],
+            "INSERT OR IGNORE INTO stopped(id, chat, via, op_kind, target, text, key_id, request_id, in_reply_to, preview, created_at, release_id, client, apps)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![id_s, chat, via, op_kind, target, text, key_s, request_id, in_reply_to, preview, now, release_id.hyphenated().to_string(), client, apps],
         );
         self.add_notice(
             "hop_limit",
@@ -1735,14 +1837,15 @@ impl Store {
         true
     }
 
-    /// Takes a stopped message to send it on. Its `carried` row, written when it stopped, starts
-    /// its 15 days now; nothing is created here.
-    pub fn take_stopped(&self, id: Uuid, now: i64) -> Option<PendingMacItem> {
+    /// Reads a stopped message without removing it yet so delivery failure never drops the row.
+    /// Returns `(item, release_id_raw, original_created_at)`.
+    pub fn peek_stopped(&self, id: Uuid) -> Option<(PendingMacItem, String, i64)> {
         let id_s = id.hyphenated().to_string();
         let row = self
             .conn
             .query_row(
-                "SELECT chat, via, op_kind, target, text, in_reply_to, release_id FROM stopped WHERE id = ?1",
+                "SELECT chat, via, op_kind, target, text, in_reply_to, release_id, created_at, client, apps
+                 FROM stopped WHERE id = ?1",
                 params![id_s],
                 |r| {
                     Ok((
@@ -1753,21 +1856,17 @@ impl Store {
                         r.get::<_, String>(4)?,
                         r.get::<_, Option<String>>(5)?,
                         r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
                     ))
                 },
             )
             .optional()
             .ok()
             .flatten()?;
-        let _ = self
-            .conn
-            .execute("DELETE FROM stopped WHERE id = ?1", params![id_s]);
-        let _ = self.conn.execute(
-            "UPDATE carried SET created_at = ?2 WHERE id = ?1",
-            params![row.6, now],
-        );
         let fresh = Uuid::parse_str(&row.6).unwrap_or_else(|_| Uuid::new_v4());
-        Some(PendingMacItem {
+        let item = PendingMacItem {
             id: fresh,
             chat: row.0,
             via: row.1,
@@ -1783,9 +1882,23 @@ impl Store {
             wake_cold: false,
             in_reply_to: row.5,
             released: Some(RELEASED_NOTE.into()),
-            client: String::new(),
-            apps: String::new(),
-        })
+            client: row.8,
+            apps: row.9,
+        };
+        Some((item, row.6, row.7))
+    }
+
+    /// Removes the `stopped` row after release delivery succeeded and refreshes `carried.created_at`
+    /// for its 15-day confirmation window while preserving `carried.sent_at` for sender attribution.
+    pub fn complete_stopped(&self, id: Uuid, release_id: &str, now: i64) {
+        let id_s = id.hyphenated().to_string();
+        let _ = self
+            .conn
+            .execute("DELETE FROM stopped WHERE id = ?1", params![id_s]);
+        let _ = self.conn.execute(
+            "UPDATE carried SET created_at = ?2 WHERE id = ?1",
+            params![release_id, now],
+        );
     }
 
     pub fn dismiss_stopped(&self, id: Uuid) {

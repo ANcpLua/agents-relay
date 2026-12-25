@@ -425,7 +425,7 @@ struct State {
     connected_at: Option<i64>,
     last_liveness_ts: Option<i64>,
     recipient_absent_secs: HashMap<String, i64>,
-    cancelled_in_flight: HashSet<String>,
+    cancelled_in_flight: HashMap<String, String>,
     hosted_roster_pushed: bool,
     last_hosted_roster_sig: Vec<HostedRosterSig>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
@@ -476,7 +476,7 @@ impl State {
             connected_at: None,
             last_liveness_ts: None,
             recipient_absent_secs: HashMap::new(),
-            cancelled_in_flight: HashSet::new(),
+            cancelled_in_flight: HashMap::new(),
             hosted_roster_pushed: false,
             last_hosted_roster_sig: Vec::new(),
             checklists: None,
@@ -557,6 +557,7 @@ impl State {
                     .note_protocol(&client.to_string(), &version, now_ts);
             }
             Event::PopHosted { chat, reply } => {
+                self.prune_waiters();
                 let msgs = self.store.pop_messages(&chat, now_ts);
                 if !msgs.is_empty() {
                     self.maybe_push_hosted_roster(now_ts);
@@ -582,25 +583,13 @@ impl State {
                 let queued = match self.calls.remove(&id) {
                     Some(InFlight::Direct {
                         mail: Some(meta), ..
-                    }) => meta.pending_fallback.map(|pending| {
-                        let _ = self.store.enqueue_pending(&pending, now_ts);
-                        let mut receipt = queued_receipt(&pending, meta.missing_key);
-                        annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
-                        annotate_replace(
-                            &mut receipt,
-                            meta.replaced.as_deref(),
-                            meta.replace_already_closed,
-                        );
-                        self.store.save_delivery(
-                            &meta.chat,
-                            meta.key,
-                            &meta.target,
-                            &meta.digest,
-                            &receipt,
-                            now_ts,
-                        );
-                        self.store.show_addresses(&mut receipt);
-                        receipt
+                    }) => meta.pending_fallback.as_ref().and_then(|pending| {
+                        self.enqueue_pending_fallback(&meta, pending, now_ts)
+                            .and_then(Result::ok)
+                            .map(|mut receipt| {
+                                self.store.show_addresses(&mut receipt);
+                                receipt
+                            })
                     }),
                     Some(_) => None,
                     // A sweep, a late answer or a dropped link ended the call first.
@@ -636,6 +625,7 @@ impl State {
     }
 
     fn prune_calls(&mut self, now_inst: Instant, now_ts: i64) {
+        self.prune_waiters();
         self.settled.retain(|_, (expires, _)| *expires > now_inst);
         let expired: Vec<Uuid> = self
             .calls
@@ -655,30 +645,68 @@ impl State {
                         mail: Some(meta),
                         ..
                     } => {
-                        if let Some(pending) = meta.pending_fallback {
-                            let _ = self.store.enqueue_pending(&pending, now_ts);
-                            let mut receipt = queued_receipt(&pending, meta.missing_key);
-                            annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
-                            annotate_replace(
-                                &mut receipt,
-                                meta.replaced.as_deref(),
-                                meta.replace_already_closed,
-                            );
-                            self.store.save_delivery(
-                                &meta.chat,
-                                meta.key,
-                                &meta.target,
-                                &meta.digest,
-                                &receipt,
-                                now_ts,
-                            );
-                            self.settle(id, deadline, reply, Ok(receipt));
+                        if let Some(ref pending) = meta.pending_fallback {
+                            match self.enqueue_pending_fallback(&meta, pending, now_ts) {
+                                Some(Ok(receipt)) => self.settle(id, deadline, reply, Ok(receipt)),
+                                Some(Err(err)) => {
+                                    let _ = reply.send(Err(err));
+                                }
+                                None => {
+                                    let _ = reply.send(Err(
+                                        "request was cancelled while in flight".into(),
+                                    ));
+                                }
+                            }
                         }
                     }
                     InFlight::Direct { .. } => {}
                 }
             }
         }
+    }
+
+    /// Removes closed `mail_wait` oneshot senders so timed-out or aborted waits never accumulate.
+    fn prune_waiters(&mut self) {
+        self.waiters.retain(|_, list| {
+            list.retain(|tx| !tx.is_closed());
+            !list.is_empty()
+        });
+    }
+
+    /// Enqueues a fallback `pending_for_mac` item unless the in-flight request was already
+    /// cancelled, and surfaces SQLite errors instead of fabricating a `queuedForMac` receipt.
+    /// Returns `None` if the request was cancelled while in flight.
+    fn enqueue_pending_fallback(
+        &mut self,
+        meta: &LiveMailMeta,
+        pending: &PendingMacItem,
+        now_ts: i64,
+    ) -> Option<Result<Value, String>> {
+        if let Some(ref req_id) = pending.request_id
+            && self.cancelled_in_flight.remove(req_id).is_some()
+        {
+            return None;
+        }
+        if let Err(err) = self.store.enqueue_pending(pending, now_ts) {
+            eprintln!("agents-relay enqueue_pending fallback failed: {err}");
+            return Some(Err(err));
+        }
+        let mut receipt = queued_receipt(pending, meta.missing_key);
+        annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
+        annotate_replace(
+            &mut receipt,
+            meta.replaced.as_deref(),
+            meta.replace_already_closed,
+        );
+        self.store.save_delivery(
+            &meta.chat,
+            meta.key,
+            &meta.target,
+            &meta.digest,
+            &receipt,
+            now_ts,
+        );
+        Some(Ok(receipt))
     }
 
     /// Answer a call. A caller whose deadline has passed may have given up already: its answer
@@ -990,45 +1018,46 @@ impl State {
         self.in_flight_pending.clear();
         let calls: Vec<_> = self.calls.drain().collect();
         for (id, entry) in calls {
-            if let InFlight::Direct {
-                deadline,
-                reply,
-                mail,
-                checklist,
-            } = entry
-            {
-                if let Some(meta) = mail
-                    && let Some(pending) = meta.pending_fallback
-                {
-                    let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let mut receipt = queued_receipt(&pending, meta.missing_key);
-                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
-                    annotate_replace(
-                        &mut receipt,
-                        meta.replaced.as_deref(),
-                        meta.replace_already_closed,
-                    );
-                    self.store.save_delivery(
-                        &meta.chat,
-                        meta.key,
-                        &meta.target,
-                        &meta.digest,
-                        &receipt,
-                        now_ts,
-                    );
-                    self.settle(id, deadline, reply, Ok(receipt));
-                } else {
-                    let error = match checklist {
-                        Some(_) => LINK_LOST_DURING_WRITE,
-                        None => OFFLINE,
-                    };
-                    let _ = reply.send(Err(error.into()));
+            match entry {
+                InFlight::PendingDrain { item, .. } => {
+                    if let Some(ref req_id) = item.request_id {
+                        self.cancelled_in_flight.remove(req_id);
+                    }
+                }
+                InFlight::Direct {
+                    deadline,
+                    reply,
+                    mail,
+                    checklist,
+                } => {
+                    if let Some(meta) = mail
+                        && let Some(ref pending) = meta.pending_fallback
+                    {
+                        match self.enqueue_pending_fallback(&meta, pending, now_ts) {
+                            Some(Ok(receipt)) => self.settle(id, deadline, reply, Ok(receipt)),
+                            Some(Err(err)) => {
+                                let _ = reply.send(Err(err));
+                            }
+                            None => {
+                                let _ = reply.send(Err(
+                                    "request was cancelled while in flight".into(),
+                                ));
+                            }
+                        }
+                    } else {
+                        let error = match checklist {
+                            Some(_) => LINK_LOST_DURING_WRITE,
+                            None => OFFLINE,
+                        };
+                        let _ = reply.send(Err(error.into()));
+                    }
                 }
             }
         }
     }
 
     fn handle_wait_start(&mut self, chat: &str, via: Platform, now_ts: i64) -> WaitCheck {
+        self.prune_waiters();
         if !self.is_v1_connected() && via.is_known() && !self.store.inbox_exists(chat, now_ts) {
             let recent = self.store.recent_platform_inboxes(via, chat, now_ts);
             if !recent.is_empty() {
@@ -1310,6 +1339,8 @@ impl State {
             key,
             None,
             in_reply_to,
+            &client.label(),
+            &client.apps,
             now_ts,
         );
         if !stopped || hosted_target_chat(target).is_some() {
@@ -1378,7 +1409,8 @@ impl State {
         ) {
             Ok(CancelOutcome::Cancelled { needs_mac_cancel }) => {
                 if in_flight {
-                    self.cancelled_in_flight.insert(request_id.clone());
+                    self.cancelled_in_flight
+                        .insert(request_id.clone(), effective_reason.clone());
                 }
                 self.recipient_absent_secs.remove(&request_id);
                 if needs_mac_cancel {
@@ -1406,6 +1438,49 @@ impl State {
                 let _ = reply.send(Err(err));
             }
         }
+    }
+
+    /// Commits a deferred `replaces` supersession after preflight validation and capacity checks pass.
+    fn apply_replaces(
+        &mut self,
+        chat: &str,
+        replaces: Option<String>,
+        now_ts: i64,
+    ) -> Result<(Option<String>, bool), String> {
+        let Some(replace_id) = replaces else {
+            return Ok((None, false));
+        };
+        let in_flight = self.has_in_flight_request(chat, &replace_id);
+        match self
+            .store
+            .cancel_owned_request(chat, &replace_id, "superseded", now_ts, in_flight)?
+        {
+            CancelOutcome::Cancelled { needs_mac_cancel } => {
+                if in_flight {
+                    self.cancelled_in_flight
+                        .insert(replace_id.clone(), "superseded".into());
+                }
+                self.recipient_absent_secs.remove(&replace_id);
+                if needs_mac_cancel {
+                    self.push_cancellations();
+                }
+                self.maybe_push_hosted_roster(now_ts);
+                Ok((Some(replace_id), false))
+            }
+            CancelOutcome::AlreadyClosed => Ok((None, true)),
+        }
+    }
+
+    /// Checks whether the live Mac link has room for one more direct call before committing
+    /// side effects (`replaces`, `keep_long_text`).
+    fn check_direct_capacity(&self) -> Result<(), String> {
+        let Some(link) = self.connection.as_ref() else {
+            return Err(OFFLINE.into());
+        };
+        if self.calls.len() >= MAX_CALLS || link.output.capacity() == 0 {
+            return Err(BUSY.into());
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,15 +1511,18 @@ impl State {
         }
 
         // From here on a hosted recipient is `cloud-<chat>`, however the caller spelled it.
+        let mut gone_retry_err: Option<String> = None;
         let to = match self.store.hosted_chat(&to) {
             Ok(Some(chat)) => format!("cloud-{chat}"),
             Ok(None) => to,
             Err(err) => {
-                let gone = supplied_key.and_then(|key| self.store.sent_to_gone(&chat, key, &to));
+                let gone =
+                    supplied_key.and_then(|key| self.store.sent_to_gone(&chat, key, &to, now_ts));
                 let Some(gone) = gone else {
                     let _ = reply.send(Err(err));
                     return;
                 };
+                gone_retry_err = Some(err);
                 gone
             }
         };
@@ -1470,7 +1548,12 @@ impl State {
                     let _ = reply.send(Err(KEY_CONFLICT_ERROR.into()));
                     return;
                 }
-                IdempotencyLookup::Miss => {}
+                IdempotencyLookup::Miss => {
+                    if let Some(err) = gone_retry_err {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                }
             }
         }
 
@@ -1482,38 +1565,13 @@ impl State {
             }
         };
 
-        // Optional supersede of an earlier open request owned by `chat` (checked after idempotency
-        // replay so retries never re-cancel).
-        let mut replaced: Option<String> = None;
-        let mut replace_already_closed = false;
-        if let Some(replace_id) = replaces {
-            let in_flight = self.has_in_flight_request(&chat, &replace_id);
-            match self.store.cancel_owned_request(
-                &chat,
-                &replace_id,
-                "superseded",
-                now_ts,
-                in_flight,
-            ) {
-                Ok(CancelOutcome::Cancelled { needs_mac_cancel }) => {
-                    if in_flight {
-                        self.cancelled_in_flight.insert(replace_id.clone());
-                    }
-                    self.recipient_absent_secs.remove(&replace_id);
-                    if needs_mac_cancel {
-                        self.push_cancellations();
-                    }
-                    self.maybe_push_hosted_roster(now_ts);
-                    replaced = Some(replace_id);
-                }
-                Ok(CancelOutcome::AlreadyClosed) => {
-                    replace_already_closed = true;
-                }
-                Err(err) => {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-            }
+        // Validate ownership of `replaces` upfront without cancelling yet so any preflight or
+        // delivery failure leaves the earlier request intact.
+        if let Some(ref replace_id) = replaces
+            && let Err(err) = self.store.check_request_owner(&chat, replace_id)
+        {
+            let _ = reply.send(Err(err));
+            return;
         }
 
         let (thread, hop) = self.store.next_send_thread(&chat, now_ts);
@@ -1546,13 +1604,7 @@ impl State {
             if dest_changed {
                 self.push_hosted_roster(now_ts);
             }
-            let long = match self.keep_long_text(&text, now_ts) {
-                Ok(long) => long,
-                Err(err) => {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-            };
+            let long = (text.len() > MAX_TEXT).then(|| spill(&text));
             let req_id = request_reply.then(|| Uuid::new_v4().hyphenated().to_string());
             let mut record = json!({
                 "id": key.hyphenated().to_string(),
@@ -1571,10 +1623,10 @@ impl State {
             if urgent {
                 record["urgent"] = json!("urgent");
             }
-            match self
-                .store
-                .insert_message(key, dest_chat, "message", &record, &thread, hop, now_ts)
-            {
+            let blob_pair = long.as_ref().map(|l| (l.sha256.as_str(), text.as_str()));
+            match self.store.insert_message_with_blob(
+                key, dest_chat, "message", &record, &thread, hop, now_ts, blob_pair,
+            ) {
                 Ok(true) => {}
                 // Another message already carries this key as its id.
                 Ok(false) => {
@@ -1586,6 +1638,14 @@ impl State {
                     return;
                 }
             }
+            let (replaced, replace_already_closed) =
+                match self.apply_replaces(&chat, replaces, now_ts) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
             // Only a stored message opens a request; a refused one would expire as a false
             // "request expired" a day later.
             if let Some(ref rid) = req_id {
@@ -1633,6 +1693,14 @@ impl State {
                 return;
             }
             if self.connection.is_none() {
+                let (replaced, replace_already_closed) =
+                    match self.apply_replaces(&chat, replaces, now_ts) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
                 let mut receipt = json!({
                     "id": key.hyphenated().to_string(),
                     "state": "delivered",
@@ -1652,7 +1720,7 @@ impl State {
                 let _ = reply.send(Err(refusal));
                 return;
             }
-            if let Err(err) = self.keep_long_text(&text, now_ts) {
+            if let Err(err) = self.check_direct_capacity() {
                 let _ = reply.send(Err(err));
                 return;
             }
@@ -1670,9 +1738,21 @@ impl State {
                 let _ = reply.send(Err(err));
                 return;
             }
+            if let Err(err) = self.keep_long_text(&text, now_ts) {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            let (replaced, replace_already_closed) =
+                match self.apply_replaces(&chat, replaces, now_ts) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
             let op = Operation::MailSend {
                 chat: chat.clone(),
-                to,
+                to: "all".into(),
                 text,
                 key: Some(key),
                 via: Some(via.as_str().into()),
@@ -1708,7 +1788,9 @@ impl State {
             let _ = reply.send(Err(refusal));
             return;
         }
-        if let Err(err) = self.keep_long_text(&text, now_ts) {
+        if self.connection.is_some()
+            && let Err(err) = self.check_direct_capacity()
+        {
             let _ = reply.send(Err(err));
             return;
         }
@@ -1723,6 +1805,10 @@ impl State {
             None,
             now_ts,
         ) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        if let Err(err) = self.keep_long_text(&text, now_ts) {
             let _ = reply.send(Err(err));
             return;
         }
@@ -1752,6 +1838,14 @@ impl State {
                 let _ = reply.send(Err(err));
                 return;
             }
+            let (replaced, replace_already_closed) =
+                match self.apply_replaces(&chat, replaces, now_ts) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
             let mut receipt = queued_receipt(&pending_item, missing_key);
             annotate_receipt(&mut receipt, &chat, drift_note.as_deref());
             annotate_replace(&mut receipt, replaced.as_deref(), replace_already_closed);
@@ -1760,6 +1854,15 @@ impl State {
             self.settle(call_id, deadline, reply, Ok(receipt));
             return;
         }
+
+        let (replaced, replace_already_closed) = match self.apply_replaces(&chat, replaces, now_ts)
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
 
         let op = Operation::MailSend {
             chat: chat.clone(),
@@ -1849,6 +1952,22 @@ impl State {
         };
 
         let req_info = self.store.lookup_request(&reply_id);
+        if let Some(ref info) = req_info {
+            // Only the intended hosted recipient (or a hosted chat whose own inbox received
+            // a local request under this reply_id, e.g. multi-recipient or replayed IDs) may
+            // answer or close a tracked request.
+            let addressed_here = !info.target_local
+                && (info.target == format!("cloud-{chat}")
+                    || (info.asker_local && self.store.local_asker(&chat, &reply_id).is_some()));
+            if !addressed_here {
+                let _ = reply.send(Err("request was not addressed to this chat".into()));
+                return;
+            }
+        } else if self.store.has_hosted_asker(&chat, &reply_id) {
+            // The hosted->hosted request expired or was cancelled; never forward it to the Mac.
+            let _ = reply.send(Err("request expired or was cancelled".into()));
+            return;
+        }
         let (thread_opt, hop_opt) = match &req_info {
             Some(info) => (Some(info.thread.clone()), Some(info.hop.saturating_add(1))),
             // Unknown/pre-v2 request owned by the Mac: let agent-mail resolve its real thread/hop
@@ -1903,13 +2022,7 @@ impl State {
         if let (Some(info), Some(thread), Some(hop)) = (req_info, thread_opt.clone(), hop_opt)
             && !info.asker_local
         {
-            let long = match self.keep_long_text(&text, now_ts) {
-                Ok(long) => long,
-                Err(err) => {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-            };
+            let long = (text.len() > MAX_TEXT).then(|| spill(&text));
             let mut record = json!({
                 "id": key.hyphenated().to_string(),
                 "from": format!("cloud-{chat}"),
@@ -1922,7 +2035,8 @@ impl State {
             if let Some(long) = &long {
                 record["blob"] = blob_info(long);
             }
-            match self.store.insert_message(
+            let blob_pair = long.as_ref().map(|l| (l.sha256.as_str(), text.as_str()));
+            match self.store.insert_message_with_blob(
                 key,
                 &info.asker_chat,
                 "message",
@@ -1930,6 +2044,7 @@ impl State {
                 &thread,
                 hop,
                 now_ts,
+                blob_pair,
             ) {
                 Ok(true) => {}
                 // Another message already carries this key as its id.
@@ -1971,7 +2086,9 @@ impl State {
             let _ = reply.send(Err(refusal));
             return;
         }
-        if let Err(err) = self.keep_long_text(&text, now_ts) {
+        if self.connection.is_some()
+            && let Err(err) = self.check_direct_capacity()
+        {
             let _ = reply.send(Err(err));
             return;
         }
@@ -1986,6 +2103,10 @@ impl State {
             self.store.local_asker(&chat, &reply_id).as_deref(),
             now_ts,
         ) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        if let Err(err) = self.keep_long_text(&text, now_ts) {
             let _ = reply.send(Err(err));
             return;
         }
@@ -2094,25 +2215,19 @@ impl State {
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.drop_connection(now_ts);
                 if let Some(meta) = mail
-                    && let Some(pending) = meta.pending_fallback
+                    && let Some(ref pending) = meta.pending_fallback
                 {
-                    let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let mut receipt = queued_receipt(&pending, meta.missing_key);
-                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
-                    annotate_replace(
-                        &mut receipt,
-                        meta.replaced.as_deref(),
-                        meta.replace_already_closed,
-                    );
-                    self.store.save_delivery(
-                        &meta.chat,
-                        meta.key,
-                        &meta.target,
-                        &meta.digest,
-                        &receipt,
-                        now_ts,
-                    );
-                    self.settle(id, deadline, reply, Ok(receipt));
+                    match self.enqueue_pending_fallback(&meta, pending, now_ts) {
+                        Some(Ok(receipt)) => self.settle(id, deadline, reply, Ok(receipt)),
+                        Some(Err(err)) => {
+                            let _ = reply.send(Err(err));
+                        }
+                        None => {
+                            let _ = reply.send(Err(
+                                "request was cancelled while in flight".into(),
+                            ));
+                        }
+                    }
                 } else {
                     let _ = reply.send(Err(OFFLINE.into()));
                 }
@@ -2227,7 +2342,8 @@ impl State {
             FromMac::ContinueStopped { message_id, action } => match action {
                 StoppedAction::Dismiss => self.store.dismiss_stopped(message_id),
                 StoppedAction::Continue => {
-                    if let Some(item) = self.store.take_stopped(message_id, now_ts) {
+                    if let Some((item, release_id, origin_at)) = self.store.peek_stopped(message_id)
+                    {
                         // A build without numbers can have stopped one to `cloud-07`.
                         let numbered = self.store.hosted_chat(&item.target).ok().flatten();
                         if let Some(dest_chat) = numbered
@@ -2237,31 +2353,11 @@ impl State {
                             if self.store.ensure_recipient_inbox(dest_chat, now_ts) == Ok(true) {
                                 self.push_hosted_roster(now_ts);
                             }
-                            let long = match self.keep_long_text(&item.text, now_ts) {
-                                Ok(long) => long,
-                                Err(err) => {
-                                    // Never the full text as a mail body: the sender gets it
-                                    // back and may release it again.
-                                    eprintln!("agents-relay continue_stopped: {err}");
-                                    self.store.push_dead_letter_to_hosted(
-                                        &item.chat,
-                                        &item.via,
-                                        item.id,
-                                        &format!("cloud-{dest_chat}"),
-                                        "the relay could not store the long text",
-                                        item.request_id.as_deref().or(item.in_reply_to.as_deref()),
-                                        &preview_line(&item.text),
-                                        true,
-                                        now_ts,
-                                    );
-                                    self.wake_chat(&item.chat);
-                                    self.push_notices_and_cancellations();
-                                    return;
-                                }
-                            };
+                            let long = (item.text.len() > MAX_TEXT).then(|| spill(&item.text));
+                            let origin_from = self.store.hosted_address_at(&item.chat, origin_at);
                             let mut record = json!({
                                 "id": item.id.hyphenated().to_string(),
-                                "from": format!("cloud-{}", item.chat),
+                                "from": origin_from,
                                 "via": item.via,
                                 "text": long.as_ref().map_or(item.text.as_str(), |long| long.short.as_str()),
                                 "thread": item.thread,
@@ -2274,23 +2370,47 @@ impl State {
                             if let Some(ref in_reply) = item.in_reply_to {
                                 record["in_reply_to"] = json!(in_reply);
                             }
-                            let _ = self.store.insert_message(
-                                item.id,
-                                dest_chat,
-                                "message",
-                                &record,
-                                &item.thread,
-                                0,
-                                now_ts,
-                            );
-                            if item.in_reply_to.is_none() {
-                                self.store.note_order(dest_chat, &item.text);
+                            let blob_pair =
+                                long.as_ref().map(|l| (l.sha256.as_str(), item.text.as_str()));
+                            match self.store.insert_message_with_blob(
+                                item.id, dest_chat, "message", &record, &item.thread, 0, now_ts,
+                                blob_pair,
+                            ) {
+                                Ok(_) => {
+                                    self.store.complete_stopped(message_id, &release_id, now_ts);
+                                    if item.in_reply_to.is_none() {
+                                        self.store.note_order(dest_chat, &item.text);
+                                    }
+                                    self.wake_chat(dest_chat);
+                                    self.maybe_push_hosted_roster(now_ts);
+                                }
+                                Err(err) => {
+                                    eprintln!("agents-relay continue_stopped: {err}");
+                                    self.store.push_dead_letter_to_hosted(
+                                        &item.chat,
+                                        &item.via,
+                                        item.id,
+                                        &format!("cloud-{dest_chat}"),
+                                        "the relay could not store the released message",
+                                        item.request_id.as_deref().or(item.in_reply_to.as_deref()),
+                                        &preview_line(&item.text),
+                                        true,
+                                        now_ts,
+                                    );
+                                    self.wake_chat(&item.chat);
+                                    self.push_notices_and_cancellations();
+                                }
                             }
-                            self.wake_chat(dest_chat);
-                            self.maybe_push_hosted_roster(now_ts);
                         } else {
-                            let _ = self.store.enqueue_pending(&item, now_ts);
-                            self.drain_pending();
+                            match self.store.enqueue_pending(&item, now_ts) {
+                                Ok(()) => {
+                                    self.store.complete_stopped(message_id, &release_id, now_ts);
+                                    self.drain_pending();
+                                }
+                                Err(err) => {
+                                    eprintln!("agents-relay continue_stopped enqueue failed: {err}");
+                                }
+                            }
                         }
                     }
                 }
@@ -2349,7 +2469,13 @@ impl State {
                     {
                         obj.insert("reason".into(), json!(reason));
                     }
-                    if !is_refused {
+                    if is_refused {
+                        if let Some(pending) = meta.pending_fallback
+                            && let Some(req_id) = pending.request_id
+                        {
+                            self.cancelled_in_flight.remove(&req_id);
+                        }
+                    } else {
                         if meta.missing_key
                             && let Some(obj) = data.as_object_mut()
                             && self.is_v2_connected()
@@ -2374,14 +2500,20 @@ impl State {
                                 self.recipient_absent_secs.remove(&pending.target);
                                 self.maybe_push_hosted_roster(now_ts);
                             } else if pending.request_reply
-                                && !is_held
                                 && let Some(req_id) = data
                                     .get("requestID")
                                     .and_then(Value::as_str)
                                     .map(str::to_owned)
                                     .or(pending.request_id)
                             {
-                                if self.cancelled_in_flight.remove(&req_id) {
+                                if is_held {
+                                    self.cancelled_in_flight.remove(&req_id);
+                                } else if let Some(reason) =
+                                    self.cancelled_in_flight.remove(&req_id)
+                                {
+                                    // Re-enqueue cancellation in case the earlier cancel frame
+                                    // raced ahead of the Mac committing this send.
+                                    self.store.enqueue_cancellation(&req_id, &reason, now_ts);
                                     self.push_cancellations();
                                 } else {
                                     let resolved_target = data
@@ -2412,27 +2544,18 @@ impl State {
             Outcome::Error {
                 message, retryable, ..
             } => {
-                if retryable == Some(true)
-                    && let Some(meta) = mail
-                    && let Some(pending) = meta.pending_fallback
+                if let Some(meta) = mail
+                    && let Some(ref pending) = meta.pending_fallback
                 {
-                    let _ = self.store.enqueue_pending(&pending, now_ts);
-                    let mut receipt = queued_receipt(&pending, meta.missing_key);
-                    annotate_receipt(&mut receipt, &meta.chat, meta.drift_note.as_deref());
-                    annotate_replace(
-                        &mut receipt,
-                        meta.replaced.as_deref(),
-                        meta.replace_already_closed,
-                    );
-                    self.store.save_delivery(
-                        &meta.chat,
-                        meta.key,
-                        &meta.target,
-                        &meta.digest,
-                        &receipt,
-                        now_ts,
-                    );
-                    return Ok(receipt);
+                    if retryable == Some(true) {
+                        return match self.enqueue_pending_fallback(&meta, pending, now_ts) {
+                            Some(res) => res,
+                            None => Err("request was cancelled while in flight".into()),
+                        };
+                    }
+                    if let Some(ref req_id) = pending.request_id {
+                        self.cancelled_in_flight.remove(req_id);
+                    }
                 }
                 Err(message)
             }
@@ -2444,6 +2567,9 @@ impl State {
             Outcome::Ok { data } => {
                 self.store.remove_pending(item.id);
                 if data.get("state").and_then(Value::as_str) == Some("refused") {
+                    if let Some(ref req_id) = item.request_id {
+                        self.cancelled_in_flight.remove(req_id);
+                    }
                     // The sender was told "queuedForMac" and is waiting: agent-mail at dotfiles
                     // 008855e and older refuses a hosted text over 16,000 bytes this way.
                     let reason = hosted_refusal_reason(&data).unwrap_or_else(|| {
@@ -2477,14 +2603,16 @@ impl State {
                     self.recipient_absent_secs.remove(&item.target);
                     self.maybe_push_hosted_roster(now_ts);
                 } else if item.request_reply
-                    && !is_held
                     && let Some(req_id) = data
                         .get("requestID")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or(item.request_id)
                 {
-                    if self.cancelled_in_flight.remove(&req_id) {
+                    if is_held {
+                        self.cancelled_in_flight.remove(&req_id);
+                    } else if let Some(reason) = self.cancelled_in_flight.remove(&req_id) {
+                        self.store.enqueue_cancellation(&req_id, &reason, now_ts);
                         self.push_cancellations();
                     } else {
                         let resolved_target = data
@@ -2514,6 +2642,9 @@ impl State {
                 retryable,
             } => {
                 if retryable == Some(false) {
+                    if let Some(ref req_id) = item.request_id {
+                        self.cancelled_in_flight.remove(req_id);
+                    }
                     self.store.remove_pending(item.id);
                     let reason = match code.as_deref() {
                         Some("unknown_recipient") => "unknown recipient",
