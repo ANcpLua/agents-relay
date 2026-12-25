@@ -391,15 +391,17 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         tokio::select! {
             biased;
             _ = &mut replaced => break,
-            true = async { stopping.wait_for(|stopping| *stopping).await.is_ok() } => {
-                let _ = send(
-                    &mut socket,
-                    Message::Close(Some(CloseFrame {
-                        code: close_code::AWAY,
-                        reason: "relay restarting".into(),
-                    })),
-                )
-                .await;
+            shutdown = async { stopping.wait_for(|stopping| *stopping).await.is_ok() } => {
+                if shutdown {
+                    let _ = send(
+                        &mut socket,
+                        Message::Close(Some(CloseFrame {
+                            code: close_code::AWAY,
+                            reason: "relay restarting".into(),
+                        })),
+                    )
+                    .await;
+                }
                 break;
             }
             _ = heartbeat.tick() => {

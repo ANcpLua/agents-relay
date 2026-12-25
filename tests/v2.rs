@@ -2824,3 +2824,285 @@ async fn changes_and_history_name_the_platform_a_web_chat_wrote_from() {
     );
     assert_eq!(shown["data"]["audit"], json!([click, web, agent]));
 }
+
+#[tokio::test]
+async fn in_flight_cancel_requeues_cancellation_after_ok_and_never_resurrects_on_disconnect() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2().await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    // 1. Lost-cancel race: cancel arrives while Mac is still executing mail_send; when Mac later
+    //    replies Ok, the relay re-emits cancel_request so Mac cancels the newly committed row.
+    let k1 = Uuid::new_v4().hyphenated().to_string();
+    let send1 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({
+            "chat": "alpha",
+            "to": "@onboarding",
+            "text": "race send",
+            "key": k1,
+            "request_reply": true
+        }),
+    );
+    let race = async {
+        let call = next_of_type(&mut ws, "call").await;
+        let req_id = call["operation"]["arguments"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cancel_res = relay
+            .tool(
+                &claude,
+                "mail_cancel",
+                json!({"chat": "alpha", "request_id": req_id, "reason": "changed mind"}),
+            )
+            .await;
+        assert_eq!(payload(&cancel_res)["cancelled"], true);
+
+        let first_cancel = next_of_type(&mut ws, "cancel_request").await;
+        assert_eq!(first_cancel["request_id"], req_id);
+        assert_eq!(first_cancel["reason"], "changed mind");
+
+        // Mac commits the send AFTER the first cancel frame already ran on 0 rows.
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": call["id"],
+                "result": {
+                    "status": "ok",
+                    "data": {
+                        "id": k1,
+                        "state": "delivered",
+                        "recipient": "onboarding",
+                        "requestID": req_id
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let second_cancel = next_of_type(&mut ws, "cancel_request").await;
+        assert_eq!(second_cancel["request_id"], req_id);
+        assert_eq!(second_cancel["reason"], "changed mind");
+    };
+    let (res1, ()) = tokio::join!(send1, race);
+    assert_ne!(res1["isError"], true);
+
+    // 2. No resurrection on disconnect: cancel while in flight, then drop the WebSocket before
+    //    Mac answers; reconnecting must NOT drain the cancelled message from pending_for_mac.
+    let k2 = Uuid::new_v4().hyphenated().to_string();
+    let send2 = relay.tool(
+        &claude,
+        "mail_send",
+        json!({
+            "chat": "alpha",
+            "to": "@onboarding",
+            "text": "do not resurrect",
+            "key": k2,
+            "request_reply": true
+        }),
+    );
+    let drop_it = async {
+        let call = next_of_type(&mut ws, "call").await;
+        let req_id = call["operation"]["arguments"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cancel_res = relay
+            .tool(
+                &claude,
+                "mail_cancel",
+                json!({"chat": "alpha", "request_id": req_id, "reason": "stop"}),
+            )
+            .await;
+        assert_eq!(payload(&cancel_res)["cancelled"], true);
+        let _ = next_of_type(&mut ws, "cancel_request").await;
+        drop(ws);
+        req_id
+    };
+    let (res2, req_id2) = tokio::join!(send2, drop_it);
+    assert_eq!(res2["isError"], true);
+    assert_eq!(text(&res2), "request was cancelled while in flight");
+
+    // Reconnect and verify exactly one cancel_request is re-sent (in case the Mac committed
+    // before the link dropped) and no resurrected call arrives.
+    let mut ws2 = relay.connect_v2().await;
+    let reconnect_cancel = next_of_type(&mut ws2, "cancel_request").await;
+    assert_eq!(reconnect_cancel["request_id"], req_id2);
+    assert_eq!(reconnect_cancel["reason"], "stop");
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        next_of_type(&mut ws2, "call"),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "cancelled in-flight send must not be resurrected after reconnect"
+    );
+}
+
+#[tokio::test]
+async fn mail_reply_enforces_recipient_ownership_and_blocks_cancelled_hosted_fallthrough() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let gemini = relay.authorize_token(GEMINI_CB).await;
+    let mut ws = relay.connect_v2().await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    // alpha -> beta with request_reply=true
+    let k1 = Uuid::new_v4().hyphenated().to_string();
+    let send1 = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({
+                "chat": "alpha",
+                "to": "@cloud-beta",
+                "text": "question for beta",
+                "key": k1,
+                "request_reply": true
+            }),
+        )
+        .await;
+    let req1 = payload(&send1)["requestID"].as_str().unwrap().to_owned();
+
+    // Unrelated chat gamma on another platform tries to hijack reply_id -> rejected!
+    let hijack = relay
+        .tool(
+            &gemini,
+            "mail_reply",
+            json!({
+                "chat": "gamma",
+                "reply_id": req1,
+                "text": "spoofed answer",
+                "key": Uuid::new_v4().hyphenated().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(hijack["isError"], true);
+    assert_eq!(text(&hijack), "request was not addressed to this chat");
+
+    // beta reads the message, then alpha cancels the request; beta's late reply must fail cleanly
+    // without falling through to the Mac link.
+    let read_beta = relay
+        .tool(&claude, "mail_read", json!({"chat": "beta"}))
+        .await;
+    assert_eq!(payload(&read_beta).as_array().unwrap().len(), 1);
+    let cancel = relay
+        .tool(
+            &claude,
+            "mail_cancel",
+            json!({"chat": "alpha", "request_id": req1}),
+        )
+        .await;
+    assert_eq!(payload(&cancel)["cancelled"], true);
+
+    let late_reply = relay
+        .tool(
+            &claude,
+            "mail_reply",
+            json!({
+                "chat": "beta",
+                "reply_id": req1,
+                "text": "too late",
+                "key": Uuid::new_v4().hyphenated().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(late_reply["isError"], true);
+    assert_eq!(text(&late_reply), "request expired or was cancelled");
+
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        next_of_type(&mut ws, "call"),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "cancelled hosted->hosted reply must not fall through to Mac"
+    );
+}
+
+#[tokio::test]
+async fn replaces_survives_preflight_failure_and_broadcast_trims_target() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2_naming(json!({"blob_max": 64})).await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+
+    // Open a hosted->hosted request req1.
+    let send1 = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({
+                "chat": "alpha",
+                "to": "@cloud-beta",
+                "text": "original request",
+                "key": Uuid::new_v4().hyphenated().to_string(),
+                "request_reply": true
+            }),
+        )
+        .await;
+    let req1 = payload(&send1)["requestID"].as_str().unwrap().to_owned();
+
+    // Attempt replacement that fails preflight (exceeds connected Vitals' text_max of 16,000 bytes).
+    let failed_replace = relay
+        .tool(
+            &claude,
+            "mail_send",
+            json!({
+                "chat": "alpha",
+                "to": "@onboarding",
+                "text": "x".repeat(20_000),
+                "key": Uuid::new_v4().hyphenated().to_string(),
+                "replaces": req1
+            }),
+        )
+        .await;
+    assert_eq!(failed_replace["isError"], true);
+
+    // req1 must still be open (not prematurely cancelled by the failed replacement).
+    let cancel_after = relay
+        .tool(
+            &claude,
+            "mail_cancel",
+            json!({"chat": "alpha", "request_id": req1}),
+        )
+        .await;
+    assert_eq!(payload(&cancel_after)["cancelled"], true);
+
+    // Broadcast with surrounding whitespace (" all ") must be trimmed to "all" on /link.
+    let k_bcast = Uuid::new_v4().hyphenated().to_string();
+    let send_bcast = relay.tool(
+        &claude,
+        "mail_send",
+        json!({
+            "chat": "alpha",
+            "to": " all ",
+            "text": "For all: trimmed broadcast",
+            "key": k_bcast
+        }),
+    );
+    let mac_bcast = async {
+        let call = next_of_type(&mut ws, "call").await;
+        assert_eq!(call["operation"]["arguments"]["to"], "all");
+        write_frame(
+            &mut ws,
+            json!({
+                "type": "result",
+                "id": call["id"],
+                "result": {
+                    "status": "ok",
+                    "data": { "id": k_bcast, "state": "delivered", "recipients": [] }
+                }
+            }),
+        )
+        .await;
+    };
+    let (res_bcast, ()) = tokio::join!(send_bcast, mac_bcast);
+    assert_ne!(res_bcast["isError"], true);
+}
