@@ -556,7 +556,7 @@ async fn refresh_and_registered_client_survive_restart() {
             json!({}),
         )
         .await;
-    assert_eq!(list["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 12);
 }
 
 #[tokio::test]
@@ -682,6 +682,7 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
             "checklist_update",
             "checklist_changes",
             "mail_roster",
+            "mail_queue",
             "mac_rules",
             "mail_send",
             "mail_cancel",
@@ -696,7 +697,12 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
         let name = tool["name"].as_str().unwrap();
         let read_only = matches!(
             name,
-            "checklist_show" | "checklist_changes" | "mail_roster" | "mac_rules" | "mail_blob"
+            "checklist_show"
+                | "checklist_changes"
+                | "mail_roster"
+                | "mail_queue"
+                | "mac_rules"
+                | "mail_blob"
         );
         assert!(!tool["title"].as_str().unwrap().is_empty());
         if matches!(name, "mail_read" | "mail_blob") {
@@ -1779,7 +1785,7 @@ async fn protocol_2026_07_28_works_without_initialize_or_session() {
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
 
     let (status, _, call) = relay
         .mcp_2026(

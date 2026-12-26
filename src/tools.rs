@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     broker::Broker,
+    mail_queue,
     oauth::{ClientTag, Platform, VerifiedAccess},
     protocol::{Operation, Read, chat_name_error},
 };
@@ -100,6 +101,12 @@ impl AgentTools {
                     .map_err(|_| "include_stale must be a boolean.")?;
                 self.broker.read(Read::Roster { include_stale }).await
             }
+            // It takes no arguments and opens no inbox: asking says nothing about the caller.
+            "mail_queue" => self
+                .broker
+                .call_from(caller.via, caller.client, Operation::MailQueue {})
+                .await
+                .and_then(mail_queue::for_hosted_chat),
             // The file follows the platform of the caller's token; no argument selects another.
             "mac_rules" => self.broker.read(Read::Rules(caller.via)).await,
             // Answered from the relay's own store, also while the Mac is offline.

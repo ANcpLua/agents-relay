@@ -2685,6 +2685,103 @@ async fn a_link_replaced_during_an_edit_says_the_change_may_have_been_made() {
     assert_eq!(operation["arguments"]["action"], "check");
 }
 
+/// What `vitals mail-queue` prints, with mail text in every place a later Vitals could put it.
+fn queue_from_mac() -> Value {
+    let chat = |address: &str, also: &str| json!({"address": address, "also": also, "inbox": "claude:SECRET", "firstLine": "SECRET"});
+    json!({
+        "store": "/Users/SECRET/mail.sqlite", "testQueue": false, "mailText": "SECRET",
+        "summary": "1 unread", "unread": 1, "unanswered": 0, "heldForYou": 0, "olderMailLeftOut": false,
+        "groups": [{
+            "id": "unread", "title": "Not read yet", "count": 1, "preview": "SECRET",
+            "mails": [{
+                "id": ITEM, "from": chat("@localWorker-35", "vitals-c2"), "to": chat("@cloud-07", "cloud-alpha"),
+                "sentAt": "2026-12-26T01:00:00Z", "age": "7m ago", "tags": ["at the relay", "Request"],
+                "state": "At the relay until @cloud-07 reads its mail.",
+                "note": "SECRET", "body": "SECRET", "text": "SECRET", "preview": "SECRET"
+            }]
+        }],
+        "atRelayOnly": [{
+            "to": {"address": "@cloud-09", "inbox": "cloud:SECRET"}, "count": 2, "state": "2 more mails wait.",
+            "body": "SECRET"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn a_web_chat_sees_the_mail_queue_and_no_mail_text() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let mut ws = relay.connect_v2_naming(json!({"mail_queue": true})).await;
+    let mut ask = async |result: Value| {
+        let mac = async {
+            let call = next_of_type(&mut ws, "call").await;
+            assert_eq!(
+                call["operation"],
+                json!({"name": "mail_queue", "arguments": {}})
+            );
+            write_frame(
+                &mut ws,
+                json!({"type": "result", "id": call["id"], "result": result}),
+            )
+            .await;
+        };
+        tokio::join!(relay.tool(&claude, "mail_queue", json!({})), mac).0
+    };
+
+    let answer = ask(json!({"status": "ok", "data": queue_from_mac()})).await;
+    assert!(!text(&answer).contains("SECRET"), "{}", text(&answer));
+    assert_eq!(
+        payload(&answer),
+        json!({
+            "testQueue": false, "summary": "1 unread", "unread": 1, "unanswered": 0, "heldForYou": 0,
+            "olderMailLeftOut": false,
+            "groups": [{
+                "id": "unread", "title": "Not read yet", "count": 1,
+                "mails": [{
+                    "id": ITEM,
+                    "from": {"address": "@localWorker-35", "also": "vitals-c2"},
+                    "to": {"address": "@cloud-07", "also": "cloud-alpha"},
+                    "sentAt": "2026-12-26T01:00:00Z", "age": "7m ago", "tags": ["at the relay", "Request"],
+                    "state": "At the relay until @cloud-07 reads its mail."
+                }]
+            }],
+            "atRelayOnly": [{"to": {"address": "@cloud-09"}, "count": 2, "state": "2 more mails wait."}]
+        })
+    );
+
+    // An answer in another form is an error that quotes nothing, and the link stays.
+    let odd = ask(json!({"status": "ok", "data": {"summary": ["SECRET"]}})).await;
+    assert_eq!(odd["isError"], true);
+    assert!(!text(&odd).contains("SECRET"), "{}", text(&odd));
+    let failed = ask(json!({"status": "error", "message": "The mail store was not read."})).await;
+    assert_eq!(text(&failed), "The mail store was not read.");
+
+    // Asking opens no inbox.
+    let roster = payload(&relay.tool(&claude, "mail_roster", json!({})).await);
+    assert_eq!(roster["hosted"], json!([]));
+}
+
+#[tokio::test]
+async fn a_vitals_without_the_mail_queue_never_sees_the_call() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let offline = relay.tool(&claude, "mail_queue", json!({})).await;
+    assert_eq!(text(&offline), "the Mac is offline");
+
+    for snapshot in [json!({}), json!({"mail_queue": false})] {
+        let mut ws = relay.connect_v2_naming(snapshot.clone()).await;
+        let _ = next_of_type(&mut ws, "hosted_roster").await;
+        let refused = relay.tool(&claude, "mail_queue", json!({})).await;
+        assert_eq!(refused["isError"], true, "{snapshot}");
+        assert!(text(&refused).contains("too old"), "{}", text(&refused));
+        // The first call it sees is one it knows, on the same link.
+        let list = list_after(2, json!([{"id": ITEM, "text": "x", "done": true}]));
+        let check = json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM});
+        let (operation, _) = update_through(&relay, &mut ws, &claude, check, &list).await;
+        assert_eq!(operation["name"], "checklist_update", "{snapshot}");
+    }
+}
+
 #[tokio::test]
 async fn a_vitals_without_checklist_edit_never_sees_edit_or_remove() {
     let relay = Relay::start(None, true).await;

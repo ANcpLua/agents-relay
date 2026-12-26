@@ -482,6 +482,9 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// What waits between which agents, without mail text. Sent only to a Vitals whose snapshot says
+    /// `mail_queue`.
+    MailQueue {},
     MailRead {
         chat: String,
     },
@@ -566,7 +569,10 @@ impl Operation {
                 *queued = false;
             }
             Self::ChecklistUpdate { via, .. } => *via = None,
-            Self::MailCancel { .. } | Self::MailRead { .. } | Self::MailWait { .. } => {}
+            Self::MailCancel { .. }
+            | Self::MailQueue {}
+            | Self::MailRead { .. }
+            | Self::MailWait { .. } => {}
         }
     }
 
@@ -581,19 +587,21 @@ impl Operation {
         copy
     }
 
-    pub fn chat(&self) -> &str {
+    /// The caller's chat name, or none for a call that belongs to no inbox.
+    pub fn chat(&self) -> Option<&str> {
         match self {
+            Self::MailQueue {} => None,
             Self::ChecklistUpdate { chat, .. }
             | Self::MailSend { chat, .. }
             | Self::MailCancel { chat, .. }
             | Self::MailRead { chat }
             | Self::MailWait { chat, .. }
-            | Self::MailReply { chat, .. } => chat,
+            | Self::MailReply { chat, .. } => Some(chat),
         }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if let Some(error) = chat_name_error(self.chat()) {
+        if let Some(error) = self.chat().and_then(chat_name_error) {
             return Err(error);
         }
 
@@ -789,6 +797,10 @@ pub enum FromMac {
         /// Vitals older than 2026-12-21; the relay then refuses both itself.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checklist_edit: bool,
+        /// Whether this Vitals takes the call `mail_queue`. Absent from a Vitals older than
+        /// 2026-12-26; the relay then refuses the tool itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mail_queue: bool,
     },
     /// The Mac's rules again, after one of the two files changed on disk.
     Rules {

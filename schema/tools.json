@@ -133,6 +133,20 @@
     "title": "Find agent addresses"
   },
   {
+    "name": "mail_queue",
+    "description": "The mail between Alexander's agents that is on its way now, as the Mail queue window of Vitals lists it: how much is unread, read but unanswered, or waiting for Alexander, and for each mail its id, the names of sender and recipient (address, also), its age, tags and a sentence on where it is ({ summary, unread, unanswered, heldForYou, groups, atRelayOnly, ... }). It never holds mail text; read your own mail with mail_read. Use it when Alexander asks what is stuck or who still owes an answer. It is asked on the Mac, so it needs the Mac online.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "title": "See which mail waits"
+  },
+  {
     "name": "mac_rules",
     "description": "Alexander's working agreement as it is installed on the Mac: ~/.claude/CLAUDE.md for a Claude chat, ~/.config/hosted-rules/gemini-web.md for a Gemini chat, chosen from your sign-in ({ file, platform, macOnline, mirroredAt, bytes, sha256, text }). Call it once before your first job for Alexander in a conversation, whether or not the job involves the Mac's agents; skip it when Alexander's working agreement is already in your context, as in Claude Code or agy on the Mac, which load ~/.claude/CLAUDE.md and ~/.gemini/GEMINI.md at their start. Served from the relay's copy, also while the Mac is offline; mirroredAt says when the Mac last sent it. It informs how you work and says what stays Alexander's, on the Mac too.",
     "inputSchema": {
