@@ -653,14 +653,21 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
    - `agent-mail _stopped-dismiss MSG_ID` - deletes local `stopped` row.
    - `agent-mail _queue-drop MSG_ID RECIPIENT_ID` (since 2026-12-24) - removes one unread message from one inbox;
      `RECIPIENT_ID` is the peer's ID, because a broadcast has one `MSG_ID` in many inboxes. It prints
-     `{"id": …, "state": …}`: `removed` (deleted, and the sender gets a dead letter `removed by Alexander`, which closes
-     a request in it), `delivered` (already shown; mail in a prompt that is taken back counts as unread again, so
+     `{"id": …, "state": …}`: `removed` with `undoUntil` (out of the inbox; since 2026-12-26 it can be put back until
+     then, 10 minutes, and only then is it deleted), `delivered` (already shown; mail in a prompt that is taken back counts as unread again, so
      this can change), `gone` (no such message), or `atRelay` with `chat` and `key` for mail to a hosted chat. Then
      agent-mail no longer lists it for sending, and Vitals sends `retract`. Held and stopped messages and
      agent-mail's own records are refused.
    - `agent-mail _queue-drop KEY --relay-removed STATUS` (since 2026-12-24) - records the status of `retract_ack`:
-     `removed` and `gone` delete the row, tell the sender (`removed by Alexander`, `inbox expired`) and close a question
-     in it; `read` keeps it as sent. It can be repeated; `found` is `false` once the row is gone.
+     `removed` starts the 10 minutes in which the mail can be put back; `gone` deletes the row, tells the sender
+     (`inbox expired`) and closes a question in it; `read` keeps it as sent. It can be repeated; `found` is `false`
+     once the mail is removed, back or gone.
+   - `agent-mail _queue-restore MSG_ID RECIPIENT_ID` (since 2026-12-26) - puts a removed message back:
+     `{"id": …, "state": "restored", "recipient": …}`, where `id` is the one it has from now on. Mail to a hosted chat
+     gets a new one, because the relay refuses a key it retracted. Otherwise `state` is `gone` (the time is over, or no
+     such message), `atRelay` (`retract_ack` is still out) or `notRemoved`.
+     When the time is over, a removal stays silent (Alexander, 2026-12-26). Only the asker of a request hears of it, with
+     a dead letter `removed by Alexander` that closes the request, and only while its chat is still there.
    - `agent-mail _cancel-request REQUEST_ID [--reason TEXT]` - deletes remote-owned unanswered request on Mac.
    - `agent-mail _notices-pop` - runs `sweep()`, prints JSON `{ "notices": [...], "cancellations": [...] }`.
    - `agent-mail _notices-ack ID [ID ...]` - marks listed `notices` `synced = 1` and deletes acked `cancellations`.
