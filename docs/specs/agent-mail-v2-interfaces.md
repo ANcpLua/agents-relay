@@ -659,7 +659,7 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
      agent-mail no longer lists it for sending, and Vitals sends `retract`. Held and stopped messages and
      agent-mail's own records are refused.
    - `agent-mail _queue-drop KEY --relay-removed STATUS` (since 2026-12-24) - records the status of `retract_ack`:
-     `removed` starts the 10 minutes in which the mail can be put back; `gone` deletes the row, tells the sender
+     `removed` starts the 10 minutes in which the mail can be put back, and the answer has their end as `undoUntil`; `gone` deletes the row, tells the sender
      (`inbox expired`) and closes a question in it; `read` keeps it as sent. It can be repeated; `found` is `false`
      once the mail is removed, back or gone.
    - `agent-mail _queue-restore MSG_ID RECIPIENT_ID` (since 2026-12-26) - puts a removed message back:
