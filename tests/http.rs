@@ -1866,7 +1866,12 @@ async fn the_real_vitals_answers_the_mail_queue() {
         .arg("mail-queue")
         .output()
         .unwrap();
-    let window: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let mut window: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    // Any other group of the window, such as removed mail, stays on the Mac.
+    window["groups"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|group| ["unread", "unanswered", "yours"].contains(&group["id"].as_str().unwrap()));
     assert_eq!(window["testQueue"], true, "this is no invented queue");
     for field in [
         "testQueue",
