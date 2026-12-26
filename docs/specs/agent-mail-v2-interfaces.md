@@ -652,7 +652,8 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
    - `agent-mail _stopped-continue MSG_ID` - transitions local `stopped` -> `active` (or `outbound` if targeting `@cloud-*`) as plain mail at `hop = 0`, new `thread`, `released = 'released by Alexander'`, preserving `in_reply_to`.
    - `agent-mail _stopped-dismiss MSG_ID` - deletes local `stopped` row.
    - `agent-mail _queue-drop MSG_ID RECIPIENT_ID` (since 2026-12-24) - removes one unread message from one inbox;
-     `RECIPIENT_ID` is the peer's ID, because a broadcast has one `MSG_ID` in many inboxes. It prints
+     `RECIPIENT_ID` is the peer's ID, because a broadcast has one `MSG_ID` in many inboxes. A mail
+     without an ID goes by `n<row number>` here, in `_queue-restore` and in `_archive`. It prints
      `{"id": …, "state": …}`: `removed` with `undoUntil` (out of the inbox; since 2026-12-26 it can be put back until
      then, 10 minutes, and only then is it deleted), `delivered` (already shown; mail in a prompt that is taken back counts as unread again, so
      this can change), `gone` (no such message), or `atRelay` with `chat` and `key` for mail to a hosted chat. Then
