@@ -1,5 +1,6 @@
 mod broker;
 mod icon;
+mod mail_queue;
 mod oauth;
 pub mod protocol;
 mod store;
@@ -358,6 +359,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         rules,
         blob_max,
         checklist_edit,
+        mail_queue,
     }) = serde_json::from_str(&text)
     else {
         return;
@@ -371,6 +373,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         version,
         blob_max,
         checklist_edit,
+        mail_queue,
     };
     let Some(mut replaced) = broker.connect(id, vitals, sender, checklists, roster).await else {
         return;

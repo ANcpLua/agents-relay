@@ -211,6 +211,15 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      - `action`: `add`, `check`, `uncheck`, `assign_human`, `assign_agents`, and since 2026-12-21 `edit` and `remove`. An older Vitals can't decode the last two and drops the link, so the relay sends them only after a snapshot with `checklist_edit: true` (section 2.3). Otherwise it sends nothing and answers the chat `"the Mac's Vitals is too old to edit or remove a checklist item, so nothing was changed; add, check, uncheck and assign work"`.
      - `text`: the new wording, at most `MAX_TEXT` bytes, present with `edit` and no other action. `item` stays the item ID.
      - The Mac answers with the whole list, as for the other actions.
+   - `mail_queue` (since 2026-12-26, only after a snapshot with `mail_queue: true`, section 2.3):
+     ```json
+     { "name": "mail_queue", "arguments": {} }
+     ```
+     - It has no `chat`. The Mac answers a `result` whose `data` is the JSON that `vitals mail-queue` prints: `testQueue`,
+       `summary`, `unread`, `unanswered`, `heldForYou`, `olderMailLeftOut`, `groups` (`id`, `title`, `count`, `mails`) and
+       `atRelayOnly`. A missing one of these is an error for the chat; the link stays.
+     - The relay passes on those fields and, per mail, `id`, `from` and `to` (`address`, `also`), `sentAt`, `age`, `tags`
+       and `state`. It drops all others, among them `note`, `inbox`, `store` and `mailText`.
    - `mail_send` (hosted -> local):
      ```json
      {
@@ -332,6 +341,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
 
 1. **`snapshot`** (`version: 2`, `checklists`, `roster` with `"cwd"` stripped by Vitals). Relay stores `roster` in `/data/relay.sqlite` with `mirrored_at` (RFC 3339 UTC).
    Since 2026-12-21 `checklist_edit: true` says that this Vitals takes `edit` and `remove`; absent or `false`, the relay refuses both itself. It holds for that link only, so a rolled-back Vitals counts as old from its next connect.
+   Since 2026-12-26 `mail_queue: true` says in the same way that this Vitals takes the call `mail_queue`.
 2. **`checklists`** (unchanged; in-memory only on relay).
 3. **`roster`** (unchanged; persisted in `/data/relay.sqlite` with updated `mirrored_at`; `"cwd"` stripped).
 4. **`result`** (extended `Outcome::error` with optional `code` and `retryable`):

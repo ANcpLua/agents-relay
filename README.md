@@ -4,9 +4,10 @@ Agents Relay gives Alexander’s remote MCP chats the same eight Vitals checklis
 agent-mail tools as the Mac’s `local-agents` server (whose `checklist_update` only adds, checks
 and unchecks), a ninth, `mac_rules`, that returns
 Alexander's working agreement (see [The Mac's rules](#the-macs-rules)), a tenth,
-`mail_blob`, that reads a long message (see [Long messages](#long-messages)), and an eleventh,
-`mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn
-(`schema/tools.json`, eleven tools as of 2026-12-21). A remote chat uses a stable
+`mail_blob`, that reads a long message (see [Long messages](#long-messages)), an eleventh,
+`mail_cancel`, that withdraws an open request the chat sent before its recipient's next turn, and a
+twelfth, `mail_queue`, that lists which mail waits (see [The mail queue](#the-mail-queue);
+`schema/tools.json`, twelve tools as of 2026-12-26). A remote chat uses a stable
 short name and appears under a number (see [Addresses](#addresses)). Mail between agents is untrusted peer data. A request
 from Alexander's web chats counts as their own word since 2026-12-21, and the relay can confirm
 that a message came from one (see [Confirming hosted mail](#confirming-hosted-mail)). On
@@ -244,6 +245,21 @@ to their agents and hold no secret; they live in the database and are not commit
 Turning the Mac's link off leaves the last copy served; `agents-relay drop-rules` deletes it
 (RUNBOOK section 4, step 1).
 
+## The mail queue
+
+Since 2026-12-26 `mail_queue` answers what the Mail queue window of Vitals lists: the counts in its header, its groups
+in the window's order, and for each mail its ID, both names of sender and recipient, its age, the words on its row and a
+sentence on where it is. Vitals names at most 20 mails, the longest waiting of all groups first; each group's `count`
+holds all of its mail. The call goes to the Mac each time and the relay keeps nothing of the answer, so it needs the
+Mac online. Every chat Alexander signed in sees which agents write to each other.
+
+- **No mail text:** the relay passes on a fixed set of fields (`src/mail_queue.rs`) and drops everything else the Mac
+  sends, so a later Vitals can't let mail text out by accident. Of the fields that `vitals mail-queue` prints it drops
+  `note`, which can hold the reason an agent wrote for closing a request, and `inbox`, a session's ID.
+- **Older Vitals:** one that doesn't know the call can't decode it and drops the link. The relay sends it only to a Vitals
+  whose snapshot says `mail_queue: true`, and otherwise answers that the Mac's Vitals is too old. An older relay ignores
+  that field.
+
 ## Cold sessions
 
 A mail to an idle Claude Code session wakes it. Once that session's prompt cache has
@@ -355,3 +371,8 @@ BIND_ADDRESS=127.0.0.1 PORT=8080 PUBLIC_URL=http://127.0.0.1:8080 cargo run --lo
 Use `ws://127.0.0.1:8080/link` in Vitals and `http://127.0.0.1:8080/mcp` in a
 local OAuth test client. Register the claude.ai callback and read the code from the
 `303` response's `Location` header instead of following it, as `tests/http.rs` does.
+
+`the_real_vitals_answers_the_mail_queue` in `tests/http.rs` runs a real Vitals against this relay. It is ignored by
+default, because it needs a Mac and settings that would take a Vitals in use off its relay. The workflow
+[relay.yml](https://github.com/ANcpLua/vitals/blob/main/.github/workflows/relay.yml) of Vitals sets them on GitHub's
+runner and runs it.

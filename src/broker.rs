@@ -12,6 +12,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    mail_queue::VITALS_WITHOUT_QUEUE,
     oauth::{ClientTag, Platform},
     protocol::{
         BLOB_MAX, BLOB_SLICE, Checklist, ChecklistAction, FromMac, HOP_LIMIT_ERROR,
@@ -154,6 +155,8 @@ pub struct VitalsBuild {
     pub blob_max: Option<usize>,
     /// It takes the checklist actions `edit` and `remove` (since 2026-12-21).
     pub checklist_edit: bool,
+    /// It takes the call `mail_queue` (since 2026-12-26).
+    pub mail_queue: bool,
 }
 
 #[derive(Clone)]
@@ -215,6 +218,7 @@ impl Broker {
                 .unwrap_or(MAX_TEXT)
                 .clamp(MAX_TEXT, BLOB_MAX),
             checklist_edit: vitals.checklist_edit,
+            mail_queue: vitals.mail_queue,
             output,
             _replaced: replaced,
         };
@@ -445,6 +449,7 @@ struct Connection {
     text_max: usize,
     /// It knows `edit` and `remove`; the relay sends them to no other.
     checklist_edit: bool,
+    mail_queue: bool,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
 }
@@ -574,9 +579,11 @@ impl State {
             } => {
                 self.prune_calls(now_inst, now_ts);
                 if deadline > now_inst && !reply.is_closed() {
-                    let chat = operation.chat().to_owned();
+                    let chat = operation.chat().map(str::to_owned);
                     self.handle_call(id, deadline, via, &client, *operation, reply, now_ts);
-                    self.note_client(&chat, via, &client);
+                    if let Some(chat) = chat {
+                        self.note_client(&chat, via, &client);
+                    }
                 }
             }
             Event::Cancel(id, reply) => {
@@ -1164,6 +1171,18 @@ impl State {
                     full: false,
                 };
                 self.forward_direct(id, deadline, wire_op, None, Some(meta), reply, now_ts);
+            }
+            Operation::MailQueue {} => {
+                let refusal = match self.connection.as_ref() {
+                    None => Some(OFFLINE),
+                    Some(link) if !link.mail_queue => Some(VITALS_WITHOUT_QUEUE),
+                    Some(_) => None,
+                };
+                if let Some(refusal) = refusal {
+                    let _ = reply.send(Err(refusal.into()));
+                    return;
+                }
+                self.forward_direct(id, deadline, operation, None, None, reply, now_ts);
             }
             Operation::MailRead { ref chat } => {
                 let changed = match self.store.touch_inbox(chat, via, now_ts) {
@@ -3213,6 +3232,7 @@ mod tests {
     async fn a_checklist_write_from_an_unknown_platform_says_so_and_a_v1_link_gets_no_platform() {
         let build = |version| VitalsBuild {
             checklist_edit: true,
+            mail_queue: true,
             ..vitals(version)
         };
         let unknown = checklist_call(build(VERSION_V2), Platform::Unknown).await;
@@ -3916,6 +3936,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mail_queue: true,
             output: tx,
             _replaced: replaced,
         };
@@ -4024,6 +4045,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mail_queue: true,
             output: tx2,
             _replaced: replaced2,
         });
@@ -4090,6 +4112,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            mail_queue: true,
             output: tx,
             _replaced: replaced,
         });
