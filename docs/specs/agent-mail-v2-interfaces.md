@@ -659,8 +659,8 @@ All additions remain backwards-compatible via `PRAGMA table_info` + `ALTER TABLE
      agent-mail no longer lists it for sending, and Vitals sends `retract`. Held and stopped messages and
      agent-mail's own records are refused.
    - `agent-mail _queue-drop KEY --relay-removed STATUS` (since 2026-12-24) - records the status of `retract_ack`:
-     `removed` deletes the row and tells the sender, `read` and `gone` keep it as sent. It can be repeated; `found` is
-     `false` once the row is gone.
+     `removed` and `gone` delete the row, tell the sender (`removed by Alexander`, `inbox expired`) and close a question
+     in it; `read` keeps it as sent. It can be repeated; `found` is `false` once the row is gone.
    - `agent-mail _cancel-request REQUEST_ID [--reason TEXT]` - deletes remote-owned unanswered request on Mac.
    - `agent-mail _notices-pop` - runs `sweep()`, prints JSON `{ "notices": [...], "cancellations": [...] }`.
    - `agent-mail _notices-ack ID [ID ...]` - marks listed `notices` `synced = 1` and deletes acked `cancellations`.
