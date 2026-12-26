@@ -2749,6 +2749,13 @@ async fn a_web_chat_sees_the_mail_queue_and_no_mail_text() {
         })
     );
 
+    let empty = json!({
+        "testQueue": false, "summary": "Nothing waits", "unread": 0, "unanswered": 0, "heldForYou": 0,
+        "olderMailLeftOut": false, "groups": [], "atRelayOnly": []
+    });
+    let answer = ask(json!({"status": "ok", "data": empty})).await;
+    assert_eq!(payload(&answer), empty);
+
     // An answer in another form is an error that quotes nothing, and the link stays.
     let odd = ask(json!({"status": "ok", "data": {"summary": ["SECRET"]}})).await;
     assert_eq!(odd["isError"], true);
