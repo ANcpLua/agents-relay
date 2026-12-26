@@ -182,7 +182,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
 3. A bad build: roll back at once; don't wait. Fly takes the machine down and replaces it
    (docs.fly.io/reference/configuration, "rolling", read 2026-12-22), so a new build that fails its
    health check leaves the relay down instead of falling back. The build to go back to is the one that
-   ran before the failed deploy: `83f4f2f` (Fly release v3, 2026-12-26 01:04 CET).
+   ran before the failed deploy: `8c4e05a` (Fly release v4, 2026-12-26 08:18 CET).
    Whoever deploys writes the new commit and release into that line once the quick checks pass, so
    it names the running build when a later deploy fails. The `proof` hook on the Mac finds the commit
    by the words before it (`runbook_build_pattern` in the dotfiles), so keep them on one line.
@@ -194,7 +194,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
    The deploy takes `fly.toml` from the checkout: if the failed commit changed it, put the older one
    back first. For a build that has no release or image on Fly (every one before `1b9b5e4` ran on Railway),
    deploy its commit as in step 4. The table below says what an older build lacks. As of 2026-12-26
-   Fly has had three deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
+   Fly has had four deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
 4. Fix forward when the cause is clear: change, `cargo test --locked`,
    `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push. Then
    deploy the commit from a worktree of its own, because `fly deploy` uploads the folder with
