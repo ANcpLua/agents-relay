@@ -249,7 +249,8 @@ Turning the Mac's link off leaves the last copy served; `agents-relay drop-rules
 
 Since 2026-12-26 `mail_queue` answers what the Mail queue window of Vitals lists: the counts in its header, its groups
 in the window's order, and for each mail its ID, both names of sender and recipient, its age, the words on its row and a
-sentence on where it is. The call goes to the Mac each time and the relay keeps nothing of the answer, so it needs the
+sentence on where it is. Vitals names at most 20 mails, the longest waiting of all groups first; each group's `count`
+holds all of its mail. The call goes to the Mac each time and the relay keeps nothing of the answer, so it needs the
 Mac online. Every chat Alexander signed in sees which agents write to each other.
 
 - **No mail text:** the relay passes on a fixed set of fields (`src/mail_queue.rs`) and drops everything else the Mac
@@ -370,3 +371,8 @@ BIND_ADDRESS=127.0.0.1 PORT=8080 PUBLIC_URL=http://127.0.0.1:8080 cargo run --lo
 Use `ws://127.0.0.1:8080/link` in Vitals and `http://127.0.0.1:8080/mcp` in a
 local OAuth test client. Register the claude.ai callback and read the code from the
 `303` response's `Location` header instead of following it, as `tests/http.rs` does.
+
+`the_real_vitals_answers_the_mail_queue` in `tests/http.rs` runs a real Vitals against this relay. It is ignored by
+default, because it needs a Mac and settings that would take a Vitals in use off its relay. The workflow
+[relay.yml](https://github.com/ANcpLua/vitals/blob/main/.github/workflows/relay.yml) of Vitals sets them on GitHub's
+runner and runs it.

@@ -1822,3 +1822,122 @@ async fn protocol_2026_07_28_works_without_initialize_or_session() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong_name}");
     assert_eq!(wrong_name["error"]["code"], -32020, "{wrong_name}");
 }
+
+/// The installed kind of Vitals against this relay, on one Mac: README, "Local verification".
+#[tokio::test]
+#[ignore = "needs a Mac, VITALS_BIN and a Vitals set to ws://127.0.0.1:8080/link and a test queue"]
+async fn the_real_vitals_answers_the_mail_queue() {
+    struct Vitals(std::process::Child);
+    impl Drop for Vitals {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let binary = std::env::var("VITALS_BIN").expect("VITALS_BIN names the vitals binary");
+    let relay = Relay::listen(TcpListener::bind("127.0.0.1:8080").await.unwrap());
+    let token = relay.tokens().await.1["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refusal = async || {
+        let answer = relay.tool(&token, "mail_queue", json!({})).await;
+        (answer["isError"] == true).then(|| text(&answer).to_owned())
+    };
+    let before = refusal().await.expect("no Mac is linked yet");
+    assert!(before.contains("the Mac is offline"), "{before}");
+
+    let vitals = Vitals(
+        std::process::Command::new(&binary)
+            .arg("bar")
+            .spawn()
+            .unwrap(),
+    );
+    timeout(Duration::from_secs(90), async {
+        while refusal().await.is_some() {
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("Vitals never answered mail_queue");
+
+    let answer = payload(relay.tool(&token, "mail_queue", json!({})).await);
+    let printed = std::process::Command::new(&binary)
+        .arg("mail-queue")
+        .output()
+        .unwrap();
+    let window: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(window["testQueue"], true, "this is no invented queue");
+    for field in [
+        "testQueue",
+        "summary",
+        "unread",
+        "unanswered",
+        "heldForYou",
+        "olderMailLeftOut",
+    ] {
+        assert_eq!(answer[field], window[field], "{field}");
+    }
+    let heads = |queue: &Value| -> Vec<Value> {
+        let groups = queue["groups"].as_array().unwrap().iter();
+        groups
+            .map(|group| json!([group["id"], group["title"], group["count"]]))
+            .collect()
+    };
+    assert_eq!(heads(&answer), heads(&window));
+    // The age is as old as each reading, so it is left out of the comparison.
+    let mails = |queue: &Value| -> Vec<Value> {
+        let groups = queue["groups"].as_array().unwrap().iter();
+        let mut mails: Vec<Value> = groups
+            .flat_map(|group| group["mails"].as_array().unwrap().clone())
+            .map(|mail| {
+                let name = |chat: &Value| json!([chat["address"], chat["also"]]);
+                json!([
+                    mail["sentAt"],
+                    mail["id"],
+                    name(&mail["from"]),
+                    name(&mail["to"]),
+                    mail["tags"],
+                    mail["state"]
+                ])
+            })
+            .collect();
+        mails.sort_by_key(|mail| mail[0].as_str().unwrap().to_owned());
+        mails
+    };
+    let (sent, waiting) = (mails(&answer), mails(&window));
+    assert!(waiting.len() > 20, "the test queue is too short");
+    assert_eq!(sent, waiting[..20], "not the 20 longest waiting");
+    let raw = answer.to_string();
+    for private in [
+        "\"note\"",
+        "\"inbox\"",
+        "\"store\"",
+        "mailText",
+        "Invented note",
+    ] {
+        assert!(!raw.contains(private), "{private}");
+    }
+    let roster = payload(relay.tool(&token, "mail_roster", json!({})).await);
+    assert_eq!(roster["macOnline"], true, "{roster}");
+    println!(
+        "{} of {} mails: {}",
+        sent.len(),
+        waiting.len(),
+        answer["summary"]
+    );
+
+    drop(vitals);
+    let after = timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(refused) = refusal().await {
+                break refused;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the relay still answers without Vitals");
+    assert!(after.contains("the Mac is offline"), "{after}");
+    println!("without Vitals: {after}");
+}

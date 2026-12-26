@@ -134,7 +134,7 @@
   },
   {
     "name": "mail_queue",
-    "description": "The mail between Alexander's agents that is on its way now, as the Mail queue window of Vitals lists it: how much is unread, read but unanswered, or waiting for Alexander, and for each mail its id, the names of sender and recipient (address, also), its age, tags and a sentence on where it is ({ summary, unread, unanswered, heldForYou, groups, atRelayOnly, ... }). It never holds mail text; read your own mail with mail_read. Use it when Alexander asks what is stuck or who still owes an answer. It is asked on the Mac, so it needs the Mac online.",
+    "description": "The mail between Alexander's agents that is on its way now, as the Mail queue window of Vitals lists it: how much is unread, read but unanswered, or waiting for Alexander, and for each mail its id, the names of sender and recipient (address, also), its age, tags and a sentence on where it is. It names at most 20 mails, the longest waiting first; a group's count holds all of its mail, so say how many are not named ({ summary, unread, unanswered, heldForYou, groups, atRelayOnly, ... }). It never holds mail text; read your own mail with mail_read. Use it when Alexander asks what is stuck or who still owes an answer. It is asked on the Mac, so it needs the Mac online.",
     "inputSchema": {
       "type": "object",
       "properties": {}
