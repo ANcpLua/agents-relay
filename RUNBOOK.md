@@ -187,7 +187,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
 3. A bad build: roll back at once; don't wait. Fly takes the machine down and replaces it
    (docs.fly.io/reference/configuration, "rolling", read 2026-12-22), so a new build that fails its
    health check leaves the relay down instead of falling back. The build to go back to is the one that
-   ran before the failed deploy: `c81df12` (Fly release v6, 2026-12-27 16:27 CET).
+   ran before the failed deploy: `21cd4fa` (Fly release v7, 2026-12-27 18:20 CET).
    Whoever deploys writes the new commit and release into that line once the quick checks pass, so
    it names the running build when a later deploy fails. The `proof` hook on the Mac finds the commit
    by the words before it (`runbook_build_pattern` in the dotfiles), so keep them on one line.
@@ -200,7 +200,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
    back first. A build that has no release on Fly (every one before `1b9b5e4` ran on Railway)
    goes live by hand, from a worktree of its commit with `fly.toml` and `deployment/build` (its seven-digit commit) put
    in: `fly deploy <worktree> --ha=false --remote-only`. Remove the worktree afterwards. The table below says what an older build lacks. As of 2026-12-27
-   Fly has had six deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
+   Fly has had seven deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
 4. Fix forward when the cause is clear, and any other deploy: commit and push to `main`, then
    ```sh
    cd ~/RiderProjects/agents-relay && git pull --ff-only
