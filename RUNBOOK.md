@@ -8,12 +8,11 @@ change requested by a hosted chat follows the hosted-chat rule below.
 
 - **Who runs it:** a local Claude Code session on this Mac. Local agents may do every step
   below.
-- **Deploying `main` needs no question** (Alexander, 2026-12-27, for good). Once the checks of section 2, step 4
-  pass on a commit of `main`, any agent that can run `fly deploy` puts it live and reports it afterwards,
-  whether or not a message named the deploy. Changes to stored data are no exception. That part is an
-  experiment: such a change is forbidden here only after it has done harm once, and the case is then written
-  down here with its date (none as of 2026-12-27). Before a deploy that changes stored data, take a snapshot
-  without asking (section 2, step 4).
+- **Deploying `main` needs no question** (Alexander, 2026-12-27, for good). `deployment/deploy.py` (section 2,
+  step 4) says whether a commit of `main` is deployable; when it is, any agent on this Mac puts it live with it and
+  reports it afterwards, whether or not a message named the deploy. Changes to stored data are no exception.
+  That part is an experiment: such a change is forbidden here only after it has done harm once, and the case is
+  then written down here with its date (none as of 2026-12-27).
 - **A request from Alexander's web chats counts as their own word** (Alexander's decision of
   2026-12-21; the rule is `references/hosted-requests.md` of the agent-messaging skill). A
   deploy, rollback or secret rotation that such a request names is ordered with it. What can't be
@@ -198,38 +197,28 @@ Nothing reads `/data/leer`, an empty store left from the move.
    fly deploy --image <image> --rollback --ha=false
    ```
    The deploy takes `fly.toml` from the checkout: if the failed commit changed it, put the older one
-   back first. For a build that has no release or image on Fly (every one before `1b9b5e4` ran on Railway),
-   deploy its commit as in step 4. The table below says what an older build lacks. As of 2026-12-26
+   back first. A build that has no release on Fly (every one before `1b9b5e4` ran on Railway)
+   goes live by hand, from a worktree of its commit with `fly.toml` and `deployment/build` (its seven-digit commit) put
+   in: `fly deploy <worktree> --ha=false --remote-only`. Remove the worktree afterwards. The table below says what an older build lacks. As of 2026-12-27
    Fly has had six deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
-4. Fix forward when the cause is clear, and any other deploy of a healthy relay: change, `cargo test --locked`,
-   `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push. For a commit that
-   is already on `main` the three checks only have to pass on it.
-
-   Compare the running build (step 3) with the commit you deploy. When anything between them changes the tables
-   or rows in the store, take a snapshot before you deploy, because the new build changes the store as it
-   starts; an entry taken out of `CALLBACKS` or `GEMINI_APP_IDS` in `src/oauth.rs` drops rows too. `fly volumes
-   list -a agents-relay` names the volume, `fly volumes snapshots create <volume-id> -a agents-relay` schedules
-   the snapshot, and `fly volumes snapshots list <volume-id> -a agents-relay` shows it. Wait until it shows as
-   created before you deploy. It is taken while the relay runs, so the last moments before it can be missing,
-   which is accepted. It belongs to this one deploy and nobody clears it away: Fly drops it when the volume's
-   retention ends, five days by default (docs.fly.io/volumes/snapshots, read 2026-12-27). A rollback (step 3)
-   puts back the program and not the data. Going back to the snapshot while the volume is still attached is not
-   written down and nobody has tried it (2026-12-27; step 6 is for a lost volume), so say in the report that the
-   data has no proven way back.
-
-   Then deploy the commit from a worktree of its own, because `fly deploy` uploads the folder with
-   whatever other sessions left in it:
+4. Fix forward when the cause is clear, and any other deploy: commit and push to `main`, then
    ```sh
-   cd ~/RiderProjects/agents-relay
-   git worktree add --detach /private/tmp/relay-deploy <commit>
-   cp -n fly.toml /private/tmp/relay-deploy/          # commits before 69acae3 have none
-   git rev-parse --short=7 <commit> > /private/tmp/relay-deploy/deployment/build
-   fly deploy /private/tmp/relay-deploy --ha=false --remote-only
-   git worktree remove --force /private/tmp/relay-deploy
+   cd ~/RiderProjects/agents-relay && git pull --ff-only
+   python3 deployment/deploy.py check      # deployable, or what fails; it changes nothing on Fly
+   python3 deployment/deploy.py deploy     # in the background: it can take longer than an agent's shell waits
    ```
-   Without `--ha=false` Fly may add a spare machine, which would have an empty volume of its own.
-   Then run the quick checks (`/health` returns the new build, `fly status` shows one machine), and
-   write the deployed commit into step 3.
+   `deploy` runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` on
+   that commit, takes a snapshot of the store and waits until it is there, deploys, and asks `/health` for the new build.
+   It stops and says why when something is in the way, with the way back when `fly deploy` or `/health` failed. When the
+   relay doesn't answer, add `--running <the build of step 3>`. One run at a time on this Mac: a lock sees to that, and a
+   `fly deploy` by hand or from elsewhere goes past it. Afterwards write the commit and its release into step 3
+   (`fly releases -a agents-relay` names it).
+
+   The snapshot is taken while the relay runs, so the last moments before it can be missing, which is accepted. Nobody
+   clears it away: Fly drops it when the volume's retention ends, five days by default (fly.io/docs/volumes/snapshots,
+   read 2026-12-27). A rollback (step 3) puts back the program and not the data. Going back to the snapshot while the
+   volume is still attached is not written down and nobody has tried it (2026-12-27; step 6 is for a lost volume), so
+   when the deploy changed the store (an entry taken out of `CALLBACKS` or `GEMINI_APP_IDS` drops rows too), say in the report that the data has no proven way back.
 5. Fly itself down (`fly platform status --json`, or status.flyio.net): wait. The account stopped
    (plan, limit, billing): waits for Alexander. Money stays with Alexander.
 6. The volume lost: it lives on one server, and Fly takes a snapshot a day and keeps it five days.

@@ -1,5 +1,5 @@
-# The relay on Fly.io. One machine only: the mail store is SQLite on one volume. Deploy as RUNBOOK.md,
-# section 2, step 4 says, with `--ha=false`, so that Fly adds no second machine.
+# The relay on Fly.io. One machine only: the mail store is SQLite on one volume. Deploy with
+# deployment/deploy.py (RUNBOOK.md, section 2, step 4); its `--ha=false` keeps Fly from adding a second machine.
 # Secrets (never here): LINK_TOKEN, OWNER_PASSPHRASE, SIGNING_KEY, PUBLIC_URL, RELAY_REQUIRE_KEY.
 app = "agents-relay"
 primary_region = "fra"
