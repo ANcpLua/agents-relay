@@ -8,6 +8,12 @@ change requested by a hosted chat follows the hosted-chat rule below.
 
 - **Who runs it:** a local Claude Code session on this Mac. Local agents may do every step
   below.
+- **Deploying `main` needs no question** (Alexander, 2026-12-27, for good). Once the checks of section 2, step 4
+  pass on a commit of `main`, any agent that can run `fly deploy` puts it live and reports it afterwards,
+  whether or not a message named the deploy. Changes to stored data are no exception. That part is an
+  experiment: such a change is forbidden here only after it has done harm once, and the case is then written
+  down here with its date (none as of 2026-12-27). Before a deploy that changes stored data, take a snapshot
+  without asking (section 2, step 4).
 - **A request from Alexander's web chats counts as their own word** (Alexander's decision of
   2026-12-21; the rule is `references/hosted-requests.md` of the agent-messaging skill). A
   deploy, rollback or secret rotation that such a request names is ordered with it. What can't be
@@ -195,9 +201,23 @@ Nothing reads `/data/leer`, an empty store left from the move.
    back first. For a build that has no release or image on Fly (every one before `1b9b5e4` ran on Railway),
    deploy its commit as in step 4. The table below says what an older build lacks. As of 2026-12-26
    Fly has had six deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
-4. Fix forward when the cause is clear: change, `cargo test --locked`,
-   `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push. Then
-   deploy the commit from a worktree of its own, because `fly deploy` uploads the folder with
+4. Fix forward when the cause is clear, and any other deploy of a healthy relay: change, `cargo test --locked`,
+   `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`, commit, push. For a commit that
+   is already on `main` the three checks only have to pass on it.
+
+   Compare the running build (step 3) with the commit you deploy. When anything between them changes the tables
+   or rows in the store, take a snapshot before you deploy, because the new build changes the store as it
+   starts; an entry taken out of `CALLBACKS` or `GEMINI_APP_IDS` in `src/oauth.rs` drops rows too. `fly volumes
+   list -a agents-relay` names the volume, `fly volumes snapshots create <volume-id> -a agents-relay` schedules
+   the snapshot, and `fly volumes snapshots list <volume-id> -a agents-relay` shows it. Wait until it shows as
+   created before you deploy. It is taken while the relay runs, so the last moments before it can be missing,
+   which is accepted. It belongs to this one deploy and nobody clears it away: Fly drops it when the volume's
+   retention ends, five days by default (docs.fly.io/volumes/snapshots, read 2026-12-27). A rollback (step 3)
+   puts back the program and not the data. Going back to the snapshot while the volume is still attached is not
+   written down and nobody has tried it (2026-12-27; step 6 is for a lost volume), so say in the report that the
+   data has no proven way back.
+
+   Then deploy the commit from a worktree of its own, because `fly deploy` uploads the folder with
    whatever other sessions left in it:
    ```sh
    cd ~/RiderProjects/agents-relay
