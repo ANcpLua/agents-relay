@@ -187,11 +187,12 @@ fn frames_from_an_older_vitals_parse_without_the_new_fields() {
         inboxes: Vec::new(),
         blob_max: BLOB_MAX,
         retract: true,
+        checklist_changes: true,
     })
     .unwrap();
     assert_eq!(
         roster,
-        json!({"type": "hosted_roster", "inboxes": [], "blob_max": 262_144, "retract": true})
+        json!({"type": "hosted_roster", "inboxes": [], "blob_max": 262_144, "retract": true, "checklist_changes": true})
     );
 }
 

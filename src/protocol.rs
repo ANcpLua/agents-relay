@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -748,6 +750,12 @@ pub struct Checklist {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct TaggedChecklist {
+    pub tag: String,
+    pub checklist: Checklist,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ChecklistItem {
     pub done: bool,
     #[serde(flatten)]
@@ -801,13 +809,26 @@ pub enum FromMac {
         /// 2026-12-26; the relay then refuses the tool itself.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mail_queue: bool,
+        /// Every checklist of the Mac by ID, with a tag that names its content (since 2026-12-27).
+        /// `checklists` is then empty: the relay keeps the lists whose tag it has already and asks for
+        /// the others with `checklists_wanted`. The tag is Vitals' own and only compared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checklist_tags: Option<HashMap<Uuid, String>>,
     },
     /// The Mac's rules again, after one of the two files changed on disk.
     Rules {
         rules: Vec<RulesFile>,
     },
+    /// All checklists. They replace the mirror.
     Checklists {
         checklists: Vec<Checklist>,
+    },
+    /// Only the checklists that are new or changed, and the IDs of those that are gone (since
+    /// 2026-12-27). Vitals sends it once a `hosted_roster` said `checklist_changes`.
+    ChecklistChanges {
+        set: Vec<TaggedChecklist>,
+        #[serde(default)]
+        removed: Vec<Uuid>,
     },
     Roster {
         roster: Vec<Value>,
@@ -881,6 +902,13 @@ pub enum ToMac {
         blob_max: usize,
         /// Whether this relay takes `retract`: an older one drops the link on a frame it doesn't know.
         retract: bool,
+        /// Whether this relay takes `checklist_changes` and answers `snapshot.checklist_tags`. To an
+        /// older one Vitals sends all checklists.
+        checklist_changes: bool,
+    },
+    /// The checklists of `snapshot.checklist_tags` that this relay does not have as they are now.
+    ChecklistsWanted {
+        ids: Vec<Uuid>,
     },
     RetractAck {
         key: Uuid,

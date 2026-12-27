@@ -3210,3 +3210,168 @@ async fn replaces_survives_preflight_failure_and_broadcast_trims_target() {
     let (res_bcast, ()) = tokio::join!(send_bcast, mac_bcast);
     assert_ne!(res_bcast["isError"], true);
 }
+
+const SECOND: &str = "1d0a2e9c-5f0b-4d53-9a35-8a1c1b0a7e22";
+const THIRD: &str = "2d0a2e9c-5f0b-4d53-9a35-8a1c1b0a7e33";
+
+fn list_called(id: &str, revision: u64) -> Value {
+    let mut list = list_after(revision, json!([]));
+    list["id"] = json!(id);
+    list["finishedAt"] = json!("2026-12-21T22:00:00Z");
+    list["audit"] = json!([{"revision": 1, "date": "2026-12-21T21:00:00Z", "actor": {"name": "You", "human": true}, "action": "created"}]);
+    list
+}
+
+fn tagged(id: &str, revision: u64, tag: &str) -> Value {
+    json!({"tag": tag, "checklist": list_called(id, revision)})
+}
+
+/// The lists the relay asks for, sorted.
+async fn wanted(ws: &mut Link) -> Vec<String> {
+    let frame = next_of_type(ws, "checklists_wanted").await;
+    let mut ids: Vec<String> = serde_json::from_value(frame["ids"].clone()).unwrap();
+    ids.sort();
+    ids
+}
+
+/// ID and revision of every list a web chat sees, once the relay serves them.
+async fn served(relay: &Relay, token: &str, revisions: &[(&str, u64)]) {
+    let expected: Vec<_> = revisions
+        .iter()
+        .map(|(id, revision)| (id.to_string(), *revision))
+        .collect();
+    let mut last = Vec::new();
+    for _ in 0..200 {
+        let answer = relay
+            .tool(token, "checklist_show", json!({"include_finished": true}))
+            .await;
+        if answer["isError"] != true {
+            last = payload(&answer)["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|list| {
+                    (
+                        list["id"].as_str().unwrap().to_owned(),
+                        list["revision"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            last.sort();
+            if last == expected {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the relay serves {last:?}, not {expected:?}");
+}
+
+#[tokio::test]
+async fn only_changed_checklists_travel_and_the_mirror_is_whole_after_each_break() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+
+    // A relay without any list asks for all of them and serves none until the last one is here.
+    let tags = json!({"checklist_tags": {LIST: "a1", SECOND: "b1"}});
+    let mut ws = relay.connect_v2_naming(tags).await;
+    assert_eq!(wanted(&mut ws).await, [LIST, SECOND]);
+    let roster = next_of_type(&mut ws, "hosted_roster").await;
+    assert_eq!(roster["checklist_changes"], true);
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(LIST, 4, "a1")]}),
+    )
+    .await;
+    let early = relay.tool(&claude, "checklist_show", json!({})).await;
+    assert_eq!(early["isError"], true);
+    assert!(
+        early["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("still sending its checklists")
+    );
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(SECOND, 7, "b1")]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 4), (SECOND, 7)]).await;
+
+    // One change is one list. The same frame twice and an older revision change nothing.
+    let change = json!({"type": "checklist_changes", "set": [tagged(LIST, 5, "a2")]});
+    write_frame(&mut ws, change.clone()).await;
+    write_frame(&mut ws, change).await;
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(LIST, 3, "a0"), tagged(THIRD, 1, "c1")]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 5), (SECOND, 7), (THIRD, 1)]).await;
+    let shown = payload(
+        &relay
+            .tool(
+                &claude,
+                "checklist_show",
+                json!({"list": SECOND, "include_audit": true}),
+            )
+            .await,
+    );
+    assert_eq!(shown["data"]["audit"][0]["action"], "created");
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [], "removed": [THIRD]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 5), (SECOND, 7)]).await;
+
+    // While the link was down one list changed, one was deleted and one is new.
+    ws.close(None).await.unwrap();
+    let tags = json!({"checklist_tags": {LIST: "a3", THIRD: "c2"}});
+    let mut ws = relay.connect_v2_naming(tags).await;
+    assert_eq!(wanted(&mut ws).await, [LIST, THIRD]);
+    // The link breaks again halfway: what came stays, the rest is asked for once more.
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(THIRD, 2, "c2")]}),
+    )
+    .await;
+    ws.close(None).await.unwrap();
+    while ws.next().await.is_some_and(|frame| frame.is_ok()) {}
+    let tags = json!({"checklist_tags": {LIST: "a3", THIRD: "c2"}});
+    let mut ws = relay.connect_v2_naming(tags).await;
+    assert_eq!(wanted(&mut ws).await, [LIST]);
+    // A list that was put back to an older revision is taken as it is now.
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(LIST, 2, "a3")]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 2), (THIRD, 2)]).await;
+
+    // Nothing changed: nothing is asked for, and the lists are served at once.
+    ws.close(None).await.unwrap();
+    let tags = json!({"checklist_tags": {LIST: "a3", THIRD: "c2"}});
+    let mut ws = relay.connect_v2_naming(tags).await;
+    assert_eq!(wanted(&mut ws).await, Vec::<String>::new());
+    served(&relay, &claude, &[(LIST, 2), (THIRD, 2)]).await;
+
+    // An older Vitals sends all its lists and no tags. They replace everything.
+    let mut old = relay
+        .connect_v2_naming(json!({"checklists": [list_called(SECOND, 9)]}))
+        .await;
+    let _ = next_of_type(&mut old, "hosted_roster").await;
+    served(&relay, &claude, &[(SECOND, 9)]).await;
+    write_frame(
+        &mut old,
+        json!({"type": "checklists", "checklists": [list_called(LIST, 6)]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 6)]).await;
+    old.close(None).await.unwrap();
+    // What came without a tag is not trusted on the next link.
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklist_tags": {LIST: "a6"}}))
+        .await;
+    assert_eq!(wanted(&mut ws).await, [LIST]);
+}

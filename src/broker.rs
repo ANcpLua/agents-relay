@@ -19,7 +19,7 @@ use crate::{
         HOSTED_ACTIVE_WINDOW_SECS, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
         LIVENESS_TICK_SECS, MAX_TEXT, Operation, Outcome, RECIPIENT_GONE_GRACE_SECS,
         RECONNECT_LIVENESS_SETTLE_SECS, RETRY_INTERVAL_SECS, Read, RulesFile, Spilled,
-        StoppedAction, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2,
+        StoppedAction, TaggedChecklist, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2,
         hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256, normalize_target,
         preview_line, spill, thousands,
     },
@@ -30,6 +30,8 @@ use crate::{
 };
 
 const OFFLINE: &str = "the Mac is offline";
+/// A part of the lists would look like all of them.
+const LOADING: &str = "the Mac is still sending its checklists; try again in a few seconds";
 pub const RULES_UNKNOWN_PLATFORM: &str = "This sign-in names no platform the relay knows (claude.ai or \
     gemini-web), so the relay has no rules file for it. Go on with the rules in this connector's \
     instructions and say that you could not read the Mac's rules.";
@@ -106,7 +108,7 @@ enum WaitCheck {
 enum Event {
     Connect {
         link: Connection,
-        checklists: Vec<Checklist>,
+        lists: Lists,
         roster: Vec<Value>,
     },
     Disconnect(Uuid),
@@ -206,7 +208,7 @@ impl Broker {
         id: Uuid,
         vitals: VitalsBuild,
         output: mpsc::Sender<ToMac>,
-        checklists: Vec<Checklist>,
+        lists: Lists,
         roster: Vec<Value>,
     ) -> Option<oneshot::Receiver<()>> {
         let (replaced, cancel) = oneshot::channel();
@@ -225,7 +227,7 @@ impl Broker {
         self.0
             .send(Event::Connect {
                 link,
-                checklists,
+                lists,
                 roster,
             })
             .await
@@ -433,6 +435,12 @@ struct State {
     hosted_roster_pushed: bool,
     last_hosted_roster_sig: Vec<HostedRosterSig>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
+    /// The mirror of the last link. Nobody reads it; the next link says which of it still holds.
+    kept: Vec<Mirror<Checklist>>,
+    /// The tag Vitals gave the content of a mirrored list.
+    tags: HashMap<Uuid, String>,
+    /// Lists this link has and the mirror lacks. Until they are here, no list is served.
+    wanted: HashSet<Uuid>,
     calls: HashMap<Uuid, InFlight>,
     /// Ok answers of calls that ended at or after their deadline, kept for the caller's Cancel.
     settled: HashMap<Uuid, (Instant, Value)>,
@@ -452,6 +460,13 @@ struct Connection {
     mail_queue: bool,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
+}
+
+/// The checklists of a snapshot: all of them, or since 2026-12-27 a tag for each.
+#[derive(Default)]
+pub struct Lists {
+    pub checklists: Vec<Checklist>,
+    pub tags: Option<HashMap<Uuid, String>>,
 }
 
 struct Mirror<T> {
@@ -485,6 +500,9 @@ impl State {
             hosted_roster_pushed: false,
             last_hosted_roster_sig: Vec::new(),
             checklists: None,
+            kept: Vec::new(),
+            tags: HashMap::new(),
+            wanted: HashSet::new(),
             calls: HashMap::new(),
             settled: HashMap::new(),
             in_flight_pending: HashSet::new(),
@@ -504,16 +522,20 @@ impl State {
         match event {
             Event::Connect {
                 link,
-                checklists,
+                lists,
                 roster,
             } => {
                 self.drop_connection(now_ts);
                 let mirrored_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
                 self.store.save_mac_roster(&roster, &mirrored_at);
-                self.replace_checklists(checklists);
+                let asks = link.version == VERSION_V2;
                 self.connection = Some(link);
                 self.connected_at = Some(now_ts);
                 self.last_liveness_ts = Some(now_ts);
+                match lists.tags {
+                    Some(tags) if asks => self.adopt_checklists(tags),
+                    _ => self.replace_checklists(lists.checklists),
+                }
                 self.on_link_ready(now_ts);
             }
             Event::Disconnect(id) if self.is_current(id) => self.drop_connection(now_ts),
@@ -787,6 +809,7 @@ impl State {
             inboxes,
             blob_max: BLOB_MAX,
             retract: true,
+            checklist_changes: true,
         }) {
             self.hosted_roster_pushed = true;
             self.last_hosted_roster_sig = sig;
@@ -807,6 +830,7 @@ impl State {
             inboxes,
             blob_max: BLOB_MAX,
             retract: true,
+            checklist_changes: true,
         }) {
             self.last_hosted_roster_sig = sig;
         }
@@ -1025,7 +1049,10 @@ impl State {
         self.last_liveness_ts = None;
         self.hosted_roster_pushed = false;
         self.last_hosted_roster_sig.clear();
-        self.checklists = None;
+        if let Some(section) = self.checklists.take() {
+            self.kept = section.data;
+        }
+        self.wanted.clear();
         self.in_flight_pending.clear();
         let calls: Vec<_> = self.calls.drain().collect();
         for (id, entry) in calls {
@@ -2258,6 +2285,7 @@ impl State {
     fn receive(&mut self, message: FromMac, now_ts: i64) {
         match message {
             FromMac::Checklists { checklists } => self.replace_checklists(checklists),
+            FromMac::ChecklistChanges { set, removed } => self.change_checklists(set, &removed),
             FromMac::Roster { roster } => {
                 let mirrored_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
                 self.store.save_mac_roster(&roster, &mirrored_at);
@@ -2715,11 +2743,54 @@ impl State {
             .map(|data| Mirror { pushed_at, data })
             .collect();
         self.checklists = Some(Mirror { pushed_at, data });
+        self.kept.clear();
+        self.tags.clear();
+        self.wanted.clear();
     }
 
-    fn merge_checklist(&mut self, checklist: Checklist) {
+    /// Go on with the lists of the last link that are still the same, and ask for the others.
+    fn adopt_checklists(&mut self, now: HashMap<Uuid, String>) {
+        let pushed_at = Utc::now();
+        let mut data = std::mem::take(&mut self.kept);
+        data.retain_mut(|list| {
+            list.pushed_at = pushed_at;
+            let tag = self.tags.get(&list.data.id);
+            tag.is_some() && tag == now.get(&list.data.id)
+        });
+        let here: HashSet<Uuid> = data.iter().map(|list| list.data.id).collect();
+        self.tags.retain(|id, _| here.contains(id));
+        self.wanted = now.into_keys().filter(|id| !here.contains(id)).collect();
+        self.checklists = Some(Mirror { pushed_at, data });
+        let ids = self.wanted.iter().copied().collect();
+        self.send_v2_frame(ToMac::ChecklistsWanted { ids });
+    }
+
+    fn change_checklists(&mut self, set: Vec<TaggedChecklist>, removed: &[Uuid]) {
+        for TaggedChecklist { tag, checklist } in set {
+            let id = checklist.id;
+            self.wanted.remove(&id);
+            if self.merge_checklist(checklist) {
+                self.tags.insert(id, tag);
+            }
+        }
+        if let Some(section) = &mut self.checklists
+            && !removed.is_empty()
+        {
+            section.pushed_at = Utc::now();
+            section.data.retain(|list| !removed.contains(&list.data.id));
+        }
+        for id in removed {
+            self.tags.remove(id);
+            self.wanted.remove(id);
+        }
+    }
+
+    /// Whether the mirror took the list. It keeps a newer one.
+    fn merge_checklist(&mut self, checklist: Checklist) -> bool {
+        // What came without a tag is asked for again by the next link.
+        let id = checklist.id;
         let Some(section) = &mut self.checklists else {
-            return;
+            return false;
         };
         let mirrored = Mirror::new(checklist);
         if let Some(previous) = section
@@ -2728,7 +2799,7 @@ impl State {
             .find(|list| list.data.id == mirrored.data.id)
         {
             if previous.data.revision > mirrored.data.revision {
-                return;
+                return false;
             }
             section.pushed_at = mirrored.pushed_at;
             *previous = mirrored;
@@ -2736,6 +2807,8 @@ impl State {
             section.pushed_at = mirrored.pushed_at;
             section.data.push(mirrored);
         }
+        self.tags.remove(&id);
+        true
     }
 
     /// Keep each rules file that names a known platform and fits a mail body. Anything else,
@@ -2876,6 +2949,9 @@ impl State {
             }));
         }
         let mirror = self.checklists.as_ref().ok_or_else(|| OFFLINE.to_owned())?;
+        if !self.wanted.is_empty() {
+            return Err(LOADING.into());
+        }
         match read {
             Read::Summaries { include_finished } => {
                 let mut lists: Vec<_> = mirror
@@ -3208,7 +3284,7 @@ mod tests {
         let broker = Broker::start();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(Uuid::new_v4(), build, output, vec![], vec![])
+            .connect(Uuid::new_v4(), build, output, Lists::default(), vec![])
             .await
             .unwrap();
         let operation = Operation::ChecklistUpdate {
@@ -3588,7 +3664,7 @@ mod tests {
         let old = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let replaced = broker
-            .connect(old, vitals(VERSION_V1), output, vec![], vec![])
+            .connect(old, vitals(VERSION_V1), output, Lists::default(), vec![])
             .await
             .unwrap();
         let request = tokio::spawn({
@@ -3609,7 +3685,13 @@ mod tests {
         let replacement = Uuid::new_v4();
         let (output, mut new_mailbox) = mpsc::channel(16);
         let _replacement = broker
-            .connect(replacement, vitals(VERSION_V1), output, vec![], vec![])
+            .connect(
+                replacement,
+                vitals(VERSION_V1),
+                output,
+                Lists::default(),
+                vec![],
+            )
             .await
             .unwrap();
         assert!(replaced.await.is_err());
@@ -3634,7 +3716,13 @@ mod tests {
         let conn_id = Uuid::new_v4();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(conn_id, vitals(VERSION_V2), output, vec![], vec![])
+            .connect(
+                conn_id,
+                vitals(VERSION_V2),
+                output,
+                Lists::default(),
+                vec![],
+            )
             .await
             .unwrap();
         // Drain initial hosted_roster frame.
@@ -3729,7 +3817,13 @@ mod tests {
         let broker = Broker::start();
         let (output, mut mailbox) = mpsc::channel(16);
         let _replaced = broker
-            .connect(Uuid::new_v4(), vitals(VERSION_V2), output, vec![], vec![])
+            .connect(
+                Uuid::new_v4(),
+                vitals(VERSION_V2),
+                output,
+                Lists::default(),
+                vec![],
+            )
             .await
             .unwrap();
         let req = tokio::spawn({
@@ -3847,7 +3941,13 @@ mod tests {
         // Capacity 1 so we can deterministically fill the outgoing link buffer.
         let (output, mut mailbox) = mpsc::channel(1);
         let _replaced = broker
-            .connect(conn_id, vitals(VERSION_V2), output.clone(), vec![], vec![])
+            .connect(
+                conn_id,
+                vitals(VERSION_V2),
+                output.clone(),
+                Lists::default(),
+                vec![],
+            )
             .await
             .unwrap();
         // Drain initial hosted_roster.

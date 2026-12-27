@@ -30,8 +30,12 @@ Alexander, and what waits for them.
   relay closes the Mac link with code 1001 and refuses new links, so Vitals reconnects to the
   new process within seconds instead of staying on the old one until it is killed.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
-  The Mac opens the connection and provides a full snapshot before the relay handles
-  tools. The frame contract is [schema/link-v2.json](schema/link-v2.json), which the relay
+  The Mac opens the connection and sends a snapshot, whole within five seconds, before the
+  relay handles tools. Since 2026-12-27 the snapshot names each checklist by ID and tag and
+  holds none: the relay keeps those it still has under that tag from the link before and asks
+  for the others (`checklists_wanted`). From then on only a changed list travels
+  (`checklist_changes`). Until all are here, reading checklists says that the Mac is still
+  sending them, so a part is never taken for the whole. The frame contract is [schema/link-v2.json](schema/link-v2.json), which the relay
   speaks since agent mail v2 (`VERSION_V2` in `src/protocol.rs`); it coexists with
   [schema/link-v1.json](schema/link-v1.json) through the snapshot's `version` (1 or 2).
 - Checklist updates and mailbox operations run on the Mac. Without a link these

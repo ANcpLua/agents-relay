@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agents.otel.cc/schema/link-v2.json",
   "title": "agents-relay /link protocol v2",
-  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit. Since 2026-12-21 a checklist_update call carries via and, to a Vitals that says snapshot.checklist_edit, the actions edit and remove. Since 2026-12-24 a hosted_roster with retract true says that the relay takes the frame retract. Since 2026-12-26 a Vitals that says snapshot.mail_queue gets the call mail_queue.",
+  "description": "One JSON object per WebSocket text frame on /link (max 33554432 bytes / 32 MiB). Coexists with schema/link-v1.json via snapshot.version (1 or 2). Since 2026-12-11 a mail text may hold up to 262144 UTF-8 bytes (BLOB_MAX): a mail body stays within 16000, and a longer text travels as a blob keyed by its SHA-256. Its fields are optional (snapshot.blob_max, hosted_roster.blob_max, outbound_deliver.blob); a peer from before leaves them out and keeps the 16000-byte limit. Since 2026-12-21 a checklist_update call carries via and, to a Vitals that says snapshot.checklist_edit, the actions edit and remove. Since 2026-12-24 a hosted_roster with retract true says that the relay takes the frame retract. Since 2026-12-26 a Vitals that says snapshot.mail_queue gets the call mail_queue. Since 2026-12-27 a snapshot may carry checklist_tags in place of the checklists: the relay keeps the lists it still has under the same tag from the link before, asks for the others with checklists_wanted, and takes checklist_changes; a hosted_roster with checklist_changes true says so, and to a relay without it Vitals sends the frame checklists with all of them.",
   "x-max-frame-bytes": 33554432,
   "$defs": {
     "uuid": {
@@ -173,7 +173,20 @@
             "retract": {
               "type": "boolean",
               "description": "Since 2026-12-24: true when this relay takes the frame retract. An older relay drops the link on it."
+            },
+            "checklist_changes": {
+              "type": "boolean",
+              "description": "Since 2026-12-27: true when this relay takes the frame checklist_changes and answers snapshot.checklist_tags. To an older relay Vitals sends all checklists."
             }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "ids"],
+          "description": "Since 2026-12-27: the answer to snapshot.checklist_tags, sent before the first hosted_roster: the lists this relay does not have under that tag. Empty when it has them all.",
+          "properties": {
+            "type": { "const": "checklists_wanted" },
+            "ids": { "type": "array", "items": { "$ref": "#/$defs/uuid" } }
           }
         },
         {
@@ -245,7 +258,30 @@
             "mail_queue": {
               "type": "boolean",
               "description": "Since 2026-12-26: true when this Vitals takes the call mail_queue. Absent or false: the relay refuses the tool itself."
+            },
+            "checklist_tags": {
+              "type": "object",
+              "description": "Since 2026-12-27: every checklist of the Mac by ID, with a tag that names its content. checklists is then empty. The tag is Vitals' own; the relay only compares it. Until every list it asks for has come, the relay answers a read of checklists with an error and never with a part of them.",
+              "propertyNames": { "$ref": "#/$defs/uuid" },
+              "additionalProperties": { "type": "string" }
             }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "set"],
+          "description": "Since 2026-12-27: the checklists that are new or changed, in one frame or several, and the IDs of those that are gone. The relay keeps a list whose revision is higher than the one that comes. A build before that day closes the link on this frame.",
+          "properties": {
+            "type": { "const": "checklist_changes" },
+            "set": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["tag", "checklist"],
+                "properties": { "tag": { "type": "string" }, "checklist": { "type": "object" } }
+              }
+            },
+            "removed": { "type": "array", "items": { "$ref": "#/$defs/uuid" } }
           }
         },
         {
