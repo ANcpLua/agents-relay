@@ -9,7 +9,7 @@ from pathlib import Path
 
 SCRIPT = Path(os.environ.get("DEPLOY_PY", Path(__file__).resolve().parent.parent / "deployment/deploy.py"))
 FAKE = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 box = Path(os.environ["BOX"]); a = sys.argv[1:]; name = Path(sys.argv[0]).name
 def said(k): return (box / k).read_text() if (box / k).exists() else ""
@@ -34,10 +34,11 @@ elif a[0] == "releases":
     print(json.dumps([{"Status": "failed", "ImageRef": "registry/broken"}, {"Status": "complete", "ImageRef": "registry/good"}, {"Status": "complete", "ImageRef": "registry/older"}]))
 elif a[0] == "deploy":
     note(f"fly gets a tree with {(Path(a[1]) / 'file').read_text()}, after {said('ordered')} looks at the snapshot")
+    if said("agent"): subprocess.Popen(["sleep", "8"], close_fds=False, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if said("slow"): (box / "deploying").write_text("1"); time.sleep(4)
     if said("refused"): sys.exit(1)
     (box / "deployed").write_text("1")
-    if said("offline"): (box / "health").unlink()
+    if said("offline"): (box / "health").unlink(missing_ok=True)
     elif not said("deaf"): (box / "health").write_text((Path(a[1]) / "deployment/build").read_text())
 '''
 # The three settings and the origin are set from outside, so that the program itself has no switch that could stay on.
@@ -146,6 +147,11 @@ class Deploy(unittest.TestCase):
         second = subprocess.run(**self.command("deploy"), capture_output=True, timeout=50)
         while not (self.box / "deployed").exists(): time.sleep(0.05)      # the first fly ends before its box goes
         self.assertEqual((second.returncode, "locked by deploy" in second.stdout), (1, True), second.stdout)
+
+    def test_what_fly_leaves_running_does_not_keep_the_lock(self):
+        self.put("agent")
+        self.assertEqual(self.run_it("deploy")[0], 0)
+        self.assertNotIn("locked", self.run_it("check")[1])
 
     def test_a_deploy_from_elsewhere_meanwhile_stops_this_one(self):
         self.put("meanwhile", "fffffff"); self.stops(f"said {self.running} at the start and says fffffff now", before=("fly deploy",))

@@ -12,7 +12,8 @@ The order is the point: a red check leaves no snapshot behind, and the deploy st
 as created, because the new build changes the store as it starts. The snapshot is taken every time, so that nobody
 has to judge whether a commit touches the store.
 
-One run at a time on this Mac: `fly deploy` holds the lock too, so it stays shut when this program is stopped halfway.
+One run at a time on this Mac: a holder around `fly deploy` has the lock too, so it stays shut when this program is stopped
+halfway. fly itself doesn't get it, because the WireGuard agent that fly can leave running would keep it shut.
 A deploy from elsewhere doesn't know the lock; /health is therefore asked again just before the deploy. The checks build
 in a folder of their own, because cargo takes what another session built from other files for its own.
 """
@@ -28,6 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 CHECKS = [["cargo", "fmt", "--check"],
           ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
           ["cargo", "test", "--locked"]]
+HOLD = [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"]
 
 
 class Stop(Exception):
@@ -119,7 +121,7 @@ def put_live(tree, commit, answer, vol, lock):
     back = f"The way back: fly deploy --image {good[0] if good else '<image>'} --rollback --ha=false"
     if health() != answer:
         raise Stop(f"the relay said {answer or 'nothing'} at the start and says {health() or 'nothing'} now: somebody else is at it")
-    if subprocess.run(["fly", "deploy", str(tree), "--ha=false", "--remote-only"], pass_fds=[lock.fileno()]).returncode:
+    if subprocess.run([*HOLD, "fly", "deploy", str(tree), "--ha=false", "--remote-only"], pass_fds=[lock.fileno()]).returncode:
         raise Stop(f"fly deploy failed; look at `fly status -a {APP}`. {back}")
     for _ in range(36):
         said = health()
