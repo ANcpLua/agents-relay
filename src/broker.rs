@@ -46,6 +46,8 @@ const LINK_LOST_DURING_WRITE: &str = "the link to the Mac ended before it answer
 /// The answer to `edit` and `remove` while the connected Vitals doesn't know them.
 pub const VITALS_WITHOUT_EDIT: &str = "the Mac's Vitals is too old to edit or remove a checklist \
     item, so nothing was changed; add, check, uncheck and assign work";
+pub const VITALS_WITHOUT_ASK: &str = "the Mac's Vitals is too old for ask, so nothing was changed; \
+    put the question into the item's text with edit";
 /// Why a long message queued for the Mac went back to its sender: the Vitals that connected takes
 /// at most `max` bytes in a call, as its snapshot said (`MAX_TEXT` when it said nothing).
 fn too_long_for_vitals(max: usize) -> String {
@@ -157,6 +159,7 @@ pub struct VitalsBuild {
     pub blob_max: Option<usize>,
     /// It takes the checklist actions `edit` and `remove` (since 2026-12-21).
     pub checklist_edit: bool,
+    pub checklist_ask: bool,
     /// It takes the call `mail_queue` (since 2026-12-26).
     pub mail_queue: bool,
 }
@@ -220,6 +223,7 @@ impl Broker {
                 .unwrap_or(MAX_TEXT)
                 .clamp(MAX_TEXT, BLOB_MAX),
             checklist_edit: vitals.checklist_edit,
+            checklist_ask: vitals.checklist_ask,
             mail_queue: vitals.mail_queue,
             output,
             _replaced: replaced,
@@ -457,6 +461,8 @@ struct Connection {
     text_max: usize,
     /// It knows `edit` and `remove`; the relay sends them to no other.
     checklist_edit: bool,
+    /// It knows `ask`.
+    checklist_ask: bool,
     mail_queue: bool,
     output: mpsc::Sender<ToMac>,
     _replaced: oneshot::Sender<()>,
@@ -1173,6 +1179,7 @@ impl State {
                 action,
                 item,
                 text,
+                ask,
                 full,
                 ..
             } => {
@@ -1194,6 +1201,7 @@ impl State {
                     action,
                     item,
                     text,
+                    ask,
                     via: Some(via.as_str().into()),
                     full: false,
                 };
@@ -1325,6 +1333,9 @@ impl State {
         let link = self.connection.as_ref().ok_or(OFFLINE)?;
         if action.needs_checklist_edit() && !link.checklist_edit {
             return Err(VITALS_WITHOUT_EDIT.into());
+        }
+        if action.needs_checklist_ask() && !link.checklist_ask {
+            return Err(VITALS_WITHOUT_ASK.into());
         }
         Ok(())
     }
@@ -2970,12 +2981,16 @@ impl State {
                 let summaries: Vec<_> = lists
                     .into_iter()
                     .map(|list| {
-                        json!({
+                        let mut summary = json!({
                             "id": list.id, "title": list.title, "workspace": list.workspace,
                             "revision": list.revision, "updatedAt": list.updated_at,
                             "finishedAt": list.finished_at, "itemCount": list.items.len(),
                             "completedCount": list.items.iter().filter(|item| item.done).count(),
-                        })
+                        });
+                        if let Some(short) = list.other.get("short") {
+                            summary["short"] = short.clone();
+                        }
+                        summary
                     })
                     .collect();
                 Ok(mirror.answer(summaries))
@@ -3067,7 +3082,8 @@ fn compact_checklist_receipt(data: &Value, action: &ChecklistAction, item_arg: &
         | ChecklistAction::AssignHuman
         | ChecklistAction::AssignAgents
         | ChecklistAction::Edit
-        | ChecklistAction::Remove => items.and_then(|arr| {
+        | ChecklistAction::Remove
+        | ChecklistAction::Ask => items.and_then(|arr| {
             arr.iter().find(|it| {
                 it.get("id")
                     .and_then(Value::as_str)
@@ -3269,7 +3285,7 @@ fn changes(list: &Checklist, cursor: u64) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::HOP_LIMIT;
+    use crate::protocol::{HOP_LIMIT, ItemAsk};
 
     /// A Vitals whose snapshot names its version and nothing else.
     fn vitals(version: u8) -> VitalsBuild {
@@ -3293,6 +3309,7 @@ mod tests {
             action: ChecklistAction::Remove,
             item: Uuid::new_v4().to_string(),
             text: None,
+            ask: ItemAsk::default(),
             via: None,
             full: false,
         };
@@ -3308,6 +3325,7 @@ mod tests {
     async fn a_checklist_write_from_an_unknown_platform_says_so_and_a_v1_link_gets_no_platform() {
         let build = |version| VitalsBuild {
             checklist_edit: true,
+            checklist_ask: true,
             mail_queue: true,
             ..vitals(version)
         };
@@ -4036,6 +4054,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            checklist_ask: true,
             mail_queue: true,
             output: tx,
             _replaced: replaced,
@@ -4145,6 +4164,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            checklist_ask: true,
             mail_queue: true,
             output: tx2,
             _replaced: replaced2,
@@ -4212,6 +4232,7 @@ mod tests {
             version: VERSION_V2,
             text_max: BLOB_MAX,
             checklist_edit: true,
+            checklist_ask: true,
             mail_queue: true,
             output: tx,
             _replaced: replaced,

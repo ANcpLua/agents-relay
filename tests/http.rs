@@ -750,7 +750,8 @@ async fn streamable_http_handshake_all_tools_and_offline_behavior() {
                     "assign_human",
                     "assign_agents",
                     "edit",
-                    "remove"
+                    "remove",
+                    "ask"
                 ])
             );
         }

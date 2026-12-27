@@ -31,7 +31,7 @@ parts of a relay-kernel draft he had pasted into that chat:
 - a required idempotency key,
 - an origin the relay stamps from the token,
 - a hop limit of about six,
-- dead letters under "Waiting for you".
+- dead letters under "I have time".
 
 The same day he allowed messages to be stored on Railway. He first allowed a strict boundary because
 control from the phone is not a requirement. Then he learned that a strict boundary also holds back
@@ -62,7 +62,7 @@ agent may be woken when he says so explicitly or when another agent asks for it.
   `local-agents` is local.
 - **Key:** a UUID that the sender picks for one message and repeats unchanged on a retry. agent-mail
   calls it `--delivery-key`.
-- **Waiting for you:** the section of the Vitals menu that collects every checklist line starting
+- **I have time** ("Waiting for you" until 2026-12-27): the section of the Vitals menu that collects every checklist line starting
   with `Human:`. Vitals shows a banner and plays a sound for each new line (vitals-checklist skill).
 - **Receipt:** what a send returns: the message `id`, its `state`, the recipient as addressed, and
   `requestID` for a request. The state names what happened to the message:
@@ -81,7 +81,7 @@ agent may be woken when he says so explicitly or when another agent asks for it.
   sends Vitals at each connect and on each change. Vitals registers them in `mail.sqlite`, so local
   agents can address them.
 - **Lines for Alexander:** every line this spec adds to a Vitals list starts with `Human:`, so it
-  appears under "Waiting for you".
+  appears under "I have time".
 
 ## Out of scope
 

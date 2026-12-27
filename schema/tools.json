@@ -31,7 +31,7 @@
   },
   {
     "name": "checklist_update",
-    "description": "Add an item to a checklist, or check, uncheck, edit, remove or assign one, under your chat name. Your writes count on the Mac as Alexander's own, and the checklist's history names your chat and its platform: write what Alexander asked for, and tick, edit, remove or hand back (assign_agents) a \"Human:\" line only when Alexander said so in this chat. edit replaces the item's wording with text; remove takes the item off the list, and only the history keeps its wording. Returns a compact receipt ({ id, revision, itemID, done, forHuman }, after remove { id, revision, itemID, removed }) by default; pass full: true for the full checklist. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
+    "description": "Add an item to a checklist, or check, uncheck, edit, remove or assign one, under your chat name. Your writes count on the Mac as Alexander's own, and the checklist's history names your chat and its platform: write what Alexander asked for, and tick, edit, remove or hand back (assign_agents) a \"Human:\" line only when Alexander said so in this chat. edit replaces the item's wording with text; remove takes the item off the list, and only the history keeps its wording. ask sets what the item wants of Alexander (short, why, minutes, colour, blocks) and leaves its wording. Returns a compact receipt ({ id, revision, itemID, done, forHuman }, after remove { id, revision, itemID, removed }) by default; pass full: true for the full checklist. An added item that starts with \"Human:\" waits for Alexander; assign_human does the same for an existing item, and assign_agents hands it back. Vitals shows Alexander these items in one place.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -53,7 +53,8 @@
             "assign_human",
             "assign_agents",
             "edit",
-            "remove"
+            "remove",
+            "ask"
           ]
         },
         "item": {
@@ -65,6 +66,36 @@
           "type": "string",
           "minLength": 1,
           "description": "Only for edit, and required there: the item's whole new wording, up to 16,000 UTF-8 bytes. An edit that adds or drops the \"Human:\" at the start also moves the item to Alexander or back to the agents."
+        },
+        "short": {
+          "type": "string",
+          "description": "For ask: the one sentence Alexander reads. A field you leave out stays as it is; an empty text or list takes it off the item."
+        },
+        "why": {
+          "type": "string",
+          "description": "For ask: why it matters to Alexander."
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "For ask: how long it takes Alexander."
+        },
+        "colour": {
+          "type": "string",
+          "enum": [
+            "red",
+            "yellow",
+            "green"
+          ],
+          "description": "For ask: red when open items in blocks wait for this one; without such an item red is refused, so take yellow."
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "description": "For ask: IDs of the items that wait for this one, on any list."
         },
         "full": {
           "type": "boolean",

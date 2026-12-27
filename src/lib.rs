@@ -360,6 +360,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         blob_max,
         checklist_edit,
         mail_queue,
+        checklist_ask,
         checklist_tags,
     }) = serde_json::from_str(&text)
     else {
@@ -374,6 +375,7 @@ async fn serve_link(mut socket: WebSocket, broker: Broker, mut stopping: watch::
         version,
         blob_max,
         checklist_edit,
+        checklist_ask,
         mail_queue,
     };
     let lists = Lists {

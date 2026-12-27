@@ -735,7 +735,7 @@ vitals agy-is-neon <conversation-uuid>
 
 ### 4.4 Special checklists, exact line formats and correlation
 
-Both lists are normal Vitals checklists whose items start with `Human:` (so they appear under **Waiting for you** with banner and sound). Only `actor.human == true` UI actions trigger Release / Drop / Continue / Dismiss (a CLI `check` sets `human: false` and is ignored by the action observer).
+Both lists are normal Vitals checklists whose items start with `Human:` (so they appear under **I have time** with banner and sound). Only `actor.human == true` UI actions trigger Release / Drop / Continue / Dismiss (a CLI `check` sets `human: false` and is ignored by the action observer).
 
 Since 2026-12-21 a web chat's write is `human: true` as well, so on these two lists the kind of the item (the correlation store in 3 below) decides what it may do, and never the item's text: it may check or remove a `dead_letter`, which only closes the notice. `held`, `hop_local` and `hop_hosted` stay with Alexander's click in Vitals, an item without a known kind is refused, and so are `add`, `uncheck`, `edit` and both assign actions from a hosted chat on either list. The action observer applies the same rule to events that carry `via`.
 

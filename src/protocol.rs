@@ -434,6 +434,9 @@ pub enum Operation {
         /// The new wording, with `edit` only (`validate`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// What the item asks of Alexander, with `ask` only (`validate`).
+        #[serde(flatten)]
+        ask: ItemAsk,
         /// The platform of the caller's token, stamped by the relay as for mail. Vitals counts a
         /// write from `claude.ai` or `gemini-web` as Alexander's own (since 2026-12-21).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,7 +521,7 @@ pub enum ChecklistAction {
     Add,
     Check,
     Uncheck,
-    /// The item waits for Alexander from now on (Vitals shows it under Waiting for you).
+    /// The item waits for Alexander from now on (Vitals shows it under I have time).
     AssignHuman,
     /// The item is an agent's again.
     AssignAgents,
@@ -526,6 +529,51 @@ pub enum ChecklistAction {
     Edit,
     /// Take the item off the list.
     Remove,
+    /// Set what the item asks of Alexander: `ItemAsk`.
+    Ask,
+}
+
+/// The fields of `ask` (since 2026-12-27). One that is absent stays as it is; an empty text or list
+/// takes it off the item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemAsk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<Colour>,
+    /// IDs of the items that wait for this one, on any list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Uuid>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Colour {
+    Red,
+    Yellow,
+    Green,
+}
+
+impl ItemAsk {
+    fn error(&self) -> Option<&'static str> {
+        let text = |text: &Option<String>| {
+            text.as_ref()
+                .is_none_or(|text| text.is_empty() || is_valid_text(text))
+        };
+        if *self == Self::default() {
+            Some("ask needs at least one of short, why, minutes, colour and blocks")
+        } else if !text(&self.short) || !text(&self.why) {
+            Some("invalid checklist item text")
+        } else if self.minutes == Some(0) {
+            Some("minutes is a whole number from 1")
+        } else {
+            None
+        }
+    }
 }
 
 impl ChecklistAction {
@@ -533,6 +581,11 @@ impl ChecklistAction {
     /// one can't decode the call and drops the link.
     pub fn needs_checklist_edit(&self) -> bool {
         matches!(self, Self::Edit | Self::Remove)
+    }
+
+    /// Whether only a Vitals whose snapshot says `checklist_ask` knows this action.
+    pub fn needs_checklist_ask(&self) -> bool {
+        matches!(self, Self::Ask)
     }
 }
 
@@ -620,10 +673,22 @@ impl Operation {
                     | ChecklistAction::AssignHuman
                     | ChecklistAction::AssignAgents
                     | ChecklistAction::Edit
-                    | ChecklistAction::Remove,
+                    | ChecklistAction::Remove
+                    | ChecklistAction::Ask,
                 item,
                 ..
             } if Uuid::parse_str(item).is_err() => Err("item must be a UUID"),
+            Self::ChecklistUpdate { action, ask, .. }
+                if !matches!(action, ChecklistAction::Ask) && *ask != ItemAsk::default() =>
+            {
+                Err("short, why, minutes, colour and blocks go with ask only")
+            }
+            Self::ChecklistUpdate {
+                action: ChecklistAction::Ask,
+                text: None,
+                ask,
+                ..
+            } => ask.error().map_or(Ok(()), Err),
             Self::ChecklistUpdate {
                 action: ChecklistAction::Edit,
                 text,
@@ -809,6 +874,9 @@ pub enum FromMac {
         /// 2026-12-26; the relay then refuses the tool itself.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mail_queue: bool,
+        /// Whether this Vitals takes `ask` in `checklist_update` (since 2026-12-27).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checklist_ask: bool,
         /// Every checklist of the Mac by ID, with a tag that names its content (since 2026-12-27).
         /// `checklists` is then empty: the relay keeps the lists whose tag it has already and asks for
         /// the others with `checklists_wanted`. The tag is Vitals' own and only compared.

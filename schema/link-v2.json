@@ -80,11 +80,16 @@
             "list": { "$ref": "#/$defs/uuid" },
             "action": {
               "type": "string",
-              "enum": ["add", "check", "uncheck", "assign_human", "assign_agents", "edit", "remove"],
-              "description": "edit and remove since 2026-12-21, sent only after a snapshot with checklist_edit true: an older Vitals cannot decode them and drops the link."
+              "enum": ["add", "check", "uncheck", "assign_human", "assign_agents", "edit", "remove", "ask"],
+              "description": "edit and remove since 2026-12-21, sent only after a snapshot with checklist_edit true, and ask since 2026-12-27, only after one with checklist_ask true: an older Vitals cannot decode them and drops the link."
             },
             "item": { "type": "string", "minLength": 1, "description": "The wording for add, the item ID for every other action." },
             "text": { "type": "string", "minLength": 1, "description": "The item's new wording, at most 16000 UTF-8 bytes; present with edit and with no other action." },
+            "short": { "type": "string", "description": "With ask only, as why, minutes, colour and blocks (since 2026-12-27): the sentence Alexander reads. An absent field stays as it is; an empty text or list takes it off the item." },
+            "why": { "type": "string" },
+            "minutes": { "type": "integer", "minimum": 1 },
+            "colour": { "type": "string", "enum": ["red", "yellow", "green"] },
+            "blocks": { "type": "array", "items": { "$ref": "#/$defs/uuid" }, "description": "Items that wait for this one, on any list. Vitals refuses red when none of them is open." },
             "via": {
               "type": "string",
               "enum": ["claude.ai", "gemini-web", "unknown"],
@@ -258,6 +263,10 @@
             "mail_queue": {
               "type": "boolean",
               "description": "Since 2026-12-26: true when this Vitals takes the call mail_queue. Absent or false: the relay refuses the tool itself."
+            },
+            "checklist_ask": {
+              "type": "boolean",
+              "description": "Since 2026-12-27: true when this Vitals takes ask in checklist_update. Absent or false: the relay refuses it itself."
             },
             "checklist_tags": {
               "type": "object",

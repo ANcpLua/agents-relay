@@ -3375,3 +3375,80 @@ async fn only_changed_checklists_travel_and_the_mirror_is_whole_after_each_break
         .await;
     assert_eq!(wanted(&mut ws).await, [LIST]);
 }
+
+#[tokio::test]
+async fn ask_sets_what_an_item_wants_of_alexander_and_the_overview_names_the_lists_sentence() {
+    let relay = Relay::start(None, true).await;
+    let claude = relay.authorize_token(CLAUDE_CB).await;
+    let ask = |fields: Value| {
+        let mut call = json!({"chat": "alpha", "list": LIST, "action": "ask", "item": ITEM});
+        for (field, value) in fields.as_object().unwrap() {
+            call[field] = value.clone();
+        }
+        call
+    };
+    let good = ask(
+        json!({"short": "Click once", "why": "", "minutes": 2, "colour": "red", "blocks": [SECOND]}),
+    );
+
+    // A Vitals that doesn't know it never sees it.
+    let mut old = relay
+        .connect_v2_naming(json!({"checklist_edit": true}))
+        .await;
+    let _ = next_of_type(&mut old, "hosted_roster").await;
+    let refused = relay.tool(&claude, "checklist_update", good.clone()).await;
+    assert!(
+        text(&refused).contains("too old for ask"),
+        "{}",
+        text(&refused)
+    );
+
+    let light = json!({"colour": "red", "by": "alpha", "at": "2026-12-27T15:00:00Z"});
+    let item = json!({"id": ITEM, "text": "x", "done": false, "short": "Click once", "minutes": 2, "light": light, "blocks": [SECOND]});
+    let mut after = list_after(2, json!([item]));
+    after["short"] = json!("One click is missing");
+    let mut ws = relay
+        .connect_v2_naming(json!({"checklists": [after.clone()], "checklist_ask": true}))
+        .await;
+    let _ = next_of_type(&mut ws, "hosted_roster").await;
+    for (bad, reason) in [
+        (ask(json!({})), "at least one of"),
+        (ask(json!({"minutes": 0})), "from 1"),
+        (
+            ask(json!({"short": "x", "text": "y"})),
+            "text goes with edit only",
+        ),
+        (
+            json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM, "colour": "red"}),
+            "go with ask only",
+        ),
+        (
+            json!({"chat": "alpha", "list": LIST, "action": "ask", "item": "x", "short": "y"}),
+            "UUID",
+        ),
+        (ask(json!({"colour": "blue"})), ""),
+    ] {
+        let refused = relay.tool(&claude, "checklist_update", bad.clone()).await;
+        assert!(refused.to_string().contains(reason), "{bad}: {refused}");
+        assert_ne!(refused["isError"], false, "{bad}: {refused}");
+    }
+    // The first call Vitals sees is the good one, with an empty text kept and nothing added.
+    let (operation, result) = update_through(&relay, &mut ws, &claude, good, &after).await;
+    assert_eq!(
+        operation["arguments"],
+        json!({"chat": "alpha", "list": LIST, "action": "ask", "item": ITEM, "via": "claude.ai",
+            "short": "Click once", "why": "", "minutes": 2, "colour": "red", "blocks": [SECOND]})
+    );
+    assert_eq!(payload(&result)["itemID"], ITEM);
+
+    // The fields of an item and of its list travel as Vitals sent them, and the overview has the list's.
+    let shown = payload(
+        &relay
+            .tool(&claude, "checklist_show", json!({"list": LIST}))
+            .await,
+    );
+    assert_eq!(shown["data"]["items"][0]["light"], light);
+    assert_eq!(shown["data"]["items"][0]["blocks"], json!([SECOND]));
+    let overview = payload(&relay.tool(&claude, "checklist_show", json!({})).await);
+    assert_eq!(overview["data"][0]["short"], "One click is missing");
+}

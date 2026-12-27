@@ -209,9 +209,13 @@ the rule rests on.
 - **Receipt:** `edit` answers like `check`. `remove` answers `{id, revision, itemID, removed}`, and
   `finishedAt` or a `note` where the others do, with `removed: true` when the list the Mac sent back no longer holds the item. When the link ends before
   the Mac answered, the error says that the change may have been made: read the list before a retry.
-- **Older Vitals:** one that doesn't know `edit` and `remove` can't decode them and drops the link. The
-  relay passes them on only to a Vitals whose snapshot says `checklist_edit: true`, and otherwise
-  answers that the Mac's Vitals is too old.
+- **`ask`** (since 2026-12-27) says what an item wants of Alexander: `short`, `why`, `minutes`, `colour`
+  and `blocks`, the items that wait for it. A field left out stays, an empty text or list goes. Vitals
+  decides whether red holds. `checklist_show` hands these fields on as Vitals sends them, and the
+  overview names a list's `short`.
+- **Older Vitals:** one that doesn't know `edit`, `remove` or `ask` can't decode them and drops the link.
+  The relay passes them on only to a Vitals whose snapshot says `checklist_edit: true` or
+  `checklist_ask: true`, and otherwise answers that the Mac's Vitals is too old.
 - **The two lists Vitals keeps for agent mail:** Vitals decides there by the kind of line. A web chat
   may check or remove a dead letter, which only closes a notice. Held mail and mail stopped at the hop
   limit wait for Alexander's click in Vitals.
