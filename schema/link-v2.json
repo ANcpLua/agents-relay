@@ -279,7 +279,7 @@
         {
           "type": "object",
           "required": ["type", "set"],
-          "description": "Since 2026-12-27: the checklists that are new or changed, in one frame or several, and the IDs of those that are gone. The relay keeps a list whose revision is higher than the one that comes. A build before that day closes the link on this frame.",
+          "description": "Since 2026-12-27: the checklists that are new or changed, in one frame or several, and the IDs of those that are gone. A list replaces the relay's copy, also one of a higher revision, unless that copy came with a web chat's result and is ahead. A build before that day closes the link on this frame.",
           "properties": {
             "type": { "const": "checklist_changes" },
             "set": {

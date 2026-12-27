@@ -3298,16 +3298,40 @@ async fn only_changed_checklists_travel_and_the_mirror_is_whole_after_each_break
     .await;
     served(&relay, &claude, &[(LIST, 4), (SECOND, 7)]).await;
 
-    // One change is one list. The same frame twice and an older revision change nothing.
+    // One change is one list. The same frame twice changes nothing.
     let change = json!({"type": "checklist_changes", "set": [tagged(LIST, 5, "a2")]});
     write_frame(&mut ws, change.clone()).await;
     write_frame(&mut ws, change).await;
     write_frame(
         &mut ws,
-        json!({"type": "checklist_changes", "set": [tagged(LIST, 3, "a0"), tagged(THIRD, 1, "c1")]}),
+        json!({"type": "checklist_changes", "set": [tagged(THIRD, 1, "c1")]}),
     )
     .await;
     served(&relay, &claude, &[(LIST, 5), (SECOND, 7), (THIRD, 1)]).await;
+
+    // A web chat's write brings the list ahead of a frame that was already on its way.
+    let call = json!({"chat": "alpha", "list": LIST, "action": "check", "item": ITEM});
+    let _ = update_through(&relay, &mut ws, &claude, call, &list_called(LIST, 7)).await;
+    write_frame(
+        &mut ws,
+        json!({"type": "checklist_changes", "set": [tagged(LIST, 6, "a6")]}),
+    )
+    .await;
+    served(&relay, &claude, &[(LIST, 7), (SECOND, 7), (THIRD, 1)]).await;
+    // The Mac's own frame with that write counts again, and so does a list put back to an older state.
+    for (revision, tag) in [(7, "a7"), (5, "a2")] {
+        write_frame(
+            &mut ws,
+            json!({"type": "checklist_changes", "set": [tagged(LIST, revision, tag)]}),
+        )
+        .await;
+        served(
+            &relay,
+            &claude,
+            &[(LIST, revision), (SECOND, 7), (THIRD, 1)],
+        )
+        .await;
+    }
     let shown = payload(
         &relay
             .tool(

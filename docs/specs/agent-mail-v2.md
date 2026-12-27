@@ -102,7 +102,8 @@ agent may be woken when he says so explicitly or when another agent asks for it.
 - **Hops of native `SendMessage`.** Claude Code's own `SendMessage` between sessions bypasses
   agent-mail, so the hop limit does not see it.
 - **The trust of Agent Outbox rows,** which hosted chats write too. That belongs to the outbox spec.
-- **Checklists while the Mac is offline.** They stay a mirror in memory that ends with the link.
+- **Checklists while the Mac is offline.** They stay a mirror in memory that nobody can read without a link and that goes ten minutes after it
+  (2026-12-27; until then at once).
 - **Telemetry of the mail path.** It is a separate change.
 
 ## Today

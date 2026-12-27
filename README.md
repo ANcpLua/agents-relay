@@ -32,7 +32,8 @@ Alexander, and what waits for them.
 - `/link` accepts one active Vitals WebSocket with `Authorization: Bearer <LINK_TOKEN>`.
   The Mac opens the connection and sends a snapshot, whole within five seconds, before the
   relay handles tools. Since 2026-12-27 the snapshot names each checklist by ID and tag and
-  holds none: the relay keeps those it still has under that tag from the link before and asks
+  holds none: the relay keeps those it still has under that tag from a link that ended
+  less than ten minutes ago, and asks
   for the others (`checklists_wanted`). From then on only a changed list travels
   (`checklist_changes`). Until all are here, reading checklists says that the Mac is still
   sending them, so a part is never taken for the whole. The frame contract is [schema/link-v2.json](schema/link-v2.json), which the relay

@@ -208,7 +208,7 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
      }
      ```
      - `via`: the platform of the caller's token, on every action. Vitals records a write from `claude.ai` or `gemini-web` as `{name: "cloud-<chat>", human: true, via}`, and one with `unknown` or without `via` (a relay from before) as `human: false` without `via`.
-     - `action`: `add`, `check`, `uncheck`, `assign_human`, `assign_agents`, and since 2026-12-21 `edit` and `remove`. An older Vitals can't decode the last two and drops the link, so the relay sends them only after a snapshot with `checklist_edit: true` (section 2.3). Otherwise it sends nothing and answers the chat `"the Mac's Vitals is too old to edit or remove a checklist item, so nothing was changed; add, check, uncheck and assign work"`.
+     - `action`: `add`, `check`, `uncheck`, `assign_human`, `assign_agents`, and since 2026-12-21 `edit` and `remove`, since 2026-12-27 also `ask` with `short`, `why`, `minutes`, `colour` and `blocks` (only after a snapshot with `checklist_ask: true`; shapes in `schema/link-v2.json`). An older Vitals can't decode `edit` and `remove` and drops the link, so the relay sends them only after a snapshot with `checklist_edit: true` (section 2.3). Otherwise it sends nothing and answers the chat `"the Mac's Vitals is too old to edit or remove a checklist item, so nothing was changed; add, check, uncheck and assign work"`.
      - `text`: the new wording, at most `MAX_TEXT` bytes, present with `edit` and no other action. `item` stays the item ID.
      - The Mac answers with the whole list, as for the other actions.
    - `mail_queue` (since 2026-12-26, only after a snapshot with `mail_queue: true`, section 2.3):
@@ -276,7 +276,8 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
        }
      ],
      "blob_max": 262144,
-     "retract": true
+     "retract": true,
+    "checklist_changes": true
    }
    ```
    - `retract: true` (since 2026-12-24): the relay takes the frame `retract`. A relay that leaves it out
@@ -342,7 +343,8 @@ Endpoint: WebSocket `/link` over TLS, `Authorization: Bearer <LINK_TOKEN>`, one 
 1. **`snapshot`** (`version: 2`, `checklists`, `roster` with `"cwd"` stripped by Vitals). Relay stores `roster` in `/data/relay.sqlite` with `mirrored_at` (RFC 3339 UTC).
    Since 2026-12-21 `checklist_edit: true` says that this Vitals takes `edit` and `remove`; absent or `false`, the relay refuses both itself. It holds for that link only, so a rolled-back Vitals counts as old from its next connect.
    Since 2026-12-26 `mail_queue: true` says in the same way that this Vitals takes the call `mail_queue`.
-2. **`checklists`** (unchanged; in-memory only on relay).
+   Since 2026-12-27 `checklist_ask: true` says that this Vitals takes `ask`, and `checklist_tags` names every checklist by ID and a tag of its content while `checklists` stays empty. The relay answers with `checklists_wanted {ids}`, the lists it lacks. Shapes in `schema/link-v2.json`.
+2. **`checklists`** (all lists; in-memory only on relay). Since 2026-12-27 only for a relay whose `hosted_roster` has no `checklist_changes: true`; the others get `checklist_changes {set: [{tag, checklist}], removed}` with what changed.
 3. **`roster`** (unchanged; persisted in `/data/relay.sqlite` with updated `mirrored_at`; `"cwd"` stripped).
 4. **`result`** (extended `Outcome::error` with optional `code` and `retryable`):
    ```json

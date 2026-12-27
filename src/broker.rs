@@ -30,6 +30,8 @@ use crate::{
 };
 
 const OFFLINE: &str = "the Mac is offline";
+/// How long the checklists of a link that ended wait for the next one.
+const KEPT_LISTS_SECS: i64 = 600;
 /// A part of the lists would look like all of them.
 const LOADING: &str = "the Mac is still sending its checklists; try again in a few seconds";
 pub const RULES_UNKNOWN_PLATFORM: &str = "This sign-in names no platform the relay knows (claude.ai or \
@@ -192,7 +194,9 @@ impl Broker {
                         state.sweep_and_flush(Utc::now().timestamp());
                     }
                     _ = liveness_ticker.tick() => {
-                        state.check_recipient_liveness(Utc::now().timestamp(), true);
+                        let now_ts = Utc::now().timestamp();
+                        state.check_recipient_liveness(now_ts, true);
+                        state.forget_kept(now_ts);
                     }
                 }
             }
@@ -439,8 +443,10 @@ struct State {
     hosted_roster_pushed: bool,
     last_hosted_roster_sig: Vec<HostedRosterSig>,
     checklists: Option<Mirror<Vec<Mirror<Checklist>>>>,
-    /// The mirror of the last link. Nobody reads it; the next link says which of it still holds.
+    /// The mirror of the last link and when that ended. Nobody reads it; the next link says which of it
+    /// still holds.
     kept: Vec<Mirror<Checklist>>,
+    kept_since: i64,
     /// The tag Vitals gave the content of a mirrored list.
     tags: HashMap<Uuid, String>,
     /// Lists this link has and the mirror lacks. Until they are here, no list is served.
@@ -507,6 +513,7 @@ impl State {
             last_hosted_roster_sig: Vec::new(),
             checklists: None,
             kept: Vec::new(),
+            kept_since: 0,
             tags: HashMap::new(),
             wanted: HashSet::new(),
             calls: HashMap::new(),
@@ -864,6 +871,13 @@ impl State {
     /// Reap open hosted->local requests whose local recipient disappeared from the mirrored
     /// reachable roster for at least `RECIPIENT_GONE_GRACE_SECS` while `macOnline == true`.
     /// Freezes automatically while offline and observes a post-connect settle window.
+    /// Checklists stay for a link that breaks and comes back, not for a Mac that is gone.
+    fn forget_kept(&mut self, now_ts: i64) {
+        if self.connection.is_none() && now_ts - self.kept_since >= KEPT_LISTS_SECS {
+            self.kept = Vec::new();
+        }
+    }
+
     fn check_recipient_liveness(&mut self, now_ts: i64, advance_time: bool) {
         if self.connection.is_none() {
             return;
@@ -1057,6 +1071,7 @@ impl State {
         self.last_hosted_roster_sig.clear();
         if let Some(section) = self.checklists.take() {
             self.kept = section.data;
+            self.kept_since = now_ts;
         }
         self.wanted.clear();
         self.in_flight_pending.clear();
@@ -2309,7 +2324,7 @@ impl State {
                 checklist,
             } => {
                 if let Some(checklist) = checklist {
-                    self.merge_checklist(checklist);
+                    self.merge_checklist(checklist, true);
                 }
                 let Some(entry) = self.calls.remove(&id) else {
                     return;
@@ -2780,7 +2795,9 @@ impl State {
         for TaggedChecklist { tag, checklist } in set {
             let id = checklist.id;
             self.wanted.remove(&id);
-            if self.merge_checklist(checklist) {
+            // Only a web chat's result, which has no tag, can be ahead of a list from the Mac.
+            let guarded = !self.tags.contains_key(&id);
+            if self.merge_checklist(checklist, guarded) {
                 self.tags.insert(id, tag);
             }
         }
@@ -2796,8 +2813,8 @@ impl State {
         }
     }
 
-    /// Whether the mirror took the list. It keeps a newer one.
-    fn merge_checklist(&mut self, checklist: Checklist) -> bool {
+    /// Whether the mirror took the list. With `guarded` it keeps a copy of a higher revision.
+    fn merge_checklist(&mut self, checklist: Checklist, guarded: bool) -> bool {
         // What came without a tag is asked for again by the next link.
         let id = checklist.id;
         let Some(section) = &mut self.checklists else {
@@ -2809,7 +2826,7 @@ impl State {
             .iter_mut()
             .find(|list| list.data.id == mirrored.data.id)
         {
-            if previous.data.revision > mirrored.data.revision {
+            if guarded && previous.data.revision > mirrored.data.revision {
                 return false;
             }
             section.pushed_at = mirrored.pushed_at;
@@ -3396,6 +3413,27 @@ mod tests {
             },
         );
         (call, key, answer)
+    }
+
+    #[test]
+    fn checklists_of_an_ended_link_are_gone_after_ten_minutes() {
+        let mut state = State::new(Store::open_memory().unwrap(), false);
+        let id = Uuid::new_v4();
+        let list = serde_json::from_value(json!({
+            "id": id, "title": "x", "workspace": "", "revision": 1, "updatedAt": "", "finishedAt": null,
+            "items": [], "audit": []
+        }))
+        .unwrap();
+        state.replace_checklists(vec![list]);
+        state.tags.insert(id, "a".into());
+        state.drop_connection(1_000);
+        state.forget_kept(1_000 + KEPT_LISTS_SECS - 1);
+        assert_eq!(state.kept.len(), 1);
+        state.forget_kept(1_000 + KEPT_LISTS_SECS);
+        assert!(state.kept.is_empty());
+        // The tag alone does not count as having the list.
+        state.adopt_checklists(HashMap::from([(id, "a".into())]));
+        assert_eq!(state.wanted, HashSet::from([id]));
     }
 
     fn cancel(state: &mut State, call: Uuid) -> Option<Value> {
