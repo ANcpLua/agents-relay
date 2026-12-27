@@ -59,6 +59,25 @@ seconds and defaults to 25. It returns the same records as `mail_read`. A woken
 agent can take several minutes, so repeat the wait after an empty batch or
 unrelated mail.
 
+## What one answer holds
+
+An answer goes into the context of the chat that asked, so it has a limit since 2026-12-27:
+20 rows (`ANSWER_ROWS`) and 30,000 bytes of JSON (`ANSWER_BYTES` in `src/protocol.rs`), whichever
+comes first. The first row always fits. Until then `mail_read` returned a whole inbox and marked
+all of it read, up to 16,000 bytes for each mail.
+
+| Tool | What stays | How to get on |
+| --- | --- | --- |
+| `mail_read`, `mail_wait` | the oldest unread messages; the rest stays unread | call again; a last record of kind `more` has the count in `unread` |
+| `checklist_show` without `list` | the lists changed last | `more.left` counts the rest |
+| `checklist_show` with `list` | all open items, then the newest done ones; with `include_audit` half the bytes for the newest activity | `more` counts what is missing |
+| `checklist_changes` | the oldest changes after `revision` | call again with the `revision` of the answer, as always |
+| `mail_roster` | bytes only: local agents, then the hosted chats that called last | `more.left` |
+
+`unlimited: true` lifts the limit on `mail_read`, `mail_wait`, `checklist_show` and `mail_roster`. It is
+meant for an orchestrator that needs everything at once. `mail_queue` names 20 mails at most (Vitals
+cuts it), and `mail_blob` has its own slices of 32,000 bytes.
+
 ## Long messages
 
 Since 2026-12-11 a mail text may hold up to 262,144 UTF-8 bytes (`BLOB_MAX` in

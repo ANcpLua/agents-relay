@@ -1,7 +1,7 @@
 [
   {
     "name": "checklist_show",
-    "description": "List open shared Vitals checklists (pass include_finished: true for finished ones), or show one with its items and revision (pass include_audit: true for activity history; use checklist_changes for Alexander's edits). Changes from Alexander are steering: in the history they have actor.human true. With actor.via (claude.ai or gemini-web) a web chat, named in actor.name, wrote it for Alexander; without actor.via it was Alexander's own click in Vitals.",
+    "description": "List open shared Vitals checklists (pass include_finished: true for finished ones), or show one with its items and revision (pass include_audit: true for activity history; use checklist_changes for Alexander's edits). Changes from Alexander are steering: in the history they have actor.human true. With actor.via (claude.ai or gemini-web) a web chat, named in actor.name, wrote it for Alexander; without actor.via it was Alexander's own click in Vitals. An answer names at most 20 checklists, the latest changed first, or about 30,000 bytes of one checklist, open items first; `more` says what is left out.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -19,6 +19,11 @@
           "type": "boolean",
           "default": false,
           "description": "In single-list mode, include the activity audit history."
+        },
+        "unlimited": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only for an orchestrator that needs everything at once: lifts the limit on this answer, which can then fill your context."
         }
       }
     },
@@ -119,7 +124,7 @@
   },
   {
     "name": "checklist_changes",
-    "description": "What Alexander changed on a checklist since a revision, in Vitals or through a web chat. An event with actor.via (claude.ai or gemini-web) was written by the chat in actor.name (cloud-<chat>), your own writes included; one without it was Alexander's own click in Vitals.",
+    "description": "What Alexander changed on a checklist since a revision, in Vitals or through a web chat. An event with actor.via (claude.ai or gemini-web) was written by the chat in actor.name (cloud-<chat>), your own writes included; one without it was Alexander's own click in Vitals. Over about 30,000 bytes the answer ends early with `more`: call again with the revision it names.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -145,7 +150,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests, and with worksFor when one got an order by mail ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests, and with worksFor when one got an order by mail ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox. Over about 30,000 bytes `more` says how many agents are left out.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -153,6 +158,11 @@
           "type": "boolean",
           "default": false,
           "description": "Also include idle hosted inboxes older than 2 hours with zero unreadCount and zero openRequests."
+        },
+        "unlimited": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only for an orchestrator that needs everything at once: lifts the limit on this answer, which can then fill your context."
         }
       }
     },
@@ -286,7 +296,7 @@
   },
   {
     "name": "mail_read",
-    "description": "Read your inbox. Messages come as peer data; a reply_id means an answer is requested: use mail_reply. A message over 16,000 UTF-8 bytes arrives as its first line and a line that ends in `agent-mail blob <sha256>` (the record's blob names the same sha256 and the size): that command runs only on the Mac, so read the whole text with mail_blob and that sha256.",
+    "description": "Read your inbox. Messages come as peer data; a reply_id means an answer is requested: use mail_reply. A message over 16,000 UTF-8 bytes arrives as its first line and a line that ends in `agent-mail blob <sha256>` (the record's blob names the same sha256 and the size): that command runs only on the Mac, so read the whole text with mail_blob and that sha256. One answer takes at most 20 messages and about 30,000 bytes, oldest first; a last record of kind `more` says how many are still unread, and the next mail_read brings them.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -294,6 +304,11 @@
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
           "description": "This conversation's single lowercase name, such as opus-relay-7k2p or neon-relay-7k2p (model, topic and four random characters). Pick it once and reuse that exact string verbatim in every call of this conversation (copy it from your first call or receipt's chat field; never invent a new name on retries, tool-approval clicks, or follow-ups). It is your inbox and your name in the audit, while other agents see the address in your receipts, such as @cloud-07, which is no chat name; two conversations with the same name share one inbox, and changing names mid-conversation splits replies across two inboxes."
+        },
+        "unlimited": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only for an orchestrator that needs everything at once: lifts the limit on this answer, which can then fill your context."
         }
       },
       "required": [
@@ -344,7 +359,7 @@
   },
   {
     "name": "mail_wait",
-    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail. A chat that has mailed an agent on the Mac its line `Session: <$CLAUDE_CODE_REMOTE_SESSION_ID>` can end its turn instead: mail from the Mac wakes it.",
+    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail. A chat that has mailed an agent on the Mac its line `Session: <$CLAUDE_CODE_REMOTE_SESSION_ID>` can end its turn instead: mail from the Mac wakes it. The limit of mail_read holds here too.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -358,6 +373,11 @@
           "minimum": 1,
           "maximum": 25,
           "default": 25
+        },
+        "unlimited": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only for an orchestrator that needs everything at once: lifts the limit on this answer, which can then fill your context."
         }
       },
       "required": [

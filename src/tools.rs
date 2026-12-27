@@ -35,12 +35,16 @@ struct ChecklistShow {
     include_finished: bool,
     #[serde(default)]
     include_audit: bool,
+    #[serde(default)]
+    unlimited: bool,
 }
 
 #[derive(Deserialize)]
 struct MailRoster {
     #[serde(default)]
     include_stale: bool,
+    #[serde(default)]
+    unlimited: bool,
 }
 
 #[derive(Deserialize)]
@@ -81,12 +85,20 @@ impl AgentTools {
                     list,
                     include_finished,
                     include_audit,
+                    unlimited,
                 } = serde_json::from_value(Value::Object(args))
                     .map_err(|_| "The checklist ID must be a UUID.")?;
                 self.broker
                     .read(match list {
-                        None => Read::Summaries { include_finished },
-                        Some(id) => Read::Checklist { id, include_audit },
+                        None => Read::Summaries {
+                            include_finished,
+                            unlimited,
+                        },
+                        Some(id) => Read::Checklist {
+                            id,
+                            include_audit,
+                            unlimited,
+                        },
                     })
                     .await
             }
@@ -97,9 +109,17 @@ impl AgentTools {
                 self.broker.read(Read::Changes { list, revision }).await
             }
             "mail_roster" => {
-                let MailRoster { include_stale } = serde_json::from_value(Value::Object(args))
-                    .map_err(|_| "include_stale must be a boolean.")?;
-                self.broker.read(Read::Roster { include_stale }).await
+                let MailRoster {
+                    include_stale,
+                    unlimited,
+                } = serde_json::from_value(Value::Object(args))
+                    .map_err(|_| "include_stale and unlimited must be booleans.")?;
+                self.broker
+                    .read(Read::Roster {
+                        include_stale,
+                        unlimited,
+                    })
+                    .await
             }
             // It takes no arguments and opens no inbox: asking says nothing about the caller.
             "mail_queue" => self

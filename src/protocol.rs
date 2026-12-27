@@ -45,6 +45,55 @@ pub const RECIPIENT_GONE_GRACE_SECS: i64 = 60;
 pub const RECONNECT_LIVENESS_SETTLE_SECS: i64 = 15;
 pub const LIVENESS_TICK_SECS: u64 = 15;
 pub const MAX_CANCEL_REASON: usize = 200;
+/// What one answer to a hosted chat holds at most, unless the chat asks for `unlimited`: rows (mails,
+/// checklists) and bytes of JSON. Alexander named 10 to 20 mails and about 30k on 2026-12-27. Until
+/// then `mail_read` handed over a whole inbox, each mail up to `MAX_TEXT`, and marked all of it read.
+pub const ANSWER_ROWS: usize = 20;
+pub const ANSWER_BYTES: usize = 30_000;
+
+/// Counts what goes into one answer. The first row always fits, so every answer gets on.
+pub struct Room {
+    rows: usize,
+    bytes: usize,
+    empty: bool,
+}
+
+impl Room {
+    pub fn new(unlimited: bool) -> Self {
+        if unlimited {
+            Self::of(usize::MAX, usize::MAX)
+        } else {
+            Self::of(ANSWER_ROWS, ANSWER_BYTES)
+        }
+    }
+
+    pub fn of(rows: usize, bytes: usize) -> Self {
+        Self {
+            rows,
+            bytes,
+            empty: true,
+        }
+    }
+
+    /// Whether a row of `bytes` still fits; if so it is counted.
+    pub fn takes(&mut self, bytes: usize) -> bool {
+        if !self.empty && (self.rows == 0 || bytes > self.bytes) {
+            return false;
+        }
+        self.empty = false;
+        self.rows = self.rows.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        true
+    }
+
+    /// How many of `rows` fit, from the first on.
+    pub fn fit<'a, T: Serialize + 'a>(&mut self, rows: impl IntoIterator<Item = &'a T>) -> usize {
+        rows.into_iter()
+            .take_while(|row| self.takes(serde_json::to_string(row).map_or(0, |json| json.len())))
+            .count()
+    }
+}
+
 /// Hops `0..HOP_LIMIT` deliver; `mail.py`'s `HOP_LIMIT` must match.
 pub const HOP_LIMIT: u8 = 12;
 pub const RETRY_INTERVAL_SECS: u64 = 60;
@@ -492,9 +541,13 @@ pub enum Operation {
     MailQueue {},
     MailRead {
         chat: String,
+        #[serde(default, skip_serializing)]
+        unlimited: bool,
     },
     MailWait {
         chat: String,
+        #[serde(default, skip_serializing)]
+        unlimited: bool,
         #[serde(default = "default_wait_seconds")]
         seconds: u8,
     },
@@ -649,7 +702,7 @@ impl Operation {
             Self::ChecklistUpdate { chat, .. }
             | Self::MailSend { chat, .. }
             | Self::MailCancel { chat, .. }
-            | Self::MailRead { chat }
+            | Self::MailRead { chat, .. }
             | Self::MailWait { chat, .. }
             | Self::MailReply { chat, .. } => Some(chat),
         }
@@ -1015,10 +1068,12 @@ pub enum Outcome {
 pub enum Read {
     Summaries {
         include_finished: bool,
+        unlimited: bool,
     },
     Checklist {
         id: Uuid,
         include_audit: bool,
+        unlimited: bool,
     },
     Changes {
         list: Uuid,
@@ -1026,6 +1081,7 @@ pub enum Read {
     },
     Roster {
         include_stale: bool,
+        unlimited: bool,
     },
     /// The rules file of the caller's platform; the platform comes from the signed token.
     Rules(Platform),

@@ -246,6 +246,7 @@ A rollback to a build brings its row and the rows above it, except that of `26b7
 
 | Build | What changes |
 | --- | --- |
+| `c81df12` (2026-12-27) | No limit on an answer: `mail_read` and `mail_wait` return a whole inbox and mark it read, `checklist_show` returns every list and item, and `unlimited` is ignored. |
 | `658ec7b` (2026-12-27) | No `ask` in `checklist_update`: a chat that sends it gets "invalid tool arguments". The overview leaves out a list's `short`. A list put back to an older state on the Mac stays as it was at the relay until the next link. |
 | `8c4e05a` (2026-12-26) | No `checklist_changes`: `hosted_roster` doesn't name it, so Vitals sends every checklist again with each change, about 6 MB on 2026-12-26. After a connect the relay shows no checklist until that frame has come. |
 | `83f4f2f` (2026-12-26) | No `mail_queue`: the tool is missing, and that build ignores `mail_queue` in a snapshot. A dead letter from the Mac already closes the question it names. |

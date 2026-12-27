@@ -11,7 +11,7 @@ use crate::{
     protocol::{
         CARRIED_TTL_SECS, CHIEF, HOP_LIMIT, HOSTED_RECENCY_STEP_SECS, HostedInboxEntry,
         KEY_CONFLICT_ERROR, ORCHESTRATOR, OutboundAckStatus, OutboundBlob, PENDING_TTL_SECS,
-        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, RetractStatus, THREAD_IDLE_TTL_SECS,
+        RELEASED_NOTE, REQUEST_TTL_SECS, RelayNotice, RetractStatus, Room, THREAD_IDLE_TTL_SECS,
         chat_name_error, hosted_number, hosted_target_chat, is_valid_chat_name, named_blob,
         normalize_target, order_giver, plain_giver, preview_line, spell_hosted,
     },
@@ -1208,9 +1208,11 @@ impl Store {
         Ok(true)
     }
 
-    /// Pop all unread records for `chat` in arrival order, updating `current_thread` and
+    /// Pop unread records for `chat` in arrival order, updating `current_thread` and
     /// `current_hop` solely from `kind == 'message'` rows (highest hop, tie-breaker latest seq).
-    pub fn pop_messages(&self, chat: &str, now: i64) -> Vec<Value> {
+    /// One pickup takes at most `ANSWER_ROWS` records and `ANSWER_BYTES`, unless it is `unlimited`.
+    /// The rest stays unread, and a last record of kind `more` counts it.
+    pub fn pop_messages(&self, chat: &str, now: i64, unlimited: bool) -> Vec<Value> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT seq, kind, record_json, thread, hop, arrived_at FROM messages
              WHERE to_chat = ?1 AND seen = 0 ORDER BY seq ASC",
@@ -1232,8 +1234,14 @@ impl Store {
         let mut records = Vec::new();
         let mut max_seq: Option<i64> = None;
         let mut best_thread: Option<(i64, i64, String)> = None; // (hop, seq, thread)
+        let mut room = Room::new(unlimited);
+        let mut left = 0;
         for row in rows.flatten() {
             let (seq, kind, raw, thread, hop, arrived_at) = row;
+            if left > 0 || !room.takes(raw.len()) {
+                left += 1;
+                continue;
+            }
             max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
             if kind == "message"
                 && !thread.is_empty()
@@ -1259,6 +1267,15 @@ impl Store {
                 "UPDATE inboxes SET current_thread = ?2, current_hop = ?3, current_thread_at = ?4 WHERE name = ?1",
                 params![chat, thread, hop, now],
             );
+        }
+        if left > 0 {
+            records.push(json!({
+                "kind": "more",
+                "unread": left,
+                "text": format!(
+                    "{left} more unread. They stay in your inbox: call mail_read again for the next ones."
+                ),
+            }));
         }
         records
     }
@@ -2893,11 +2910,60 @@ mod tests {
                 Ok(Some("opus-vitals-coord-k7q2".into()))
             );
         }
-        assert_eq!(store.pop_messages("opus-vitals-coord-k7q2", now).len(), 3);
+        assert_eq!(
+            store
+                .pop_messages("opus-vitals-coord-k7q2", now, false)
+                .len(),
+            3
+        );
         // One that only had mail gets its role from its first call or order.
         store.note_order("silent", "Report to: @cloud-01");
         assert_eq!(store.hosted_address("silent"), "cloudOrchestrator-03");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_pickup_is_limited_and_the_rest_stays_unread() {
+        let store = Store::open_memory().unwrap();
+        let now = Utc::now().timestamp();
+        let fill = |chat: &str, count: usize, size: usize| {
+            store.touch_inbox(chat, Platform::ClaudeAi, now).unwrap();
+            for n in 0..count {
+                let id = Uuid::new_v4();
+                let record = json!({"id": id, "n": n, "text": "x".repeat(size)});
+                assert_eq!(
+                    store.insert_message(id, chat, "message", &record, "", 0, now),
+                    Ok(true)
+                );
+            }
+        };
+        let numbers = |records: &[Value]| -> Vec<u64> {
+            records
+                .iter()
+                .filter_map(|record| record["n"].as_u64())
+                .collect()
+        };
+        fill("many", 50, 10);
+        let first = store.pop_messages("many", now, false);
+        assert_eq!(numbers(&first), (0..20).collect::<Vec<_>>());
+        assert_eq!(first[20]["kind"], "more");
+        assert_eq!(first[20]["unread"], 30);
+        assert_eq!(
+            numbers(&store.pop_messages("many", now, false)),
+            (20..40).collect::<Vec<_>>()
+        );
+        let last = store.pop_messages("many", now, false);
+        assert_eq!(numbers(&last), (40..50).collect::<Vec<_>>());
+        assert_eq!(last.len(), 10);
+        assert!(store.pop_messages("many", now, false).is_empty());
+
+        // Three of 16,000 bytes: one per answer, never none.
+        fill("long", 3, 16_000);
+        for n in 0..3 {
+            assert_eq!(numbers(&store.pop_messages("long", now, false)), [n]);
+        }
+        fill("all", 50, 1_000);
+        assert_eq!(store.pop_messages("all", now, true).len(), 50);
     }
 
     #[test]
@@ -2943,8 +3009,8 @@ mod tests {
                 row("helper", "cloudOrchestrator-04", "cloud-01"),
             ]
         );
-        assert!(store.pop_messages("gamma", now).is_empty());
-        let got = store.pop_messages("beta", now);
+        assert!(store.pop_messages("gamma", now, false).is_empty());
+        let got = store.pop_messages("beta", now, false);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["text"], "for beta");
         let target: String = store
@@ -2981,7 +3047,7 @@ mod tests {
             .unwrap();
         send("from the second", later + 5);
         let from: Vec<_> = store
-            .pop_messages("helper", later + 9)
+            .pop_messages("helper", later + 9, false)
             .iter()
             .map(|mail| mail["from"].as_str().unwrap().to_owned())
             .collect();
@@ -3086,7 +3152,7 @@ mod tests {
             t2h + 1,
         );
         assert_eq!(dup.status, OutboundAckStatus::Stored);
-        assert_eq!(store.pop_messages("idle-peer", t2h + 2).len(), 1);
+        assert_eq!(store.pop_messages("idle-peer", t2h + 2, false).len(), 1);
 
         // A12: request expires after 24 h -> dead letter to asker + Vitals notice + cancel_request.
         store.record_request(
@@ -3103,7 +3169,7 @@ mod tests {
         let sweep = store.sweep(t0 + REQUEST_TTL_SECS + 1);
         assert!(sweep.has_notices);
         assert!(sweep.has_cancellations);
-        let msgs = store.pop_messages("asker", t0 + REQUEST_TTL_SECS + 2);
+        let msgs = store.pop_messages("asker", t0 + REQUEST_TTL_SECS + 2, false);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["kind"], "dead_letter");
         assert_eq!(msgs[0]["dead"], "request expired");
@@ -3143,7 +3209,7 @@ mod tests {
                 t0 + 1,
             )
             .unwrap();
-        let popped = store.pop_messages("a", t0 + 2);
+        let popped = store.pop_messages("a", t0 + 2, false);
         assert_eq!(popped.len(), 2);
         assert_eq!(store.next_send_thread("a", t0 + 10), ("t-1".into(), 3));
         // Thread expires after 10 min idle.
@@ -3175,7 +3241,7 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            store.pop_messages("alpha", after + 1).is_empty(),
+            store.pop_messages("alpha", after + 1, false).is_empty(),
             "reclaimed expired inbox must not inherit prior platform's unread messages"
         );
 
@@ -3194,7 +3260,7 @@ mod tests {
             .unwrap();
         let sw = store.sweep(after);
         assert!(sw.roster_changed);
-        assert!(store.pop_messages("beta", after + 1).is_empty());
+        assert!(store.pop_messages("beta", after + 1, false).is_empty());
     }
 
     #[test]
@@ -3235,7 +3301,7 @@ mod tests {
         let t_exp = t0 + PENDING_TTL_SECS + 5;
         let sw = store.sweep(t_exp);
         assert!(sw.has_notices);
-        let msgs = store.pop_messages("sender", t_exp + 1);
+        let msgs = store.pop_messages("sender", t_exp + 1, false);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["dead"], "delivery expired");
         assert_eq!(msgs[0]["recipient"], "onboarding");
@@ -3281,7 +3347,7 @@ mod tests {
     }
     fn unread_texts(store: &Store, chat: &str, now: i64) -> Vec<String> {
         store
-            .pop_messages(chat, now)
+            .pop_messages(chat, now, false)
             .iter()
             .map(|record| record["text"].as_str().unwrap_or_default().to_owned())
             .collect()
@@ -3763,7 +3829,7 @@ mod tests {
             blob_rows(&store),
             vec![(spilled.sha256.clone(), 20_005, t0 + 2)]
         );
-        let records = store.pop_messages("peer", t0 + 3);
+        let records = store.pop_messages("peer", t0 + 3, false);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0]["text"], spilled.short);
         assert_eq!(
@@ -3779,7 +3845,7 @@ mod tests {
                 .status,
             OutboundAckStatus::Stored
         );
-        let plain = store.pop_messages("peer", t0 + 5);
+        let plain = store.pop_messages("peer", t0 + 5, false);
         assert_eq!(plain[0]["text"], "plain");
         assert!(plain[0].get("blob").is_none());
     }
@@ -3851,7 +3917,7 @@ mod tests {
         let left: Vec<String> = blob_rows(&store).into_iter().map(|row| row.0).collect();
         assert_eq!(left, vec![spilled.sha256.clone()]);
         // Read and past 7 days, the mail goes and its text with it.
-        store.pop_messages("peer", t0 + PENDING_TTL_SECS + 2);
+        store.pop_messages("peer", t0 + PENDING_TTL_SECS + 2, false);
         let _ = store.sweep(t0 + PENDING_TTL_SECS + 3);
         assert!(blob_rows(&store).is_empty());
     }

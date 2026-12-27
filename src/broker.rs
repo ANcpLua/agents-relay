@@ -15,10 +15,10 @@ use crate::{
     mail_queue::VITALS_WITHOUT_QUEUE,
     oauth::{ClientTag, Platform},
     protocol::{
-        BLOB_MAX, BLOB_SLICE, Checklist, ChecklistAction, FromMac, HOP_LIMIT_ERROR,
+        ANSWER_BYTES, BLOB_MAX, BLOB_SLICE, Checklist, ChecklistAction, FromMac, HOP_LIMIT_ERROR,
         HOSTED_ACTIVE_WINDOW_SECS, KEY_CONFLICT_ERROR, KEY_REQUIRED_ERROR, KEY_WARNING,
         LIVENESS_TICK_SECS, MAX_TEXT, Operation, Outcome, RECIPIENT_GONE_GRACE_SECS,
-        RECONNECT_LIVENESS_SETTLE_SECS, RETRY_INTERVAL_SECS, Read, RulesFile, Spilled,
+        RECONNECT_LIVENESS_SETTLE_SECS, RETRY_INTERVAL_SECS, Read, Room, RulesFile, Spilled,
         StoppedAction, TaggedChecklist, ToMac, UNVERIFIED_BROADCAST_ERROR, VERSION_V1, VERSION_V2,
         hosted_target_chat, is_broadcast, is_valid_text, normalize_sha256, normalize_target,
         preview_line, spill, thousands,
@@ -128,6 +128,7 @@ enum Event {
     },
     WaitStart {
         chat: String,
+        unlimited: bool,
         via: Platform,
         client: ClientTag,
         reply: Reply<WaitCheck>,
@@ -144,6 +145,7 @@ enum Event {
     },
     PopHosted {
         chat: String,
+        unlimited: bool,
         reply: Reply<Vec<Value>>,
     },
     Cancel(Uuid, Reply<Option<Value>>),
@@ -278,10 +280,16 @@ impl Broker {
         client: ClientTag,
         operation: Operation,
     ) -> ToolResult {
-        if let Operation::MailWait { ref chat, seconds } = operation {
+        if let Operation::MailWait {
+            ref chat,
+            unlimited,
+            seconds,
+        } = operation
+        {
             let check = self
                 .ask(|reply| Event::WaitStart {
                     chat: chat.clone(),
+                    unlimited,
                     via,
                     client: client.clone(),
                     reply,
@@ -297,6 +305,7 @@ impl Broker {
                     let msgs = self
                         .ask(|reply| Event::PopHosted {
                             chat: chat.clone(),
+                            unlimited,
                             reply,
                         })
                         .await
@@ -570,11 +579,12 @@ impl State {
             }
             Event::WaitStart {
                 chat,
+                unlimited,
                 via,
                 client,
                 reply,
             } => {
-                let check = self.handle_wait_start(&chat, via, now_ts);
+                let check = self.handle_wait_start(&chat, via, unlimited, now_ts);
                 self.note_client(&chat, via, &client);
                 let _ = reply.send(check);
             }
@@ -596,9 +606,13 @@ impl State {
                 self.store
                     .note_protocol(&client.to_string(), &version, now_ts);
             }
-            Event::PopHosted { chat, reply } => {
+            Event::PopHosted {
+                chat,
+                unlimited,
+                reply,
+            } => {
                 self.prune_waiters();
-                let msgs = self.store.pop_messages(&chat, now_ts);
+                let msgs = self.store.pop_messages(&chat, now_ts, unlimited);
                 if !msgs.is_empty() {
                     self.maybe_push_hosted_roster(now_ts);
                 }
@@ -1114,7 +1128,13 @@ impl State {
         }
     }
 
-    fn handle_wait_start(&mut self, chat: &str, via: Platform, now_ts: i64) -> WaitCheck {
+    fn handle_wait_start(
+        &mut self,
+        chat: &str,
+        via: Platform,
+        unlimited: bool,
+        now_ts: i64,
+    ) -> WaitCheck {
         self.prune_waiters();
         if !self.is_v1_connected() && via.is_known() && !self.store.inbox_exists(chat, now_ts) {
             let recent = self.store.recent_platform_inboxes(via, chat, now_ts);
@@ -1129,7 +1149,7 @@ impl State {
         if changed {
             self.push_hosted_roster(now_ts);
         }
-        let msgs = self.store.pop_messages(chat, now_ts);
+        let msgs = self.store.pop_messages(chat, now_ts, unlimited);
         if !msgs.is_empty() {
             self.maybe_push_hosted_roster(now_ts);
             return WaitCheck::Messages(msgs);
@@ -1234,7 +1254,10 @@ impl State {
                 }
                 self.forward_direct(id, deadline, operation, None, None, reply, now_ts);
             }
-            Operation::MailRead { ref chat } => {
+            Operation::MailRead {
+                ref chat,
+                unlimited,
+            } => {
                 let changed = match self.store.touch_inbox(chat, via, now_ts) {
                     Ok(c) => c,
                     Err(err) => {
@@ -1245,7 +1268,7 @@ impl State {
                 if changed {
                     self.push_hosted_roster(now_ts);
                 }
-                let msgs = self.store.pop_messages(chat, now_ts);
+                let msgs = self.store.pop_messages(chat, now_ts, unlimited);
                 if !msgs.is_empty() {
                     self.maybe_push_hosted_roster(now_ts);
                 }
@@ -2938,22 +2961,27 @@ impl State {
                 .confirm_carried(chat, *id, sha256, now_ts)
                 .map(Option::unwrap_or_default);
         }
-        if let Read::Roster { include_stale } = read {
+        if let Read::Roster {
+            include_stale,
+            unlimited,
+        } = read
+        {
             let (mirrored_at, peers) = match self.store.load_mac_roster() {
                 Some((at, peers)) => (Some(at), peers),
                 None => (None, Vec::new()),
             };
             let active_cutoff = now_ts - HOSTED_ACTIVE_WINDOW_SECS;
-            let hosted: Vec<Value> = self
-                .store
-                .hosted_roster_detailed(now_ts)
+            let mut rows = self.store.hosted_roster_detailed(now_ts);
+            rows.retain(|row| {
+                include_stale
+                    || row.unread_count > 0
+                    || row.open_requests > 0
+                    || row.last_call_ts >= active_cutoff
+            });
+            // The latest callers first, so a cut leaves out the ones idle longest.
+            rows.sort_by_key(|row| std::cmp::Reverse(row.last_call_ts));
+            let mut hosted: Vec<Value> = rows
                 .into_iter()
-                .filter(|row| {
-                    include_stale
-                        || row.unread_count > 0
-                        || row.open_requests > 0
-                        || row.last_call_ts >= active_cutoff
-                })
                 .map(|row| {
                     let mut chat = json!({
                         "name": row.entry.name,
@@ -2969,19 +2997,34 @@ impl State {
                     chat
                 })
                 .collect();
-            return Ok(json!({
+            // Only bytes count here: an address that is missing can't be written to.
+            let bytes = if unlimited { usize::MAX } else { ANSWER_BYTES };
+            let mut room = Room::of(usize::MAX, bytes);
+            let mut peers = peers;
+            let all = peers.len() + hosted.len();
+            peers.truncate(room.fit(&peers));
+            hosted.truncate(room.fit(&hosted));
+            let left = all - peers.len() - hosted.len();
+            let mut answer = json!({
                 "macOnline": self.connection.is_some(),
                 "mirroredAt": mirrored_at,
                 "peers": peers,
                 "hosted": hosted,
-            }));
+            });
+            if left > 0 {
+                answer["more"] = more(left, "agents, idle longest");
+            }
+            return Ok(answer);
         }
         let mirror = self.checklists.as_ref().ok_or_else(|| OFFLINE.to_owned())?;
         if !self.wanted.is_empty() {
             return Err(LOADING.into());
         }
         match read {
-            Read::Summaries { include_finished } => {
+            Read::Summaries {
+                include_finished,
+                unlimited,
+            } => {
                 let mut lists: Vec<_> = mirror
                     .data
                     .iter()
@@ -2995,7 +3038,7 @@ impl State {
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                         .then_with(|| a.id.cmp(&b.id))
                 });
-                let summaries: Vec<_> = lists
+                let mut summaries: Vec<_> = lists
                     .into_iter()
                     .map(|list| {
                         let mut summary = json!({
@@ -3010,19 +3053,31 @@ impl State {
                         summary
                     })
                     .collect();
-                Ok(mirror.answer(summaries))
-            }
-            Read::Checklist { id, include_audit } => {
-                let list = find(&mirror.data, id)?;
-                if include_audit {
-                    Ok(list.answer(&list.data))
-                } else {
-                    let mut value = serde_json::to_value(&list.data).unwrap_or(Value::Null);
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.remove("audit");
-                    }
-                    Ok(list.answer(value))
+                let named = Room::new(unlimited).fit(&summaries);
+                let left = summaries.len() - named;
+                summaries.truncate(named);
+                let mut answer = mirror.answer(summaries);
+                if left > 0 {
+                    answer["more"] = more(left, "checklists, changed longest ago");
                 }
+                Ok(answer)
+            }
+            Read::Checklist {
+                id,
+                include_audit,
+                unlimited,
+            } => {
+                let list = find(&mirror.data, id)?;
+                let mut value = serde_json::to_value(&list.data).unwrap_or(Value::Null);
+                if !include_audit && let Some(obj) = value.as_object_mut() {
+                    obj.remove("audit");
+                }
+                let left = if unlimited { None } else { shorten(&mut value) };
+                let mut answer = list.answer(value);
+                if let Some(left) = left {
+                    answer["more"] = left;
+                }
+                Ok(answer)
             }
             Read::Changes { list, revision } => {
                 let list = find(&mirror.data, list)?;
@@ -3284,6 +3339,55 @@ fn find(lists: &[Mirror<Checklist>], id: Uuid) -> Result<&Mirror<Checklist>, Str
         .ok_or_else(|| "The checklist could not be found.".into())
 }
 
+/// What an answer says about the rows it leaves out.
+fn more(left: usize, what: &str) -> Value {
+    json!({
+        "left": left,
+        "text": format!("{left} more {what}, are left out. Pass unlimited: true only if you need all of them."),
+    })
+}
+
+/// Cuts one checklist to `ANSWER_BYTES`: open items stay before done ones, and of the done ones and
+/// of the activity the newest stay. Items keep their order. Says what is left out, if anything is.
+fn shorten(list: &mut Value) -> Option<Value> {
+    let events = list["audit"].as_array().map_or(0, Vec::len);
+    let bytes = if events > 0 {
+        ANSWER_BYTES / 2
+    } else {
+        ANSWER_BYTES
+    };
+    let (mut open_left, mut done_left, mut events_left) = (0, 0, 0);
+    if let Some(items) = list.get_mut("items").and_then(Value::as_array_mut) {
+        let done = |item: &Value| item["done"] == true;
+        let mut order: Vec<usize> = (0..items.len()).filter(|&at| !done(&items[at])).collect();
+        order.extend((0..items.len()).rev().filter(|&at| done(&items[at])));
+        let fits = Room::of(usize::MAX, bytes).fit(order.iter().map(|&at| &items[at]));
+        let left: HashSet<usize> = order.split_off(fits).into_iter().collect();
+        done_left = left.iter().filter(|&&at| done(&items[at])).count();
+        open_left = left.len() - done_left;
+        let mut at = 0;
+        items.retain(|_| {
+            at += 1;
+            !left.contains(&(at - 1))
+        });
+    }
+    if let Some(audit) = list.get_mut("audit").and_then(Value::as_array_mut) {
+        events_left = events - Room::of(usize::MAX, bytes).fit(audit.iter().rev());
+        audit.drain(..events_left);
+    }
+    (open_left + done_left + events_left > 0).then(|| {
+        json!({
+            "openItemsLeft": open_left,
+            "doneItemsLeft": done_left,
+            "eventsLeft": events_left,
+            "text": format!(
+                "Left out: {open_left} open items, {done_left} done items and {events_left} older events. \
+                 Pass unlimited: true only if you need all of them."
+            ),
+        })
+    })
+}
+
 fn changes(list: &Checklist, cursor: u64) -> ToolResult {
     if cursor > list.revision {
         return Err("The revision must be between zero and the current checklist revision.".into());
@@ -3291,18 +3395,112 @@ fn changes(list: &Checklist, cursor: u64) -> ToolResult {
     let pruned = list.audit.first().map_or(cursor < list.revision, |first| {
         cursor < first.revision.saturating_sub(1)
     });
-    let events: Vec<_> = list
+    let mut events: Vec<_> = list
         .audit
         .iter()
         .filter(|event| event.revision > cursor && event.actor.human)
         .collect();
-    Ok(json!({ "revision": list.revision, "historyPruned": pruned, "events": events }))
+    let fits = Room::of(usize::MAX, ANSWER_BYTES).fit(events.iter().copied());
+    let Some(next) = events.get(fits).map(|event| event.revision) else {
+        return Ok(json!({ "revision": list.revision, "historyPruned": pruned, "events": events }));
+    };
+    // The cursor goes on from `revision`, so the cut falls between two revisions.
+    let before = events.partition_point(|event| event.revision < next);
+    let end = if before > 0 {
+        before
+    } else {
+        events.partition_point(|event| event.revision <= next)
+    };
+    let left = events.len() - end;
+    events.truncate(end);
+    let mut answer = json!({
+        "revision": events.last().map_or(list.revision, |event| event.revision),
+        "historyPruned": pruned,
+        "events": events,
+    });
+    if left > 0 {
+        answer["more"] = json!({
+            "left": left,
+            "text": format!("{left} later changes follow. Call checklist_changes again with this revision."),
+        });
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{HOP_LIMIT, ItemAsk};
+
+    fn checklist(items: Vec<Value>, audit: Vec<Value>) -> Checklist {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "title": "Invented", "workspace": "/x", "revision": 90,
+            "updatedAt": "2026-12-27T12:00:00Z", "finishedAt": null, "items": items, "audit": audit,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_long_checklist_keeps_its_open_items_and_says_what_is_left_out() {
+        // 60 items of about 1 KB: every tenth is open.
+        let items = (0..60)
+            .map(|n| json!({"id": n, "text": "x".repeat(1000), "done": n % 10 != 0}))
+            .collect();
+        let events = (0..60)
+            .map(|n| json!({"revision": n, "actor": {"human": false}, "text": "y".repeat(1000)}))
+            .collect();
+        let mut value = serde_json::to_value(checklist(items, events)).unwrap();
+        let left = shorten(&mut value).unwrap();
+        assert!(value.to_string().len() < ANSWER_BYTES + 1000);
+        let kept: Vec<u64> = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_u64().unwrap())
+            .collect();
+        assert!((0..6).all(|n| kept.contains(&(n * 10))), "{kept:?}");
+        assert!(kept.is_sorted() && kept.contains(&59) && !kept.contains(&1));
+        assert_eq!(left["openItemsLeft"], 0);
+        assert_eq!(left["doneItemsLeft"], 60 - kept.len());
+        let events = value["audit"].as_array().unwrap();
+        assert_eq!(events.last().unwrap()["revision"], 59);
+        assert_eq!(left["eventsLeft"], 60 - events.len());
+
+        let mut short =
+            serde_json::to_value(checklist(vec![json!({"done": true})], vec![])).unwrap();
+        let before = short.clone();
+        assert!(shorten(&mut short).is_none());
+        assert_eq!(short, before);
+    }
+
+    #[test]
+    fn following_the_revision_of_a_cut_answer_reaches_every_change_once() {
+        // Three events per revision, so a cut by size alone would fall inside one.
+        let events = (0..90)
+            .map(|n| json!({"revision": n / 3 + 61, "actor": {"human": true}, "n": n, "text": "z".repeat(900)}))
+            .collect();
+        let list = checklist(vec![], events);
+        let (mut cursor, mut seen, mut calls) = (60, Vec::new(), 0);
+        loop {
+            let answer = changes(&list, cursor).unwrap();
+            assert!(answer.to_string().len() < ANSWER_BYTES + 1000);
+            seen.extend(
+                answer["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["n"].as_u64().unwrap()),
+            );
+            cursor = answer["revision"].as_u64().unwrap();
+            calls += 1;
+            if answer.get("more").is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, (0..90).collect::<Vec<_>>());
+        assert_eq!(cursor, 90);
+        assert!(calls > 1);
+    }
 
     /// A Vitals whose snapshot names its version and nothing else.
     fn vitals(version: u8) -> VitalsBuild {
@@ -3554,7 +3752,7 @@ mod tests {
                 )
                 .unwrap()
         );
-        assert_eq!(state.store.pop_messages("alpha", now).len(), 1);
+        assert_eq!(state.store.pop_messages("alpha", now, false).len(), 1);
         let (reply, mut answer) = oneshot::channel();
         state.handle_mail_send(
             Uuid::new_v4(),
@@ -3573,11 +3771,11 @@ mod tests {
             now,
         );
         assert_eq!(answer.try_recv().unwrap().unwrap_err(), KEY_CONFLICT_ERROR);
-        assert!(state.store.pop_messages("beta", now).is_empty());
+        assert!(state.store.pop_messages("beta", now, false).is_empty());
         // The refused send opened no request, so no false "request expired" follows.
         let later = now + crate::protocol::REQUEST_TTL_SECS + 5;
         assert!(!state.store.sweep(later).has_notices);
-        assert!(state.store.pop_messages("alpha", later).is_empty());
+        assert!(state.store.pop_messages("alpha", later, false).is_empty());
     }
 
     #[tokio::test]
@@ -3628,7 +3826,7 @@ mod tests {
         let receipt = send(&mut state, "asker", "@cloud-replier", asked, true).unwrap();
         let request = receipt["requestID"].as_str().unwrap().to_owned();
         // The replier reads the question and reuses its id as the reply's key.
-        state.store.pop_messages("replier", now);
+        state.store.pop_messages("replier", now, false);
         assert_eq!(
             answer_with(&mut state, &request, asked).unwrap_err(),
             KEY_CONFLICT_ERROR
@@ -3641,7 +3839,7 @@ mod tests {
             state.store.hosted_address("asker").as_str()
         );
         assert!(state.store.lookup_request(&request).is_none());
-        let inbox = state.store.pop_messages("asker", now);
+        let inbox = state.store.pop_messages("asker", now, false);
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0]["in_reply_to"], request);
     }
@@ -3729,6 +3927,7 @@ mod tests {
                 broker
                     .call(Operation::MailRead {
                         chat: "fixture".into(),
+                        unlimited: false,
                     })
                     .await
             }
@@ -4015,6 +4214,7 @@ mod tests {
                 Platform::ClaudeAi,
                 Operation::MailRead {
                     chat: "alpha".into(),
+                    unlimited: false,
                 },
             )
             .await;
@@ -4238,7 +4438,7 @@ mod tests {
                 .is_some()
         );
 
-        let msgs = state.store.pop_messages("asker", t_re + 31);
+        let msgs = state.store.pop_messages("asker", t_re + 31, false);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["kind"], "dead_letter");
         assert_eq!(msgs[0]["dead"], "recipient_gone");
@@ -4286,7 +4486,7 @@ mod tests {
         // the new last_call_at, and Vitals kept the row hidden as idle.
         let back = t0 + HOSTED_ACTIVE_WINDOW_SECS + 600;
         assert!(matches!(
-            state.handle_wait_start("idle-chat", Platform::ClaudeAi, back),
+            state.handle_wait_start("idle-chat", Platform::ClaudeAi, false, back),
             WaitCheck::Wait(_)
         ));
         let Ok(ToMac::HostedRoster { inboxes, .. }) = rx.try_recv() else {
@@ -4360,6 +4560,7 @@ mod tests {
             .read(
                 Read::Roster {
                     include_stale: false,
+                    unlimited: false,
                 },
                 now,
             )
@@ -4379,6 +4580,7 @@ mod tests {
             .read(
                 Read::Roster {
                     include_stale: true,
+                    unlimited: false,
                 },
                 now,
             )
