@@ -187,7 +187,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
 3. A bad build: roll back at once; don't wait. Fly takes the machine down and replaces it
    (docs.fly.io/reference/configuration, "rolling", read 2026-12-22), so a new build that fails its
    health check leaves the relay down instead of falling back. The build to go back to is the one that
-   ran before the failed deploy: `21cd4fa` (Fly release v7, 2026-12-27 18:20 CET).
+   ran before the failed deploy: `feb920b` (Fly release v8, 2026-12-27 19:03 CET).
    Whoever deploys writes the new commit and release into that line once the quick checks pass, so
    it names the running build when a later deploy fails. The `proof` hook on the Mac finds the commit
    by the words before it (`runbook_build_pattern` in the dotfiles), so keep them on one line.
@@ -200,7 +200,7 @@ Nothing reads `/data/leer`, an empty store left from the move.
    back first. A build that has no release on Fly (every one before `1b9b5e4` ran on Railway)
    goes live by hand, from a worktree of its commit with `fly.toml` and `deployment/build` (its seven-digit commit) put
    in: `fly deploy <worktree> --ha=false --remote-only`. Remove the worktree afterwards. The table below says what an older build lacks. As of 2026-12-27
-   Fly has had seven deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
+   Fly has had eight deploys and no rollback; the command is from `fly deploy --help` (v0.5.39).
 4. Fix forward when the cause is clear, and any other deploy: commit and push to `main`, then
    ```sh
    cd ~/RiderProjects/agents-relay && git pull --ff-only
@@ -235,6 +235,7 @@ A rollback to a build brings its row and the rows above it, except that of `26b7
 
 | Build | What changes |
 | --- | --- |
+| `21cd4fa` (2026-12-27) | The description of `checklist_update` doesn't say how a `Human:` line should read (short, then numbered steps), what its colours mean, or that any chat may change the colour. The tools work the same. |
 | `c81df12` (2026-12-27) | No limit on an answer: `mail_read` and `mail_wait` return a whole inbox and mark it read, `checklist_show` returns every list and item, and `unlimited` is ignored. |
 | `658ec7b` (2026-12-27) | No `ask` in `checklist_update`: a chat that sends it gets "invalid tool arguments". The overview leaves out a list's `short`. A list put back to an older state on the Mac stays as it was at the relay until the next link. |
 | `8c4e05a` (2026-12-26) | No `checklist_changes`: `hosted_roster` doesn't name it, so Vitals sends every checklist again with each change, about 6 MB on 2026-12-26. After a connect the relay shows no checklist until that frame has come. |
