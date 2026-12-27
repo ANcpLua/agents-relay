@@ -4,20 +4,26 @@
     python3 deployment/deploy.py check [COMMIT]    deployable, or what fails; takes no snapshot and deploys nothing
     python3 deployment/deploy.py deploy [COMMIT]   the same, then snapshot, deploy and quick checks
 
-COMMIT is origin/main when left out. When the relay doesn't answer, name the build that ran last:
---running 8c4e05a (RUNBOOK.md, section 2, step 3). Going back to an older build is step 3, not this.
+COMMIT is origin/main when left out. Only when the relay doesn't answer, --running names the build that ran last
+(RUNBOOK.md, section 2, step 3). Going back to an older build is step 3, not this. Start `deploy` in the background:
+the waits for the snapshot and the new build can outlast the shell of an agent.
 
 The order is the point: a red check leaves no snapshot behind, and the deploy starts only once the snapshot shows
 as created, because the new build changes the store as it starts. The snapshot is taken every time, so that nobody
-has to judge whether a commit touches the store. One deploy runs at a time on this Mac; a second one stops at the lock.
+has to judge whether a commit touches the store.
+
+One run at a time on this Mac: `fly deploy` holds the lock too, so it stays shut when this program is stopped halfway.
+A deploy from elsewhere doesn't know the lock; /health is therefore asked again just before the deploy. The checks build
+in a folder of their own, because cargo takes what another session built from other files for its own.
 """
-import argparse, fcntl, json, os, shutil, subprocess, sys, tempfile, time, urllib.request
+import argparse, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 APP = "agents-relay"
-HEALTH = os.environ.get("RELAY_HEALTH_URL", "https://agents.otel.cc/health")
-STATE = Path(os.environ.get("RELAY_DEPLOY_STATE", Path.home() / ".local/state/agents-relay"))
-PAUSE = float(os.environ.get("RELAY_DEPLOY_PAUSE", "5"))        # seconds between two looks at Fly or /health
+ORIGIN = r"github\.com[:/]ANcpLua/agents-relay(\.git)?$"
+HEALTH = "https://agents.otel.cc/health"
+STATE = Path.home() / ".local/state/agents-relay"
+PAUSE = 5        # seconds between two looks at Fly or /health
 REPO = Path(__file__).resolve().parent.parent
 CHECKS = [["cargo", "fmt", "--check"],
           ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
@@ -56,17 +62,24 @@ def until(look, tries, what):
     raise Stop(what)
 
 
-def commit_to_deploy(name, running):
+def is_older(one, other):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", one, other], cwd=REPO).returncode == 0
+
+
+def commit_to_deploy(name, answer, named):
+    if not re.search(ORIGIN, out("git", "remote", "get-url", "origin")):
+        raise Stop("origin is not the repository on GitHub, so its main proves nothing")
     out("git", "fetch", "-q", "origin", "main")
     commit = out("git", "rev-parse", "--verify", f"{name}^{{commit}}")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"], cwd=REPO).returncode:
+    if not is_older(commit, "origin/main"):
         raise Stop(f"{commit[:7]} is not on origin/main")
-    now = running or health()
-    if not now:
+    if answer and named:
+        raise Stop(f"the relay answers that {answer} is running, so leave --running out")
+    if not answer and not named:
         raise Stop("the relay doesn't answer, so name the build that ran last with --running (RUNBOOK.md, section 2, step 3)")
-    now = out("git", "rev-parse", "--verify", f"{now}^{{commit}}")
-    if commit != now and subprocess.run(["git", "merge-base", "--is-ancestor", now, commit], cwd=REPO).returncode:
-        raise Stop(f"{commit[:7]} is older than the running {now[:7]}: a rollback is step 3 of RUNBOOK.md, section 2")
+    now = out("git", "rev-parse", "--verify", f"{answer or named}^{{commit}}")
+    if not is_older(now, commit):
+        raise Stop(f"{commit[:7]} does not contain the running {now[:7]}: a rollback is step 3 of RUNBOOK.md, section 2")
     return commit, now
 
 
@@ -81,7 +94,7 @@ def volume():
 
 
 def run_checks(tree):
-    env = {**os.environ, "CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR", str(REPO / "target"))}
+    env = {**os.environ, "CARGO_TARGET_DIR": str(STATE / "target")}
     for command in CHECKS:
         print("  " + " ".join(command), flush=True)
         done = subprocess.run((["heavy"] if shutil.which("heavy") else []) + command, cwd=tree, env=env,
@@ -99,15 +112,25 @@ def snapshot(vol):
     return new[0]
 
 
-def put_live(tree, commit):
+def put_live(tree, commit, answer, vol, lock):
     short = out("git", "rev-parse", "--short=7", commit)
     (tree / "deployment/build").write_text(short + "\n")
-    image = next(iter(fly("releases", "--image")), {}).get("ImageRef", "<image>")
-    back = f"back: fly deploy --image {image} --rollback --ha=false"
-    if subprocess.run(["fly", "deploy", str(tree), "--ha=false", "--remote-only"]).returncode:
+    good = [r["ImageRef"] for r in fly("releases", "--image") if r.get("Status") == "complete"]
+    back = f"The way back: fly deploy --image {good[0] if good else '<image>'} --rollback --ha=false"
+    if health() != answer:
+        raise Stop(f"the relay said {answer or 'nothing'} at the start and says {health() or 'nothing'} now: somebody else is at it")
+    if subprocess.run(["fly", "deploy", str(tree), "--ha=false", "--remote-only"], pass_fds=[lock.fileno()]).returncode:
         raise Stop(f"fly deploy failed; look at `fly status -a {APP}`. {back}")
-    until(lambda: health() == short, 36, f"/health does not name {short}. {back}")
-    volume()
+    for _ in range(36):
+        said = health()
+        if said == short:
+            break
+        time.sleep(PAUSE)
+    else:
+        raise Stop(f"/health still names {said}. {back}" if said else
+                   f"/health doesn't answer. Look from another network before you go back: {short} may be running. {back}")
+    if volume() != vol:
+        raise Stop(f"the machine has another volume than before ({vol}), so the store is not the one it had")
     return short
 
 
@@ -115,7 +138,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=["check", "deploy"])
     p.add_argument("commit", nargs="?", default="origin/main")
-    p.add_argument("--running", default="", help="the build that ran last, when the relay doesn't answer")
+    p.add_argument("--running", default="", help="the build that ran last, only when the relay doesn't answer")
     a = p.parse_args()
     STATE.mkdir(parents=True, exist_ok=True)
     lock = open(STATE / "deploy.lock", "a+")
@@ -131,8 +154,9 @@ def main():
     box = Path(tempfile.mkdtemp(prefix="relay-deploy-"))
     tree, saved = box / "tree", ""
     try:
-        commit, now = commit_to_deploy(a.commit, a.running)
-        if commit == now and not a.running:
+        answer = health()
+        commit, now = commit_to_deploy(a.commit, answer, a.running)
+        if commit == now and answer:
             print(f"nothing to deploy: {now[:7]} is running")
             return 0
         vol = volume()
@@ -144,7 +168,7 @@ def main():
             return 0
         print("  snapshot, and the wait until it is there", flush=True)
         saved = snapshot(vol)
-        short = put_live(tree, commit)
+        short = put_live(tree, commit, answer, vol, lock)
         print(f"live: {short}, before it {now[:7]}, snapshot {saved}\n"
               f"Now write `{short}` and its Fly release into RUNBOOK.md, section 2, step 3.")
         return 0
