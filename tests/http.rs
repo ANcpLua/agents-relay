@@ -1863,10 +1863,18 @@ async fn the_real_vitals_answers_the_mail_queue() {
     .expect("Vitals never answered mail_queue");
 
     let answer = payload(relay.tool(&token, "mail_queue", json!({})).await);
-    let printed = std::process::Command::new(&binary)
-        .arg("mail-queue")
-        .output()
-        .unwrap();
+    // Since 2026-12-27 `mail-queue` names 20 mails too, and all with `--unlimited`, which an older
+    // Vitals refuses.
+    let print = |arguments: &[&str]| {
+        std::process::Command::new(&binary)
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let mut printed = print(&["mail-queue", "--unlimited"]);
+    if !printed.status.success() {
+        printed = print(&["mail-queue"]);
+    }
     let mut window: Value = serde_json::from_slice(&printed.stdout).unwrap();
     // Any other group of the window, such as removed mail, stays on the Mac.
     window["groups"]
