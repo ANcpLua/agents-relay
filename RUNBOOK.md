@@ -51,15 +51,17 @@ fly status -a agents-relay                             # one machine, started, i
 fly releases -a agents-relay --image | head -4         # newest first, with each release's image
 fly logs -a agents-relay --no-tail | tail -50          # process output, "agents-relay stopping"
 curl -sS -w '\n%{http_code}\n' "https://agents.otel.cc/confirm/$chat/$id/$sha256"  # hosted mail
-pgrep -fl 'Vitals.app/Contents/MacOS/vitals bar'       # Vitals running
-defaults read dev.ancplua.vitals HostedAgentsEnabled   # 1 = Alexander turned the link on
-/usr/bin/log show --last 1h --style compact \
-  --predicate 'subsystem == "dev.ancplua.vitals" AND category == "hosted-agents"'
+pigeon state                                           # the Mac's end: running, turned on, connected since when
+/usr/bin/log show --last 1h --style compact --predicate 'subsystem == "dev.ancplua.pigeon"'
 ```
 
+Since 2026-12-29 the Mac's end of the link is [Pigeon](https://github.com/ANcpLua/pigeon), a program that launchd
+keeps running (`dev.ancplua.pigeon-link`). Until then it was part of Vitals. Where this file or the README says that
+Vitals connects, sends, takes or refuses something over the link, Pigeon does it now, by the same code.
+
 Use `/usr/bin/log`: in zsh, `log` is a builtin that lists logins and prints nothing useful.
-Fly's log holds no HTTP requests (looked on 2026-12-22), so the Mac link shows in Vitals' log.
-Vitals logs why each link closed ("receiving stopped", "no pong within five seconds of a
+Fly's log holds no HTTP requests (looked on 2026-12-22), so the Mac link shows in Pigeon's log.
+Pigeon logs why each link closed ("receiving stopped", "no pong within five seconds of a
 network change", "stopped") and when a ping kept it ("kept after a network change").
 
 For `/confirm`, `chat` is the sender's chat name (`name` in `mail_roster`, not the number in
@@ -80,14 +82,14 @@ hash a long message names, or that of the exact text with its line breaks
 
 ## 1. Tools answer "the Mac is offline"
 
-The relay has no live link from Vitals.
+The relay has no live link from Pigeon.
 
 1. A few seconds right after a relay deploy, or after a hotspot change, are normal. Check
    again after a minute.
-2. `HostedAgentsEnabled` is 0: Alexander switched the link off. Leave it off.
-3. Vitals isn't running, or its log shows no close and no reconnect for minutes: restart it
-   with `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. Its LaunchAgent keeps
-   it alive.
+2. `pigeon state` says `"on" : false`: Alexander switched the link off. Leave it off.
+3. It says `"running" : false`, or the log shows no close and no reconnect for minutes: restart it
+   with `launchctl kickstart -k gui/$(id -u)/dev.ancplua.pigeon-link`. launchd keeps it alive. Vitals
+   has nothing to do with it.
 4. The Mac sleeps or has no network: nothing to do until it wakes.
 
 ### `mac_rules` returns no file or an old one
@@ -100,10 +102,10 @@ the file, at connect or after a change on disk.
 1. Compare its `sha256` with `shasum -a 256 ~/.claude/CLAUDE.md` (or
    `~/.config/hosted-rules/gemini-web.md`).
    Equal hashes with an old `mirroredAt` only mean that the link has been up since then.
-2. Different hashes, or "The Mac has not sent its rules": the Vitals log (quick checks) names a
+2. Different hashes, or "The Mac has not sent its rules": the Pigeon log (quick checks) names a
    file it did not push, because it is missing or unreadable, not a regular file, empty, not
-   UTF-8 (a NUL counts as that) or over 16,000 bytes (`HostedRules.swift` in Vitals), and the
-   **Hosted agents** menu shows the same. The dotfiles hold both files under that limit
+   UTF-8 (a NUL counts as that) or over 16,000 bytes (`HostedRules.swift` in Pigeon), and the
+   **Hosted agents** window in Vitals shows the same. The dotfiles hold both files under that limit
    (`tests/test_instruction_budget.py`); fix the file there, not here.
 3. Nothing in the log: the installed Vitals predates the push (before 2026-12-08). Run
    `./install.sh` in `~/RiderProjects/vitals`. The same fix holds when the log's
@@ -321,8 +323,7 @@ fly ssh console -q -a agents-relay -C "setpriv --reuid=65532 --regid=65532 --cle
 `drop-pending <claude.ai|gemini-web|unknown>`.
 
 1. **Cut the link at once:**
-   `defaults write dev.ancplua.vitals HostedAgentsEnabled -bool false`, then
-   `launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals`. The relay shows no checklists
+   `pigeon off`; `pigeon state` then says `"phase" : "off"`. The relay shows no checklists
    any more and drops them from memory ten minutes later (at once when its machine restarts),
    and every tool that needs the Mac answers "the Mac is offline" or queues its mail;
    `mail_roster` and `mac_rules` keep answering from the last stored mirror (read in the code
@@ -378,10 +379,10 @@ fly ssh console -q -a agents-relay -C "setpriv --reuid=65532 --regid=65532 --cle
    ```sh
    python3 -c 'import secrets; print(secrets.token_hex(32), end="")' | vitals keys set agents-relay-link-token
    tr -d '\n' < ~/.config/vitals/agents-relay-link-token | fly secrets set LINK_TOKEN=- -a agents-relay
-   launchctl kickstart -k gui/$(id -u)/dev.ancplua.vitals
    ```
+   Pigeon looks at the token every minute and connects with the new one by itself.
    The passphrase goes the same way with `agents-relay-owner-passphrase` and `OWNER_PASSPHRASE`,
-   without the restart of Vitals; Alexander reads the new one with Copy relay passphrase.
+   and Pigeon does not use it; Alexander reads the new one with Copy relay passphrase.
 4. Wake Alexander with a push notification, then report to your report target, or in the chat
    Alexander reads when you are that chat.
 
