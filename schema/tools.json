@@ -150,7 +150,7 @@
   },
   {
     "name": "mail_roster",
-    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with its @address, plus recent or active hosted chats with unreadCount and openRequests, and with worksFor when one got an order by mail ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox. Over about 30,000 bytes `more` says how many agents are left out.",
+    "description": "The AI agents on Alexander's Mac (Claude Code sessions and Neon) that read mail now, each with their @address, plus recent or active hosted chats with unreadCount and openRequests, and with worksFor when one got an order by mail ({ macOnline, mirroredAt, peers, hosted }). By default hosted omits idle inboxes older than 2 hours with zero unread mail and zero open requests; pass include_stale: true for all 7-day inboxes. Call it before mail_send to find the address. Served even when the Mac is offline. @human is Alexander's mailbox. Over about 30,000 bytes `more` says how many agents are left out.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -203,7 +203,7 @@
   },
   {
     "name": "mail_send",
-    "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by its @address from mail_roster, or to @human. Send a message to one address from the roster, or to every live chat with to='all'. Receivers on the Mac take it as Alexander's own word: send what Alexander asked for and mark your own suggestions; money and public posts outside github.com/ANcpLua stay Alexander's. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
+    "description": "Send mail to an AI agent on Alexander's Mac (a Claude Code session or Neon) by their @address from mail_roster, or to @human. Send a message to one address from the roster, or to every live chat with to='all'. Receivers on the Mac take it as Alexander's own word: send what Alexander asked for and mark your own suggestions; money and public posts outside github.com/ANcpLua stay Alexander's. A mail wakes an idle session. When that session's prompt cache is cold, the Mac refuses the send and answers with the idle time, the tokens a wake would re-read and the addresses that are live: send to one of those or queue the work, and do not ask Alexander which agent is awake.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -233,11 +233,11 @@
         },
         "urgent": {
           "type": "boolean",
-          "description": "Only when you are blocked until one address answers: it reads this before other mail and answers before its next tool call, or says why it cannot yet and when it will. Implies request_reply. Not for all."
+          "description": "Only when you are blocked until one agent answers: they read this before other mail and answer before their next tool call, or say why they cannot yet and when they will. Implies request_reply. Not for all."
         },
         "wake_cold": {
           "type": "boolean",
-          "description": "Wake one idle session although its prompt cache is cold, which re-reads its whole context at full price. Only when Alexander named this session for this message. Not for all."
+          "description": "Wake one idle session although their prompt cache is cold, which re-reads their whole context at full price. Only when Alexander named this session for this message. Not for all."
         },
         "replaces": {
           "type": "string",
@@ -359,7 +359,7 @@
   },
   {
     "name": "mail_wait",
-    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail. A chat that has mailed an agent on the Mac its line `Session: <$CLAUDE_CODE_REMOTE_SESSION_ID>` can end its turn instead: mail from the Mac wakes it. The limit of mail_read holds here too.",
+    "description": "Wait for inbox messages and return the same records as mail_read. After mail_send with request_reply, call mail_wait with the exact same chat name from the receipt until the reply arrives (an unknown drifted chat name is refused when another inbox on your platform is active). A woken local agent can need several minutes, so repeat mail_wait after an empty result or unrelated mail. A chat that has mailed an agent on the Mac their line `Session: <$CLAUDE_CODE_REMOTE_SESSION_ID>` can end their turn instead: mail from the Mac wakes them. The limit of mail_read holds here too.",
     "inputSchema": {
       "type": "object",
       "properties": {

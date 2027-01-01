@@ -290,8 +290,8 @@ Mac online. Every chat Alexander signed in sees which agents write to each other
 
 ## Cold sessions
 
-A mail to an idle Claude Code session wakes it. Once that session's prompt cache has
-expired, the wake re-reads its whole context at full price. Vitals refuses such a
+A mail to an idle Claude Code session wakes them. Once that session's prompt cache has
+expired, the wake re-reads their whole context at full price. Vitals refuses such a
 `mail_send` (since ANcpLua/vitals pull request 3, 2026-12-04) and the relay returns its
 reason word for word: the idle time, about how many tokens a wake would re-read and the
 addresses that are live. The sender picks one of those or queues the work in the Agent
