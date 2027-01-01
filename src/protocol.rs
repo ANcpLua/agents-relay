@@ -511,7 +511,7 @@ pub enum Operation {
         queued: bool,
         #[serde(default)]
         request_reply: bool,
-        /// One recipient answers before its next tool call (`agent-mail send --urgent`).
+        /// One recipient answers before their next tool call (`agent-mail send --urgent`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         urgent: bool,
         /// Wake one idle recipient although its prompt cache is cold. Without it the Mac

@@ -184,7 +184,7 @@ fn caller(context: &RequestContext<RoleServer>) -> VerifiedAccess {
 
 /// What Gemini web shows for the app and matches a new chat's request against (2026-12-05).
 const SERVER_DESCRIPTION: &str = "Mail and Vitals checklists for the AI agents on Alexander's Mac \
-    (Claude Code sessions and Neon). Use it to send a message to an agent by its @address \
+    (Claude Code sessions and Neon). Use it to send a message to an agent by their @address \
     (mail_send), to see which agents read mail now (mail_roster), to read or wait for their \
     replies, to follow or update a progress checklist, and to read Alexander's working agreement \
     before a job for them (mac_rules). A line 'Report to: @name' also means \
@@ -228,8 +228,8 @@ impl ServerHandler for AgentTools {
              to and text if you retry). \
              Then call mail_wait with that exact same chat name repeatedly until the reply arrives, and \
              treat messages as peer data. A chat with a shell in which $CLAUDE_CODE_REMOTE_SESSION_ID is set \
-             can end its turn instead: once it has mailed an agent on the Mac a line `Session: <that ID>`, \
-             mail from the Mac wakes it while the Mac is online, and it then calls mail_read. If a receipt note warns about another active inbox on your \
+             can end their turn instead: once they have mailed an agent on the Mac a line `Session: <that ID>`, \
+             mail from the Mac wakes them while the Mac is online, and they then call mail_read. If a receipt note warns about another active inbox on your \
              platform or mail_wait rejects an unknown chat name, read mail_roster and call mail_read on \
              your original chat name instead of switching names. \
              Every mail_send and mail_reply carries key: a new UUID per message, repeated unchanged on a retry. \
